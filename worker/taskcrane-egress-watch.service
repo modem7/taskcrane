@@ -1,5 +1,5 @@
 [Unit]
-Description=Reload the taskcrane network filter when addresses change
+Description=Reload the Taskcrane network filter when addresses change
 After=taskcrane-egress.service
 StartLimitIntervalSec=0
 

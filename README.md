@@ -1,4 +1,4 @@
-# taskcrane
+# Taskcrane
 
 [![CI](https://github.com/modem7/taskcrane/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/modem7/taskcrane/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/github/license/modem7/taskcrane?label=licence)](LICENSE)
@@ -164,7 +164,7 @@ Any agent that can run commands can use the worker. Keep a clone of this repo, s
 ```markdown
 ## Linux worker
 
-When a task needs Linux or Docker and this machine cannot run it, use the taskcrane worker.
+When a task needs Linux or Docker and this machine cannot run it, use the Taskcrane worker.
 The client is <path-to-taskcrane>/client/linux_run.py (run it with python3, or py -3 on Windows).
 
 1. `linux_run.py begin` prints a session id.
@@ -294,7 +294,7 @@ This keeps sessions from getting in each other's way; it does not protect them f
 
 ## Alternatives
 
-[Kilntainers](https://github.com/Kiln-AI/Kilntainers) is the nearest simple tool: an MCP server that gives an agent a sandbox, including Docker over `ssh://`. With Docker over SSH, the key controls the whole daemon. taskcrane's key is limited to a few verbs, and it sends your project for you.
+[Kilntainers](https://github.com/Kiln-AI/Kilntainers) is the nearest simple tool: an MCP server that gives an agent a sandbox, including Docker over `ssh://`. With Docker over SSH, the key controls the whole daemon. Taskcrane's key is limited to a few verbs, and it sends your project for you.
 
 ## Security
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Keep taskcrane jobs off the local network (nftables)
+Description=Keep Taskcrane jobs off the local network (nftables)
 # nftables.service empties the whole ruleset when it starts.
 After=network-pre.target nftables.service systemd-resolved.service
 # Loaded before the network is up. This does not order worker's Docker: that is

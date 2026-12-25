@@ -1,5 +1,5 @@
 #!/bin/bash
-# Creates a taskcrane worker VM. Run it as root on a Proxmox node, from a full
+# Creates a Taskcrane worker VM. Run it as root on a Proxmox node, from a full
 # copy of the repo:
 #   ./proxmox/create-worker.sh --vmid N --key <public-key-file> \
 #       --ip <address/prefix> --gateway <address> --storage <name>

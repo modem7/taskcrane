@@ -1,5 +1,5 @@
 #!/bin/bash
-# ssh forced command for the taskcrane worker (set by ForceCommand in
+# ssh forced command for the Taskcrane worker (set by ForceCommand in
 # 99-taskcrane.conf; the key line is "no-pty,... ssh-ed25519 AAAA...").
 # It accepts only these verbs (SSH_ORIGINAL_COMMAND):
 #   begin              print a new session id, create its workdir
