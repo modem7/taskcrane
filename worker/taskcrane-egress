@@ -1,0 +1,210 @@
+#!/bin/bash
+# Keeps jobs off the local network. Everything a job sends leaves the machine
+# as the user "worker", because rootless Docker's network driver (slirp4netns)
+# is one of worker's own programs. The rules match that user, and the
+# subordinate uids it may use. Other users are not filtered, and neither are
+# packets of sockets that the kernel makes for itself, which carry no user:
+# AF_SMC's, and the extra subflows of an MPTCP connection.
+#
+# Blocked: private, carrier-grade NAT and link-local ranges, the test range
+# 198.18.0.0/15, the subnets this machine is connected to, its own addresses
+# (true loopback stays open), broadcast, multicast and all IPv6. Open: the
+# internet, and port 53 of this machine's name servers.
+#
+# Settings, root-owned, in /etc/taskcrane:
+#   egress        "open" turns the filter off; anything else, or no file, means
+#                 blocked. Written by install.sh (--allow-lan).
+#   egress-allow  addresses that jobs may reach all the same: one IP or CIDR
+#                 per line, # for comments. A bad line is ignored.
+# After a change: systemctl restart taskcrane-egress
+#
+#   taskcrane-egress apply   load the rules, or delete them when open (default)
+#   taskcrane-egress show    print what apply would load
+#   taskcrane-egress remove  delete the rules until the next apply
+#   taskcrane-egress watch   apply again whenever an address or a route changes
+#                            (taskcrane-egress-watch.service)
+#
+# A packet to 127.255.255.254, UDP port 9, is always dropped while the rules
+# are loaded, so that worker can find out whether they are: the send fails with
+# "Operation not permitted".
+set -euo pipefail
+shopt -s inherit_errexit
+
+CONF=/etc/taskcrane
+SUBUID=/etc/subuid
+RESOLV=(/run/systemd/resolve/resolv.conf /etc/resolv.conf)
+LOCK=/run/taskcrane-egress.lock
+TABLE=taskcrane
+PRIVATE=(10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+warn() { echo "taskcrane-egress: $*" >&2; }
+
+# Only what passes these two goes into a rule. nft would look anything else up
+# as a host name, or refuse the whole ruleset.
+valid_v4() { # IP[/PREFIX]
+    local octet='(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])'
+    [[ $1 =~ ^$octet(\.$octet){3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]]
+}
+valid_v6() { # IP[/PREFIX]
+    local ip=${1%%/*} group='[0-9a-fA-F]{1,4}' colons
+    [[ $1 == "$ip" || ${1#*/} =~ ^([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ ]] || return 1
+    if [[ $ip != *::* ]]; then
+        [[ $ip =~ ^$group(:$group){7}$ ]]
+        return
+    fi
+    # One "::", which stands for at least one group.
+    [[ $ip != *::*::* && $ip != *:::* ]] || return 1
+    [[ $ip =~ ^($group(:$group)*)?::($group(:$group)*)?$ ]] || return 1
+    colons=${ip//[^:]/}
+    [ "${#colons}" -le 7 ] || [[ ${#colons} -eq 8 && ($ip == ::* || $ip == *::) ]]
+}
+
+# Prints "ip daddr ADDR" or "ip6 daddr ADDR".
+match() {
+    if valid_v4 "$1"; then
+        echo "ip daddr $1"
+    elif valid_v6 "$1"; then
+        echo "ip6 daddr $1"
+    else
+        return 1
+    fi
+}
+
+# Loopback is open already, so a name server there needs no rule.
+dns_rules() {
+    local file addr rule
+    for file in "${RESOLV[@]}"; do
+        [ -r "$file" ] || continue
+        awk '$1 == "nameserver" { sub(/%.*/, "", $2); print $2 }' "$file"
+    done | awk '!seen[$0]++ && !/^127\./ && $0 != "::1"' |
+        while read -r addr; do
+            rule=$(match "$addr") || continue
+            echo "$rule meta l4proto { tcp, udp } th dport 53 accept"
+        done
+}
+
+allow_rules() {
+    local line rule
+    [ -r "$CONF/egress-allow" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%%#*}
+        read -r line <<<"${line//$'\r'/}" || true
+        [ -n "$line" ] || continue
+        if rule=$(match "$line"); then
+            echo "$rule accept"
+        else
+            warn "ignoring bad allow entry: $line"
+        fi
+    done <"$CONF/egress-allow"
+}
+
+# A route shorter than /8 is a default route or a VPN's half of the internet,
+# not a local subnet. Only the main routing table is read: a subnet that is
+# only in another table (policy routing, a VRF) is not seen here.
+connected_rules() {
+    local net _ routes
+    routes=$(ip -4 route show scope link)
+    while read -r net _; do
+        valid_v4 "$net" || continue
+        [[ $net != */[0-7] ]] || continue
+        echo "ip daddr $net drop"
+    done <<<"$routes"
+}
+
+subuid_rules() {
+    local uid
+    [ -r "$SUBUID" ] || return 0
+    # A line may name the user or give its uid.
+    uid=$(id -u worker)
+    awk -F: -v uid="$uid" '($1 == "worker" || $1 == uid) && $2 ~ /^[0-9]+$/ && $3 ~ /^[1-9][0-9]*$/ {
+        printf "meta skuid %d-%d jump worker\n", $2, $2 + $3 - 1 }' "$SUBUID"
+}
+
+is_open() { [ -r "$CONF/egress" ] && [ "$(<"$CONF/egress")" = open ]; }
+
+# With "none", the allow list is left out. Each address has a rule of its own:
+# nft refuses a set whose ranges overlap. The parts are collected first, so
+# that a failure prints no rules.
+ruleset() { # [none]
+    local dns allow='' connected subuids
+    dns=$(dns_rules)
+    [ "${1:-}" = none ] || allow=$(allow_rules)
+    connected=$(connected_rules)
+    subuids=$(subuid_rules)
+
+    # The first line makes the delete work when there is no table yet. nft
+    # loads a file as one change, so there is no moment without rules.
+    echo "table inet $TABLE"
+    echo "delete table inet $TABLE"
+    if is_open; then return 0; fi
+    cat <<RULES
+table inet $TABLE {
+chain worker {
+ct direction reply ct state established,related accept
+ip daddr 127.255.255.254 udp dport 9 drop
+ip daddr 127.0.0.0/8 accept
+ip6 daddr ::1 accept
+$dns
+$allow
+meta nfproto ipv6 drop
+fib daddr type { local, broadcast, multicast } drop
+$(printf 'ip daddr %s drop\n' "${PRIVATE[@]}")
+$connected
+}
+chain output {
+type filter hook output priority 0; policy accept;
+meta skuid worker jump worker
+$subuids
+}
+}
+RULES
+}
+
+apply() {
+    local rules
+    # The watch service and an admin can get here at the same time.
+    # Only root may open the lock, or worker could hold it and block a reload.
+    umask 077
+    exec 9>"$LOCK"
+    flock -w 30 9 || { warn "another run holds $LOCK"; return 1; }
+    rules=$(ruleset)
+    if ! nft -c -f - <<<"$rules"; then
+        warn "nft refused the rules, loading them without the allow list"
+        rules=$(ruleset none)
+    fi
+    nft -f - <<<"$rules"
+}
+
+# A process of its own, so that a failure does not end the watch.
+reapply() { "$0" apply || warn "could not load the rules, any older ones stay"; }
+
+watch() {
+    local _
+    ip -o monitor address route | {
+        # Covers a change made before ip was listening.
+        sleep 1
+        reapply
+        while read -r _; do
+            # At once, then again when the rest has settled: the name servers
+            # of a new network arrive a little after its address.
+            reapply
+            sleep 2
+            while read -r -t 0.1 _; do :; done
+            reapply
+        done
+    }
+    warn "ip monitor ended"
+    return 1
+}
+
+case "${1:-apply}" in
+apply) apply ;;
+show) ruleset ;;
+remove) nft delete table inet "$TABLE" 2>/dev/null || true ;;
+watch) watch ;;
+*)
+    echo "usage: taskcrane-egress [apply|show|remove|watch]" >&2
+    exit 2
+    ;;
+esac

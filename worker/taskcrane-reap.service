@@ -1,0 +1,6 @@
+[Unit]
+Description=Clean old taskcrane sessions
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/taskcrane-reap

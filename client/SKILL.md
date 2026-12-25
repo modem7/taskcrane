@@ -1,0 +1,121 @@
+---
+name: linux-run
+description: Use when a task needs Linux-only software (a Linux build, a package or tool that is not on this machine, a Docker image, a test suite that needs Linux) and this machine has no Linux of its own. Sends the project to a stateless worker over ssh, runs the command in a throwaway container and brings the output back. Needs LINUX_RUN_HOST set.
+---
+
+# linux-run
+
+Run Linux-only work on a disposable worker. The agent, its memory and its settings stay on this machine; the worker only gets a project directory and a script, and keeps nothing afterwards.
+
+## When to use
+
+- The command needs Linux (a package, a toolchain, a service, a Docker image) and the local OS cannot run it.
+- Not for work that runs locally, and never for anything that needs secrets: the worker has none and gets none. Never put a token or password in a script or file you send.
+
+If `LINUX_RUN_HOST` is not set, say so and stop; do not guess a host. If the user names another Linux host to test on, use that instead.
+
+## How
+
+The script is `linux_run.py`, in the same folder as this file. Set `S` to its full path.
+
+```bash
+S="<folder of this SKILL.md>/linux_run.py"
+ID=$(python3 "$S" begin)                     # prints a session id
+python3 "$S" put "$ID" --src .               # tracked and untracked-not-ignored files, no secrets
+python3 "$S" exec "$ID" -- make test         # runs in `docker run --rm`, output streams back
+python3 "$S" get "$ID" --dest ./linux-out    # fetch the workdir (build output, logs)
+python3 "$S" end "$ID"                       # always: removes containers and workdir
+python3 "$S" doctor                          # is the worker set up and healthy? (read-only)
+```
+
+Docker work (on a machine with no Docker): without `--id`, one call does all five steps and always ends the session, which removes the images it made.
+
+```bash
+python3 "$S" docker --src . -- build .                           # build check only
+```
+
+To run what you built, keep one session and pass `--id` to each `docker` call:
+
+```bash
+ID=$(python3 "$S" begin)
+python3 "$S" put "$ID" --src .
+python3 "$S" docker --id "$ID" -- build -t app .
+python3 "$S" docker --id "$ID" -- run --rm app
+python3 "$S" end "$ID"                                           # always
+```
+
+The args after `--` go to the worker's own rootless Docker through its `docker` verb, with the sent project as the working directory. Only `build`, `run`, `images`, `ps` and `logs` are accepted, and options that give a container the worker itself (`--privileged`, `-v`/`--mount`, `--network host`, `--device`, `--cap-add`, `--security-opt`, `-H`) are refused, here and on the worker; a `build` may only use relative paths inside the sent project. `end` removes the session's containers and images. Containers are removed when the `docker` call that started them returns, `run -d` included, so run the whole check in one foreground `run`. `run` and `build` accept only a fixed list of options and refuse any other, and a `build` cannot take the name of a job image. Every build uses one pinned version of `docker/dockerfile`, which the worker pulls from Docker Hub once: `# syntax=` lines are ignored and `BUILDKIT_SYNTAX` is refused, so features that need a newer or labs frontend may fail. A build with a buildx policy beside its Dockerfile (`Dockerfile.rego`) is refused. The build cache is shared between sessions and outlives them, so keep secrets out of it. Every taskcrane worker has the `docker` verb; an older worker answers "unknown verb".
+
+To test a commit, commit it, then `put --src .` with a clean `git status` (`put` also sends untracked files). Do not make a scratch copy of the source first, unless the repo's own instructions say to. If you must remove a temporary folder, delete it by its literal path, in a command of its own.
+
+On Windows use `py -3` in place of `python3`.
+
+| Option | Default | Effect |
+|---|---|---|
+| `--host` | `$LINUX_RUN_HOST` | Worker ssh alias |
+| `--image` | `$LINUX_RUN_IMAGE`, else `ubuntu:24.04` | Image for `put` and `exec`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
+| `--timeout` | `$LINUX_RUN_TIMEOUT`, else 600 | Seconds for `put`, `exec`, `docker` and `get`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
+| `--include-secrets` | off | Option of `put` and `docker`, given after the verb: also send `.env*` files and `.ssh` folders. Not with `docker --id` |
+| `docker --src DIR --dest DIR --id ID` | `.`, none, none | Options of the `docker` verb, given after it. `--id` uses a session you `put` to and does not end it; not with `--src`. `--image` only picks the image that unpacks the project (needs `tar`) |
+| `--backend` | `$LINUX_RUN_BACKEND`, else `static-vm` | Only `static-vm` exists |
+| `exec -f FILE` | | Run a script from a file (`-` for stdin) instead of a command after `--` |
+
+Put `--host`, `--backend`, `--image` and `--timeout` before the verb; a verb's own options go after it (`linux_run.py --image debian:12 exec ID -- cmd`); `exec` takes only `-f` after it.
+
+`put` and `docker` do not send files named `.env*` or anything under a `.ssh` folder (as named or as a link or junction resolves), and name what they left out on stderr. The worker is meant to hold no secrets: send these only when the user says to, with `--include-secrets`. Other secret files are not recognised.
+
+`get` leaves these out, says so on stderr and extracts the rest:
+
+- every symlink and hard link, wherever it points (of files that are hard-linked to each other in the job, at most the first in the archive arrives, and none of them if `get` leaves that name out, for example a `HEAD` or a file in `.git`);
+- anything that would write into a `.git`;
+- a file named `HEAD` (in any case): it is never copied back, so a bare repository does not arrive as one;
+- anything into or below a folder of `--dest` that already holds a `HEAD` file or link (a folder called `head` is copied and blocks nothing);
+- a name with a drive (`C:x`) or a `..`, more than 64 parts deep, or with a backslash (on Linux and macOS);
+- on Windows, a name it cannot write: one with `<>:"|?*` or a control character, or a device name, with or without an extension (`nul`, `aux.c`, `com1.txt`);
+- special files (a FIFO or a device), and names that lead outside `--dest`, for example through a link already in it (on Windows also a junction to another drive);
+- a file where `--dest` has a folder or a link to a folder, and a folder (or anything inside it) where `--dest` has a file.
+
+A skipped entry changes nothing in `--dest`, and the rest still arrives. A disk error or a broken transfer stops `get` with an error.
+
+No link is created, and a link in the job removes nothing in `--dest`. To bring links back, pack them into a file in the job and `get` that (`tar -cf out.tar dir`, then unpack it yourself only if you trust the job), or copy what they point to with `cp -L` (`cp -rL dir copy`).
+
+A file replaces a file, or a link to a file, already at its name instead of writing through it. A link to a folder is not replaced: `get` skips that file and warns.
+
+`exec` exits with the command's exit code; ssh's own failure is also 255, so a 255 can be either. `get` has no size limit and `put` holds the archive in memory: keep projects and outputs small. Outside a git tree `put` sends every file except `.git` (and the files above) and warns. In a git tree that `git` cannot list (no `git`, or a broken or untrusted repository) it sends nothing and says why. The workdir is `/work` in the container and is the only thing it can see.
+
+## Limits and sessions
+
+- `exec` and `docker run` get at most 4 GB of memory, 4 CPUs (fewer if the worker has fewer) and 512 processes. `docker build` has no memory or CPU limit.
+- A session sees its own work: `docker ps` and `docker images` list only its containers and the images it built, `docker logs` reads only its containers, and it cannot run another live session's image or build over its name. This is not secrecy between sessions.
+- While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit 124; `put` waits at most 2 minutes). `exec` and `put` can overlap, and `docker ps`, `images` and `logs` never wait. Exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work.
+- `put` and `exec` pull an image with no tag or `:latest` each time, and use the worker's copy if the pull fails. Other tags and digests are pulled only when missing.
+- `get` needs Python 3.10.12, 3.11.4, 3.12 or later on this machine (the `tarfile` data filter). It fails after the job has run, so check this first.
+
+## Browser tests
+
+Browser or Playwright tests need `--image ghcr.io/modem7/tooling-linux-worker-browser`; without its libraries Chromium does not start (exit 127). Install the browser for the project's own Playwright version in the same job as the tests:
+
+```bash
+python3 "$S" --image ghcr.io/modem7/tooling-linux-worker-browser exec "$ID" -f browser-test.sh
+```
+
+```sh
+# browser-test.sh: put the project's Playwright version and test command here
+export PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64
+uv run --no-project --python 3.12 --with 'playwright==1.55.0' sh -c 'playwright install chromium && python tests/browser.py'
+```
+
+- The override is for older releases (1.52 to 1.57 tested), which otherwise refuse to install on the image's Ubuntu 26.04 (`does not support chromium on ubuntu26.04-x64`).
+- `--python 3.12` is for older releases too: 1.48 does not install on the image's own Python 3.14.
+- Do not add `--with-deps`: it needs `apt-get`, which does not work in a job.
+- The image has no Node, so this covers Python Playwright only.
+
+## Rules
+
+- Always run `end` when done, including after a failure. A crashed session is also removed by the worker's reaper after a number of hours, but do not rely on it.
+- Each `exec` is a fresh container and runs with no capabilities, so `apt-get install` does not work (downloads succeed, then `dpkg` fails on packages that need `chown`). Do not try to install system packages in a job: use an image that already has the tools, and add a missing one to that image. A tool with a plain binary or user-space installer (for example `uv` or `pip` into a venv) can still be installed in the same script. The workdir carries over between calls.
+- A job has internet access. By default the worker blocks it from the local network and from the worker's own addresses, and `docker run -p` may publish only on loopback (`-p 127.0.0.1:8080:80`). Only the worker's owner can change this, on the worker; nothing you send can. If a job needs a LAN host, say so and ask; do not work around it. `doctor` shows `egress=blocked` or `egress=open` (filter off, so jobs reach the local network). `egress=down` means the filter should be loaded and is not: `put`, `exec` and `docker` refuse until the owner restarts `taskcrane-egress`. An older worker reports no `egress` and may not filter at all. The worker has no secrets. Treat the worker as untrusted for output you bring back: read `get` results before running anything from them.
+- On a current worker an expired `exec` is killed and removed by the worker (exit 124). If the worker itself does not answer, the container may keep running until `end` or the reaper removes it. Run `end`.
+- If a call fails or `LINUX_RUN_HOST` looks wrong, run `doctor` before anything else: it names the failing check. `doctor --line` is the quiet form for a SessionStart hook.
+- If the task needs a tool that is not installed on this machine, do not install it silently: ask the user whether to install it here or run the task on the worker.
+- Do not use this to reach other machines, and do not edit the worker's own config; it accepts only the five verbs, `docker` and the read-only `status`.

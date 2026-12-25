@@ -1,0 +1,880 @@
+#!/bin/bash
+# ssh forced command for the taskcrane worker (set by ForceCommand in
+# 99-taskcrane.conf; the key line is "no-pty,... ssh-ed25519 AAAA...").
+# It accepts only these verbs (SSH_ORIGINAL_COMMAND):
+#   begin              print a new session id, create its workdir
+#   put ID IMAGE       extract a tar stream from stdin into the workdir, inside
+#                      a throwaway container (IMAGE must have tar)
+#                      (refused, like exec and docker, when the network
+#                      filter is wanted and not loaded).
+#                      put and exec first pull an IMAGE with no tag or :latest,
+#                      so a new release is used; the cached copy is used if the
+#                      pull fails. Other tags and digests are pulled only if
+#                      missing. A copy that an ended session built is never
+#                      used: it is untagged, or the call is refused.
+#                      put waits at most 2 minutes for a docker call
+#   exec ID IMAGE [SECONDS]
+#                      run the script on stdin in a throwaway container; killed
+#                      after SECONDS (default 600, at most 7200; a missing or
+#                      invalid value means the default), exit status 124
+#   docker ID [SECONDS]
+#                      run `docker SUBCOMMAND ARGS` on this host's rootless
+#                      Docker with the workdir as the current directory; the
+#                      arguments come NUL-separated on stdin. Only build, run,
+#                      images, ps and logs are accepted, run and
+#                      build take only listed options, and what it
+#                      creates carries the session label so `end` removes it.
+#                      A build is tagged only after that label is found on it,
+#                      and only the Dockerfile frontend named below builds.
+#                      While the network filter is on, `run` may publish ports
+#                      only on loopback. `run` gets the limits of exec, and may
+#                      ask for less memory or CPU but not more. `ps` and
+#                      `images` list only what carries this session's label,
+#                      and `logs` takes only such a container.
+#                      Killed after SECONDS (as for exec), exit status 124
+#   get ID             write the workdir as a tar stream to stdout
+#   end ID             remove the session's containers, images (built or pulled
+#                      by its docker calls) and workdir
+#   status             read-only health report, key=value lines (version=8;
+#                      firstboot=done|running|failed|incomplete;
+#                      egress=blocked|open|down)
+# Jobs are kept off the local network by taskcrane-egress, which runs as root.
+# This shell cannot load its rules; it refuses work when they are not there.
+# One `docker` build or run has a session to itself; `exec` and `put` calls can
+# overlap (see take_lock), and ps, images and logs never wait. Waiting for
+# another call counts against SECONDS.
+# Every verb refuses a terminal on stdin or stdout before it does anything, but
+# over ssh this guard never fires: the key has no-pty, so sshd refuses the pty
+# first (see the note above the guard).
+set -euo pipefail
+
+export PATH="$HOME/bin:/usr/local/bin:/usr/bin:/bin"
+DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+export DOCKER_HOST
+# buildx otherwise runs git in the build context, here on the worker: a .git/config
+# written by a job can make git run a program.
+export BUILDX_GIT_INFO=false BUILDX_GIT_LABELS=false
+# Without buildx docker would use its old builder, which reads .dockerignore here on
+# the worker and does not know the pinned frontend. This makes such a build fail.
+export DOCKER_BUILDKIT=1
+ROOT="$HOME/work"
+MARKER=/var/lib/taskcrane/install-done
+FAILED_MARKER=/var/lib/taskcrane/install-failed
+RUNNING_FLAG=/run/taskcrane-install.running
+STATUS_VERSION=8
+EGRESS_FILE=/etc/taskcrane/egress
+# taskcrane-egress always drops what is sent here while its rules are loaded.
+PROBE_ADDR=/dev/udp/127.255.255.254/9
+# By path: what answers the probe is not left to PATH, which starts in $HOME.
+PROBE_SHELL=/bin/bash
+DEFAULT_SECONDS=600
+MAX_SECONDS=7200
+PULL_SECONDS=120
+# put is not told how long the client waits (600 s unless set otherwise), so its
+# wait and its pull are short enough to leave time for the files. Its container
+# may run as long as the longest job.
+PUT_WAIT_SECONDS=120
+PUT_SECONDS=$MAX_SECONDS
+# For docker calls that only ask or clean up.
+DOCKER_SECONDS=30
+MAX_MEMORY_GB=4
+# The frontend that every build uses: BuildKit then ignores the Dockerfile's
+# "# syntax=" line, in all its forms. Another one is a program of the Dockerfile's
+# choice, which need not add our label. The digest is that of the multi-arch index;
+# with it, no image that a session gives this name is used. Renovate updates this
+# line (see renovate.json) and tests/e2e.sh builds with it.
+FRONTEND_IMAGE=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+FRONTEND=(--build-arg "BUILDKIT_SYNTAX=$FRONTEND_IMAGE")
+
+# The image IDs present before a session's first docker build or run are written
+# to $ROOT/ID.images (outside the workdir, so `get` never returns it). `end`
+# removes every image that is not in that list and is not a job image from
+# /etc/taskcrane/images: what the session built or pulled. An image labelled by
+# another session stays, and so does one in use (rmi without -f refuses); one
+# that another session only pulled is pulled again next time.
+IMAGE_LIST=/etc/taskcrane/images
+# A docker command that must not keep the session's lock when Docker hangs.
+brief_docker() { timeout -s KILL "$DOCKER_SECONDS" docker "$@"; }
+snapshot_images() {
+    local list
+    [ ! -f "$ROOT/$id.images" ] || return 0
+    # Not straight into the file: a list cut short would make `end` remove
+    # images that were there before.
+    list=$(brief_docker images -a -q --no-trunc) || die "docker did not answer"
+    sort -u <<<"$list" >"$ROOT/$id.images"
+}
+remove_session_images() {
+    [ -f "$ROOT/$id.images" ] || return 0
+    local keep iid ref img all
+    keep=$(cat "$ROOT/$id.images")
+    if [ -r "$IMAGE_LIST" ]; then
+        while read -r img; do
+            [ -n "$img" ] || continue
+            keep+=$'\n'$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)
+        done <"$IMAGE_LIST"
+    fi
+    # In this order, so that another session's build is never in the first list
+    # only. This session's own labelled images are gone by now.
+    all=$(brief_docker images -a --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}') ||
+        die "docker did not answer"
+    keep+=$'\n'$(brief_docker images -a -q --no-trunc --filter label=taskcrane-session) ||
+        die "docker did not answer"
+    while read -r iid ref; do
+        [ -n "$iid" ] || continue
+        grep -qxF "$iid" <<<"$keep" && continue
+        [ "$ref" != "<none>:<none>" ] || ref=$iid
+        docker rmi "$ref" >/dev/null 2>&1 || true
+    done <<<"$all"
+    rm -f "$ROOT/$id.images"
+}
+
+die() { echo "taskcrane-shell: $*" >&2; exit 2; }
+
+# A job can leave folders without write permission, and files of another user of
+# its container (another uid of ours), which only root in the user namespace can
+# remove. rootlesskit starts a command as that root.
+remove_tree() { # DIR
+    chmod -R u+w -- "$1" 2>/dev/null || true
+    rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
+}
+
+# Takes the session's lock: -x (alone) for docker build and run, -s (shared) for
+# exec and put.
+# Without it a job could swap a checked build path for a symlink before docker
+# reads it, and a docker call would remove a running exec's container.
+# The lock belongs to the open file, so docker and its helpers inherit it: a
+# build that outlives this shell still reads the workdir and must still hold it.
+# That cannot block for good: every wait has a limit, and `end` does not wait. It
+# renames the workdir and removes the lock file first, so a call that was waiting
+# stops here instead of starting a container in a session that is going away.
+take_lock() { # -s|-x SECONDS
+    local file="${ROOT:?}/${id:?}.lock" fd rc=0
+    exec {fd}<>"$file"
+    flock "$1" -w "$2" "$fd" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        echo "taskcrane-shell: waited ${2}s for another call of this session" >&2
+        exit 124
+    fi
+    [ "$rc" -eq 0 ] || die "cannot lock the session"
+    # The session ended before the lock file was opened: do not leave a new one.
+    [ -d "$ROOT/$id" ] || rm -f -- "${ROOT:?}/${id:?}.lock"
+    [ "$file" -ef "/dev/fd/$fd" ] || die "no such session"
+}
+
+# Sets $owner to the id of the session that built an image; empty for any other
+# image. Fails when the image is not on this machine. Not for use in $(...): no
+# answer from docker must end the call, not count as "no such image".
+image_session() {
+    local rc=0
+    owner=$(brief_docker image inspect -f \
+        '{{with .Config}}{{with .Labels}}{{index . "taskcrane-session"}}{{end}}{{end}}' "$1" 2>/dev/null) || rc=$?
+    [ "$rc" -le 1 ] || die "docker did not answer"
+    [[ $owner =~ ^[0-9a-f]{16}$ ]] || owner=
+    return "$rc"
+}
+
+# Runs a function that looks at an image name and then changes what it leads to,
+# with no other session doing the same. The file is hidden from the reaper, which
+# removes lock files that belong to no session.
+with_names_lock() { # FUNCTION ARGS...
+    local fd rc=0
+    exec {fd}>>"$ROOT/.names"
+    flock -w 60 "$fd" || die "another session is still changing image names"
+    "$@" || rc=$?
+    exec {fd}>&-
+    return "$rc"
+}
+
+# With the names lock: a session may take over an ended one's name.
+untag_ended() { # IMAGE
+    image_session "$1" || return 0
+    [[ -n $owner && ! -d $ROOT/$owner ]] || return 0
+    brief_docker rmi "$1" >/dev/null 2>&1 || true
+}
+
+# For put, exec and run: another session's image may hold anything under any name,
+# a public one included. A live session's is refused. What an ended session left is
+# untagged, so that docker pulls the real image; without -f, so that one in use
+# stays and is refused. What counts is what the name leads to afterwards: nothing,
+# or an image no session built, is fine, whoever removed the old one.
+check_image_session() {
+    image_session "$1" || return 0
+    [[ -n $owner && $owner != "$id" ]] || return 0
+    [ ! -d "$ROOT/$owner" ] || die "image $1 belongs to another session"
+    with_names_lock untag_ended "$1"
+    image_session "$1" || return 0
+    [ -z "$owner" ] || die "image $1 was left by an ended session and cannot be removed"
+}
+
+# `docker run` pulls only a missing image, so a cached "latest" would stay on the
+# old release. An image a live session built (it has our label and the workdir is
+# there) is left alone: pulling its name would replace it with a stranger's.
+# stdin is the job's tar or script, so the pull must not read it.
+refresh_image() { # IMAGE SECONDS
+    local last=${1##*/}
+    [[ $1 != *@* ]] || return 0
+    [[ $last != *:* || $last == *:latest ]] || return 0
+    image_session "$1" || true
+    [[ -z $owner || ! -d $ROOT/$owner ]] || return 0
+    timeout -s KILL "$2" docker pull --quiet "$1" </dev/null >/dev/null ||
+        echo "taskcrane-shell: could not pull $1, using the cached copy if there is one, unless an ended session built it" >&2
+}
+
+# Sets $image_id to the ID of the image to run, and pulls the image first as
+# `docker run` would (POLICY is its --pull). The caller runs the ID: another
+# session can give the name to an image of its own at any moment, also between a
+# check of the name and docker's own look at it. What is checked last is the ID.
+resolve_image() { # IMAGE POLICY SECONDS [PLATFORM [--quiet]]
+    local start=$SECONDS rc=0 platform=()
+    [ -z "${4:-}" ] || platform=(--platform "$4")
+    check_image_session "$1"
+    case "$2" in
+        always) rc=1 ;;
+        never) ;;
+        *) brief_docker image inspect "${platform[@]}" "$1" >/dev/null 2>&1 || rc=1 ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        rc=0
+        # stdin is the job's tar or script, and stdout is the job's output.
+        timeout -s KILL "$3" docker pull "${platform[@]}" ${5:+"$5"} "$1" </dev/null >&2 || rc=$?
+        if timed_out "$rc" "$start" "$3"; then
+            echo "taskcrane-shell: pulling $1 took longer than the ${3}s left" >&2
+            exit 124
+        fi
+        # 125 as from `docker run`. An image that is there but could not be seen
+        # to have the platform (an older docker cannot tell) is left to docker.
+        if [ "$rc" -ne 0 ] && { [ "$2" = always ] || ! image_session "$1"; }; then exit 125; fi
+    fi
+    rc=0
+    image_id=$(brief_docker image inspect -f '{{.Id}}' "$1" 2>/dev/null) || rc=$?
+    [ "$rc" -le 1 ] || die "docker did not answer"
+    if [ -z "$image_id" ] || ! image_session "$image_id"; then
+        echo "taskcrane-shell: there is no image $1" >&2
+        exit 125
+    fi
+    [[ -z $owner || $owner == "$id" ]] || die "image $1 belongs to another session"
+}
+
+# Sets $cpus and $limits, for the containers that run a job's own code.
+set_limits() {
+    # Docker refuses more CPUs than the machine has.
+    cpus=$(nproc)
+    [ "$cpus" -le 4 ] || cpus=4
+    limits=(--security-opt no-new-privileges
+        --memory "${MAX_MEMORY_GB}g" --cpus "$cpus" --pids-limit 512)
+}
+
+# The last --memory or --cpus wins, so a value from the client replaces ours. To
+# docker 0 means no limit, and it rounds a fraction of a byte down to 0.
+check_memory() { # OPTION VALUE
+    if ! [[ ${2,,} =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)([bkmgtp]?)(i?b)?$ ]] ||
+        ! LC_ALL=C awk -v n="${BASH_REMATCH[1]}" -v unit="${BASH_REMATCH[2]:-b}" -v max="$MAX_MEMORY_GB" \
+            'BEGIN { b = n * 1024 ^ (index("bkmgtp", unit) - 1); exit !(b >= 1 && b <= max * 1024 ^ 3) }'; then
+        die "docker option $1 $2 is not allowed: at most ${MAX_MEMORY_GB}g"
+    fi
+}
+check_cpus() { # OPTION VALUE
+    if ! [[ $2 =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] ||
+        ! LC_ALL=C awk -v n="$2" -v max="$cpus" 'BEGIN { exit !(n > 0 && n <= max) }'; then
+        die "docker option $1 $2 is not allowed: at most $cpus"
+    fi
+}
+
+# Prints blocked (the rules are loaded), open (the owner turned the filter off)
+# or down (wanted but not proven to be there). The mode file alone says nothing
+# about the rules: `nft flush ruleset` removes them and leaves it. Only the send
+# failing with "Operation not permitted" shows that they are loaded.
+egress_state() {
+    local err
+    # $0 is for the shell that runs the probe to expand.
+    # shellcheck disable=SC2016
+    if [ -r "$EGRESS_FILE" ] && [ "$(<"$EGRESS_FILE")" = open ]; then
+        echo open
+    elif ! err=$(LC_ALL=C "$PROBE_SHELL" -c 'echo x >"$0"' "$PROBE_ADDR" 2>&1) &&
+        [[ $err == *'Operation not permitted'* ]]; then
+        echo blocked
+    else
+        echo down
+    fi
+}
+
+# Sets $egress for the verbs that start containers, and stops them when down.
+require_egress() {
+    egress=$(egress_state)
+    [ "$egress" != down ] || die "egress rules are not loaded"
+}
+
+# A label of ours on a job's container would hide it from `end`.
+check_label() {
+    [[ $1 != taskcrane-session && $1 != taskcrane-session=* ]] || die "docker label $1 is not allowed"
+}
+
+# `docker run` options up to the image; what follows the image is the
+# container's own command. Anything not listed is refused, so a mount cannot
+# be slipped in as -v, --mount, --volumes-from or bundled as -iv.
+# Sets $run_image, empty when there is none (docker then refuses), $run_opts and
+# $run_cmd, what comes before and after it, and for resolve_image $run_pull,
+# $run_platform and $run_quiet. --pull is left out of $run_opts.
+check_run_args() {
+    local a name val words
+    run_image='' run_opts=() run_cmd=() run_pull=missing run_platform='' run_quiet=''
+    while [ $# -gt 0 ]; do
+        a=$1
+        shift
+        case "$a" in
+            --)
+                run_opts+=("$a")
+                run_image=${1:-}
+                [[ $run_image != -* ]] || die "bad image name"
+                run_cmd=("${@:2}")
+                return 0 ;;
+            --rm|--interactive|--tty|--detach|--init|--read-only|--quiet)
+                [ "$a" != --quiet ] || run_quiet=--quiet
+                run_opts+=("$a")
+                continue ;;
+            --env|--workdir|--user|--publish|--memory|--cpus|--name|--entrypoint|--label|--network|--net|--platform|--pull|--shm-size|--tmpfs|--stop-timeout|--hostname|--cap-drop|-[ewupmlh])
+                [ $# -gt 0 ] || die "docker option $a needs a value"
+                name=$a val=$1
+                words=("$a" "$1")
+                shift ;;
+            --env=*|--workdir=*|--user=*|--publish=*|--memory=*|--cpus=*|--name=*|--entrypoint=*|--label=*|--network=*|--net=*|--platform=*|--pull=*|--shm-size=*|--tmpfs=*|--stop-timeout=*|--hostname=*|--cap-drop=*)
+                words=("$a")
+                name=${a%%=*} val=${a#*=} ;;
+            -[ewupmlh]?*)
+                words=("$a")
+                name=${a:0:2} val=${a:2}
+                [[ $val != =?* ]] || val=${val#=} ;;
+            -*)
+                [[ $a =~ ^-[idtq]+$ ]] || die "docker option $a is not allowed"
+                [[ $a != *q* ]] || run_quiet=--quiet
+                run_opts+=("$a")
+                continue ;;
+            *)
+                run_image=$a run_cmd=("$@")
+                return 0 ;;
+        esac
+        case "$name" in
+            --network|--net)
+                [[ $val == none || $val == bridge || $val == default ]] || die "docker option $name $val is not allowed" ;;
+            --label|-l) check_label "$val" ;;
+            --platform) run_platform=$val ;;
+            --pull)
+                [[ $val =~ ^(always|missing|never)?$ ]] || die "docker option $name $val is not allowed"
+                run_pull=${val:-missing}
+                continue ;;
+            --memory|-m) check_memory "$name" "$val" ;;
+            --cpus) check_cpus "$name" "$val" ;;
+            --publish|-p)
+                # The filter only sees what jobs send, so it cannot stop the
+                # LAN connecting in to a published port.
+                [[ $egress == open || $val =~ ^(127\.0\.0\.1|\[::1\]):[0-9-]*:[0-9-]+(/(tcp|udp|sctp))?$ ]] ||
+                    die "docker option $name $val is not allowed: publish on 127.0.0.1 only" ;;
+        esac
+        run_opts+=("${words[@]}")
+    done
+}
+
+# An image name without its registry alias, tag or digest.
+image_repo() {
+    local r=${1%@*}
+    r=${r#docker.io/}
+    r=${r#index.docker.io/}
+    r=${r#registry-1.docker.io/}
+    r=${r#library/}
+    [[ ${r##*/} != *:* ]] || r=${r%:*}
+    printf '%s\n' "$r"
+}
+
+# A build may not take a job image's name, nor the name of an image that no session
+# or another live one built: other sessions run jobs in those.
+check_tag() {
+    local img
+    if [ -r "$IMAGE_LIST" ]; then
+        while read -r img; do
+            [ -n "$img" ] || continue
+            [ "$(image_repo "$1")" != "$(image_repo "$img")" ] || die "docker tag $1 is not allowed"
+        done <"$IMAGE_LIST"
+    fi
+    image_session "$1" || return 0
+    [[ $owner == "$id" || (-n $owner && ! -d $ROOT/$owner) ]] || die "docker tag $1 is not allowed: this session did not build that image"
+}
+
+# `docker logs`: listed options, and one container, which must be the session's.
+# Puts its ID in $dargs in place of its name: without the lock, the name can pass
+# to another session's container before docker reads the logs.
+check_logs_args() {
+    local a cid label options=1 containers=() total=$# at=0
+    while [ $# -gt 0 ]; do
+        a=$1
+        shift
+        if [ "$options" -eq 1 ]; then
+            case "$a" in
+                --)
+                    options=0
+                    continue ;;
+                --details|--follow|--timestamps|--details=*|--follow=*|--timestamps=*) continue ;;
+                --since=*|--until=*|--tail=*) continue ;;
+                --since|--until|--tail)
+                    [ $# -gt 0 ] || die "docker option $a needs a value"
+                    shift
+                    continue ;;
+                -*)
+                    [[ $a =~ ^-([ft]+|[ft]*n.*)$ ]] || die "docker option $a is not allowed"
+                    if [[ $a =~ ^-[ft]*n$ ]]; then
+                        [ $# -gt 0 ] || die "docker option $a needs a value"
+                        shift
+                    fi
+                    continue ;;
+            esac
+        fi
+        containers+=("$a")
+        at=$((total - $#))
+    done
+    [ "${#containers[@]}" -eq 1 ] || die "docker logs needs one container"
+    read -r cid label < <(brief_docker container inspect \
+        -f '{{.Id}} {{index .Config.Labels "taskcrane-session"}}' "${containers[0]}" 2>/dev/null) || label=
+    [ "$label" = "$id" ] || die "this session has no container ${containers[0]}"
+    # ${dargs[0]} is "logs" itself, so the positions match.
+    dargs[at]=$cid
+}
+
+# Sets $resolved to a path with its links followed. A newline in it is refused:
+# "$(...)" drops a trailing one, so the path checked would not be the one used.
+resolve() { # PATH
+    resolved=$(realpath -e -- "$1" 2>/dev/null && echo .) || return 1
+    resolved=${resolved%$'\n.'}
+    [[ $resolved != *$'\n'* ]]
+}
+
+# True when a build path, symlinks followed, stays inside the sent project.
+# ".." is refused outright: docker removes it before following symlinks and
+# realpath after, so the two can end up in different places.
+# Leaves the project's path in $base and the build path's in $resolved.
+inside_workdir() {
+    [[ $1 != /* && /$1/ != */../* ]] || return 1
+    resolve "$ROOT/$id" || return 1
+    base=$resolved
+    resolve "$base/$1" || return 1
+    [[ $resolved == "$base" || $resolved == "$base"/* ]]
+}
+
+# Sets $rel to the path of a folder that inside_workdir accepts, without links. Another
+# session can own a part of a path that leads out and back, and change it after the check.
+# The "./" keeps docker from taking a folder's name for a URL or for stdin.
+real_dir() { # DIR
+    inside_workdir "$1" || return 1
+    rel=.
+    [[ $resolved == "$base" ]] || rel=./${resolved#"$base"/}
+}
+
+# What docker looks for beside the Dockerfile. buildx itself opens a policy, as this
+# user and through links, even with `--policy disabled=true`, and an error in it shows
+# the line. So a build that has one is refused: ignoring a policy would be worse.
+# The frontend reads the ignore files inside its container; no link out for them either.
+check_beside() { # CONTEXT DOCKERFILE
+    local dir=. name=${2##*/} f
+    local names=("$name")
+    [[ $2 != */* ]] || dir=${2%/*}
+    # buildx takes the one for the other when only that one is there.
+    [[ $name != [Dd]ockerfile ]] || names=(Dockerfile dockerfile)
+    local ignore=("$1/.dockerignore")
+    for name in "${names[@]}"; do
+        f=$dir/$name.rego
+        if [ -e "$ROOT/$id/$f" ] || [ -L "$ROOT/$id/$f" ]; then
+            die "docker build policies are not supported: $f"
+        fi
+        ignore+=("$dir/$name.dockerignore")
+    done
+    for f in "${ignore[@]}"; do
+        if [ -e "$ROOT/$id/$f" ] || [ -L "$ROOT/$id/$f" ]; then
+            inside_workdir "$f" || die "docker build path $f is not allowed"
+        fi
+    done
+}
+
+# `docker build`: listed options only, and exactly one context, which like the
+# Dockerfile must be inside the sent project (no URL, no stdin).
+# Sets $build_tags, for tag_build, $build_context, and $build_args: the options left.
+check_build_args() {
+    local a name val f words context='' file='' contexts=0 options=1
+    build_tags=() build_args=() build_context=
+    while [ $# -gt 0 ]; do
+        a=$1
+        shift
+        name=
+        words=("$a")
+        if [ "$options" -eq 1 ]; then
+            case "$a" in
+                --)
+                    options=0
+                    continue ;;
+                --quiet|--no-cache|--pull|--load|-q)
+                    build_args+=("$a")
+                    continue ;;
+                --tag|--file|--build-arg|--target|--progress|--platform|--label|--network|-[tf])
+                    [ $# -gt 0 ] || die "docker option $a needs a value"
+                    name=$a val=$1
+                    words+=("$1")
+                    shift ;;
+                --tag=*|--file=*|--build-arg=*|--target=*|--progress=*|--platform=*|--label=*|--network=*)
+                    name=${a%%=*} val=${a#*=} ;;
+                -[tf]?*)
+                    name=${a:0:2} val=${a:2}
+                    [[ $val != =?* ]] || val=${val#=} ;;
+                -*) die "docker build option $a is not allowed" ;;
+            esac
+        fi
+        [ -z "$name" ] || [ -n "$val" ] || die "docker option $name needs a value"
+        case "$name" in
+            '')
+                context=$a
+                if ! inside_workdir "$a" || [ ! -d "$ROOT/$id/$a" ]; then
+                    die "docker build path $a is not allowed"
+                fi
+                contexts=$((contexts + 1))
+                continue ;;
+            --tag|-t)
+                check_tag "$val"
+                # Docker would say so only after the build.
+                [[ $(brief_docker image inspect "$val" 2>&1 >/dev/null) != *'invalid reference format'* ]] ||
+                    die "docker tag $val is not valid"
+                build_tags+=("$val")
+                continue ;;
+            --build-arg)
+                # Without "=" too: docker then takes the value from the environment.
+                [[ ${val%%=*} != BUILDKIT_SYNTAX ]] ||
+                    die "docker build arg BUILDKIT_SYNTAX is not allowed: builds use $FRONTEND_IMAGE" ;;
+            --file|-f)
+                file=$val
+                # A URL to docker, whatever folders of that name there are.
+                [[ $val != *://* ]] || die "docker build path $val is not allowed"
+                # A folder too: buildx would look for a policy under other names.
+                if ! inside_workdir "$val" || [ ! -f "$ROOT/$id/$val" ]; then
+                    die "docker build path $val is not allowed"
+                fi
+                continue ;;
+            --network)
+                [[ $val == none || $val == default ]] || die "docker option $name $val is not allowed" ;;
+            --label) check_label "$val" ;;
+        esac
+        build_args+=("${words[@]}")
+    done
+    [ "$contexts" -eq 1 ] || die "docker build needs one context directory"
+    real_dir "$context" || die "docker build path $context is not allowed"
+    build_context=$rel
+    if [ -n "$file" ]; then
+        # Only the folder: the name decides which ignore file counts.
+        f=.
+        [[ $file != */* ]] || f=${file%/*}
+        real_dir "$f" || die "docker build path $file is not allowed"
+        file=$rel/${file##*/}
+        build_args+=(-f "$file")
+    else
+        # The Dockerfile docker picks by itself must not be a link out either.
+        for f in Dockerfile dockerfile; do
+            if [ -e "$ROOT/$id/$build_context/$f" ] || [ -L "$ROOT/$id/$build_context/$f" ]; then
+                inside_workdir "$build_context/$f" || die "docker build path $context/$f is not allowed"
+            fi
+        done
+    fi
+    check_beside "$build_context" "${file:-$build_context/Dockerfile}"
+}
+
+# With the names lock: another session can have taken the name during the build.
+give_name() { # ID TAG
+    check_tag "$2"
+    brief_docker tag -- "$1" "$2" || die "could not tag the built image as $2"
+}
+
+# Names what a build made. Until then no other session can know it by a name, so
+# whatever built it, an image without our label never gets one. Docker gives its ID
+# in a file outside the workdir, which no job can change.
+tag_build() {
+    local image tag rc=0
+    image=$(cat "$ROOT/$id.iid" 2>/dev/null) || true
+    [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "docker gave no image ID for the build"
+    if ! image_session "$image" || [ "$owner" != "$id" ]; then
+        # A frontend can also return an image that was there already. It stays if it
+        # may be someone else's: labelled by another session, with a name or pulled
+        # by digest, from before this session, or not known to be newer.
+        grep -qxF -- "$image" "$ROOT/$id.images" 2>/dev/null || rc=$?
+        if [[ -z $owner && $rc -eq 1 && $(brief_docker image inspect \
+            -f '{{len .RepoTags}} {{len .RepoDigests}}' "$image" 2>/dev/null) == '0 0' ]]; then
+            brief_docker rmi "$image" >/dev/null 2>&1 || true
+        fi
+        [ -d "$ROOT/$id" ] || die "no such session"
+        die "the built image does not carry this session's label, so it is not kept"
+    fi
+    for tag in "${build_tags[@]}"; do
+        # In a subshell, so that a refusal does not skip what follows the loop.
+        (with_names_lock give_name "$image" "$tag") || { rc=$?; break; }
+    done
+    # `end` does not wait for a build. If it came before this look, it may have
+    # missed the image or its names; if it comes after, it finds them. The label
+    # is ours, so all of its names are.
+    if [ ! -d "$ROOT/$id" ]; then
+        brief_docker rmi -f "$image" >/dev/null 2>&1 || true
+        die "no such session"
+    fi
+    [ "$rc" -eq 0 ] || exit "$rc"
+}
+
+# A terminal means a person, not the client: the verbs move binary streams, and
+# begin would create a workdir whose id nobody receives. This only catches a run
+# with a terminal, such as a local one. Over ssh the key line's no-pty (or
+# "restrict") makes sshd refuse the pty first, so "ssh -tt ... begin" prints
+# "PTY allocation request failed", runs with no tty, passes this guard and still creates a workdir.
+# "end ID" (or the 12-hour reaper) removes it.
+if [ -t 0 ] || [ -t 1 ] || [ -n "${SSH_TTY:-}" ]; then
+    die "refusing a terminal (run without ssh -t)"
+fi
+
+read -r -a args <<<"${SSH_ORIGINAL_COMMAND:-}"
+verb=${args[0]:-}
+id=${args[1]:-}
+
+check_id() { [[ $id =~ ^[0-9a-f]{16}$ ]] || die "bad session id"; }
+# Also notes when the session was last used, for the reaper. Not in the workdir,
+# where a job could change it. Made if missing (a session of an older worker);
+# the reaper removes one that outlives its session.
+workdir() {
+    check_id
+    [ -d "$ROOT/$id" ] || die "no such session"
+    touch -- "$ROOT/$id.used"
+}
+check_image() { [[ ${1:-} =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]] || die "bad image name"; }
+
+# Prints the limit in seconds: a plain positive integer, clamped to the maximum.
+job_seconds() {
+    local s=${1:-}
+    if [[ $s =~ ^[0-9]{1,6}$ ]] && [ "$((10#$s))" -gt 0 ]; then
+        s=$((10#$s))
+        [ "$s" -le "$MAX_SECONDS" ] || s=$MAX_SECONDS
+        echo "$s"
+    else
+        echo "$DEFAULT_SECONDS"
+    fi
+}
+
+# Sets $name for a container that is removed when this shell exits. Removing by
+# name also covers the client going away mid-job.
+container_name() {
+    name="tc-$id-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    trap 'brief_docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+}
+
+# Prints what is left of a call's limit after waiting, at least 1. The client
+# waits little longer than the limit, so waiting must not add to it.
+seconds_left() { # LIMIT CALLED
+    local left=$(($1 - (SECONDS - $2)))
+    [ "$left" -gt 0 ] || left=1
+    echo "$left"
+}
+
+# True when `timeout -s KILL` stopped a command started at $SECONDS = START: it
+# reports 124, or 137 when it used KILL. A job can end with 137 by itself (out of
+# memory), so either status counts only once the limit has passed.
+timed_out() { # STATUS START LIMIT
+    [[ $1 -eq 124 || $1 -eq 137 ]] && ((SECONDS - $2 >= $3))
+}
+
+case "$verb" in
+begin)
+    id=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    mkdir -p "$ROOT/$id"
+    : >"$ROOT/$id.used"
+    echo "$id"
+    ;;
+put)
+    workdir
+    image=${args[2]:-}
+    check_image "$image"
+    take_lock -s "$PUT_WAIT_SECONDS"
+    require_egress
+    refresh_image "$image" "$PULL_SECONDS"
+    resolve_image "$image" missing "$PUT_SECONDS"
+    # Again: `end` can come during the pull, and docker makes a missing folder.
+    workdir
+    container_name
+    rc=0
+    start=$SECONDS
+    # Extract inside a container that sees only the workdir, so a symlink in
+    # the archive resolves in the container's filesystem, never on this host.
+    timeout -s KILL "$PUT_SECONDS" docker run --rm -i \
+        --name "$name" --label "taskcrane-session=$id" \
+        --network none --cap-drop ALL --security-opt no-new-privileges \
+        -v "$ROOT/$id:/work" -w /work \
+        --pull never "$image_id" tar -x -f - --no-same-owner -C /work || rc=$?
+    if timed_out "$rc" "$start" "$PUT_SECONDS"; then
+        echo "taskcrane-shell: put exceeded ${PUT_SECONDS}s and was killed" >&2
+        rc=124
+    fi
+    exit "$rc"
+    ;;
+exec)
+    workdir
+    image=${args[2]:-}
+    check_image "$image"
+    secs=$(job_seconds "${args[3]:-}")
+    called=$SECONDS
+    take_lock -s "$secs"
+    require_egress
+    # The pull counts against the job's limit too, and takes at most half of what
+    # is left of it.
+    pull_secs=$((($(seconds_left "$secs" "$called") + 1) / 2))
+    [ "$pull_secs" -le "$PULL_SECONDS" ] || pull_secs=$PULL_SECONDS
+    refresh_image "$image" "$pull_secs"
+    # Again: the rules can go while the image is pulled.
+    require_egress
+    resolve_image "$image" missing "$(seconds_left "$secs" "$called")"
+    require_egress
+    # As in put: `end` can come during the pull.
+    workdir
+    container_name
+    # The script to run comes on stdin, so no quoting problems. What the
+    # container may reach is up to taskcrane-egress (require_egress above).
+    # On expiry timeout kills the docker client with KILL (it ignores TERM) and
+    # the trap above removes the container, whose PID 1 (sh) would ignore TERM.
+    rc=0
+    set_limits
+    start=$SECONDS
+    left=$(seconds_left "$secs" "$called")
+    timeout -s KILL "$left" docker run --rm -i --sig-proxy=false \
+        --name "$name" --label "taskcrane-session=$id" \
+        --cap-drop ALL "${limits[@]}" \
+        -v "$ROOT/$id:/work" -w /work \
+        --pull never "$image_id" sh -s || rc=$?
+    if timed_out "$rc" "$start" "$left"; then
+        echo "taskcrane-shell: job exceeded ${secs}s and was killed" >&2
+        rc=124
+    fi
+    exit "$rc"
+    ;;
+docker)
+    workdir
+    secs=$(job_seconds "${args[2]:-}")
+    # The arguments are NUL-separated on stdin, so no quoting problems.
+    dargs=()
+    while IFS= read -r -d '' a; do dargs+=("$a"); done
+    [ "${#dargs[@]}" -gt 0 ] || die "docker needs arguments"
+    sub=${dargs[0]}
+    case "$sub" in
+        build|run|images|ps|logs) ;;
+        *) die "docker $sub is not allowed" ;;
+    esac
+    called=$SECONDS
+    # ps, images and logs only look, so they neither wait for a run or build nor
+    # clean up after one, and leave the list of images to the first of those.
+    case "$sub" in
+        build|run) take_lock -x "$secs" ;;
+        *) workdir ;;
+    esac
+    # Only now: the client decides how long the read above takes, another call how
+    # long the lock takes, and the rules or the mode can change meanwhile.
+    require_egress
+    set_limits
+    # Only known options pass (see check_run_args and check_build_args): the
+    # rootless Docker is the only thing between a job and this machine's files.
+    case "$sub" in
+        run) check_run_args "${dargs[@]:1}" ;;
+        build)
+            # The lock ends with the call that took it. A container can outlive
+            # that call, when it was killed, and still change the build's paths.
+            running=$(brief_docker ps -q --filter "label=taskcrane-session=$id") ||
+                die "docker did not answer"
+            [ -z "$running" ] || die "a container of this session is still running"
+            check_build_args "${dargs[@]:1}"
+            # After the client's options: docker uses the last value of an arg.
+            dargs=(build "${build_args[@]}" "${FRONTEND[@]}" --policy disabled=true -- "$build_context") ;;
+        logs) check_logs_args "${dargs[@]:1}" ;;
+    esac
+    cd "$ROOT/$id"
+    # build and run take --label, so `end` can find what they create.
+    # What follows is added before the client's own options.
+    case "$sub" in
+        build)     extra=(--label "taskcrane-session=$id" --iidfile "$ROOT/$id.iid") ;;
+        run)       extra=(--label "taskcrane-session=$id" "${limits[@]}") ;;
+        ps|images) extra=(--filter "label=taskcrane-session=$id") ;;
+        *)         extra=() ;;
+    esac
+    if [[ $sub == build || $sub == run ]]; then
+        snapshot_images
+        rm -f -- "$ROOT/$id.iid"
+        trap 'rm -f -- "$ROOT/$id.iid"
+            brief_docker ps -aq --filter "label=taskcrane-session=$id" |
+            xargs -r timeout -s KILL "$DOCKER_SECONDS" docker rm -f >/dev/null 2>&1 || true' EXIT
+    fi
+    # After the list of images, so that `end` removes one that is pulled here.
+    if [[ $sub == run && -n $run_image ]]; then
+        resolve_image "$run_image" "$run_pull" "$(seconds_left "$secs" "$called")" "$run_platform" "$run_quiet"
+        # Again: the session and the rules can go during a pull.
+        workdir
+        require_egress
+        dargs=(run --pull never "${run_opts[@]}" "$image_id" "${run_cmd[@]}")
+    fi
+    rc=0
+    start=$SECONDS
+    left=$(seconds_left "$secs" "$called")
+    timeout -s KILL "$left" docker "$sub" "${extra[@]}" "${dargs[@]:1}" || rc=$?
+    if timed_out "$rc" "$start" "$left"; then
+        echo "taskcrane-shell: docker exceeded ${secs}s and was killed" >&2
+        rc=124
+    fi
+    [[ $sub != build || $rc -ne 0 ]] || tag_build
+    exit "$rc"
+    ;;
+get)
+    workdir
+    tar -c -f - -C "$ROOT/$id" .
+    ;;
+end)
+    check_id
+    # The reaper takes over what a failed `end` leaves, but not one at work.
+    touch -c -- "$ROOT/$id.used"
+    # Before the rest, so that no new or waiting call gets the session (see take_lock). An
+    # `end` that failed leaves the new name; the next one, or the reaper, removes it.
+    if [ -d "$ROOT/$id" ] && [ ! -e "$ROOT/$id.ending" ]; then
+        mv -T -- "$ROOT/$id" "$ROOT/$id.ending"
+    fi
+    rm -f -- "${ROOT:?}/${id:?}.lock"
+    docker ps -aq --filter "label=taskcrane-session=$id" | xargs -r docker rm -f >/dev/null
+    docker images -a -q --filter "label=taskcrane-session=$id" | xargs -r docker rmi -f >/dev/null
+    remove_session_images
+    # The old name too: docker makes it when a container starts at this moment.
+    for dir in "${ROOT:?}/${id:?}" "${ROOT:?}/${id:?}.ending"; do
+        [ ! -e "$dir" ] || remove_tree "$dir" || die "cannot remove $dir"
+    done
+    # The lock again: a call that came in meanwhile makes a new one.
+    rm -f -- "${ROOT:?}/${id:?}.lock" "${ROOT:?}/${id:?}.used" "${ROOT:?}/${id:?}.iid"
+    ;;
+status)
+    # Read-only and quick (docker gets 2 s at most). version rises when a key
+    # is added or its meaning changes, so a client can tell old workers apart.
+    echo "version=$STATUS_VERSION"
+    # running: install.sh is running now (flag is in /run, so a reboot
+    # clears it); failed: it exited with an error; incomplete: neither (it
+    # never started, or was interrupted by a reboot).
+    if [ -f "$RUNNING_FLAG" ]; then
+        echo "firstboot=running"
+    elif [ -f "$MARKER" ]; then
+        echo "firstboot=done"
+    elif [ -f "$FAILED_MARKER" ]; then
+        echo "firstboot=failed"
+    else
+        echo "firstboot=incomplete"
+    fi
+    if timeout 2 docker info >/dev/null 2>&1; then echo "docker=ok"; else echo "docker=down"; fi
+    echo "egress=$(egress_state)"
+    free_mb=$(df -Pm "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')
+    echo "disk_free_mb=${free_mb:-0}"
+    if [ -d "$ROOT" ]; then
+        n=$(find "$ROOT" -mindepth 1 -maxdepth 1 -type d | wc -l)
+    else
+        n=0
+    fi
+    echo "work_dirs=$n"
+    ;;
+*)
+    die "unknown verb (begin, put, exec, docker, get, end, status)"
+    ;;
+esac

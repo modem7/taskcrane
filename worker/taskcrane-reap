@@ -1,0 +1,134 @@
+#!/bin/bash
+# Removes what a crashed or hung session left behind: labelled containers
+# (running ones too) older than MAX_HOURS (default 12), workdirs of sessions not
+# used for that long, and the images, lock files and image lists of sessions that
+# are gone. Then keeps the disk in check: old unused images, the build cache above
+# CACHE_MAX (default 10GB), and, with less than MIN_FREE_MB (default 10240) free,
+# every unused image and all build cache. Open sessions' builds are kept.
+set -euo pipefail
+
+export PATH="$HOME/bin:/usr/local/bin:/usr/bin:/bin"
+DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+export DOCKER_HOST
+ROOT="$HOME/work"
+MAX_HOURS=${MAX_HOURS:-12}
+cutoff=$(date -d "-${MAX_HOURS} hours" +%s)
+CACHE_MAX=${CACHE_MAX:-10GB}
+MIN_FREE_MB=${MIN_FREE_MB:-10240}
+IMAGE_LIST=/etc/taskcrane/images
+EGRESS_FILE=/etc/taskcrane/egress
+PROBE_ADDR=/dev/udp/127.255.255.254/9
+PROBE_SHELL=/bin/bash
+
+# As in taskcrane-shell: true when the owner turned the filter off, or the send
+# fails as it only does with the rules loaded.
+egress_ok() {
+    local err
+    if [ -r "$EGRESS_FILE" ] && [ "$(<"$EGRESS_FILE")" = open ]; then
+        return 0
+    fi
+    # $0 is for the shell that runs the probe to expand.
+    # shellcheck disable=SC2016
+    ! err=$(LC_ALL=C "$PROBE_SHELL" -c 'echo x >"$0"' "$PROBE_ADDR" 2>&1) &&
+        [[ $err == *'Operation not permitted'* ]]
+}
+
+# As in taskcrane-shell: files of another uid of ours need root in the user
+# namespace.
+remove_tree() { # DIR
+    chmod -R u+w -- "$1" 2>/dev/null || true
+    rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
+}
+
+# Not "container prune": it skips running containers, which are the hung ones.
+docker ps -aq --filter "label=taskcrane-session" | while read -r c; do
+    created=$(docker inspect -f '{{.Created}}' "$c" 2>/dev/null) || continue
+    if [ "$(date -d "$created" +%s)" -lt "$cutoff" ]; then
+        docker rm -f "$c" >/dev/null || true
+    fi
+done
+# True when a session's last call began more than MAX_HOURS ago. The time is that
+# of ID.used, which the shell touches; a job can give its workdir any time.
+unused() { # SESSION
+    [ -n "$(find "$1.used" -mmin "+$((MAX_HOURS * 60))" 2>/dev/null)" ]
+}
+
+# Removes ID, and ID.ending from an `end` or a run of this that failed.
+reap_session() { # SESSION
+    local session=$1 fd left=()
+    # From an older version: count from now. Where ID.used or the lock cannot be
+    # made (no inodes left), leave this session and go on to the next.
+    [ -e "$session.used" ] || { : >"$session.used"; } || return 0
+    unused "$session" || return 0
+    # A call that is still working holds the lock (see take_lock in
+    # taskcrane-shell). ps, images, logs and get do not take it, but note their
+    # time; look at that again, as a call can have come in since.
+    { : >>"$session.lock"; } || return 0
+    exec {fd}<>"$session.lock"
+    if flock -n -x "$fd" && unused "$session"; then
+        # As in `end`: renamed first, so that no call starts in it.
+        if [ -d "$session" ]; then
+            if [ ! -e "$session.ending" ] || remove_tree "$session.ending"; then
+                mv -T -- "$session" "$session.ending" || true
+            fi
+        fi
+        rm -f -- "$session.lock"
+        docker ps -aq --filter "label=taskcrane-session=${session##*/}" |
+            xargs -r docker rm -f >/dev/null || true
+        # ID.used stays with what cannot be removed, so the next run tries again.
+        [ ! -d "$session" ] || left+=("$session")
+        [ ! -e "$session.ending" ] || remove_tree "$session.ending" || left+=("$session.ending")
+        if [ "${#left[@]}" -gt 0 ]; then
+            echo "taskcrane-reap: cannot remove ${left[*]}, the next run tries again" >&2
+        fi
+    fi
+    exec {fd}>&-
+}
+for dir in "$ROOT"/*/; do
+    dir=${dir%/}
+    [ ! -d "$dir" ] || reap_session "${dir%.ending}"
+done
+
+# From here on the workdir says whether a session is there, not a file's age: a
+# session makes it first and loses it first. ID.ending: `end` still reads the list.
+for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.used; do
+    session=${file%.*}
+    [ -d "$session" ] || [ -d "$session.ending" ] || rm -f -- "$file"
+done
+
+# Labelled images that no live session owns: an ended session's, or a pulled one
+# that carries our label with a made-up value, which the prunes below would
+# otherwise spare for good. With -f, as in `end`: one can have several names.
+# Docker keeps one that a running container uses.
+docker images -a -q --no-trunc --filter "label=taskcrane-session" | sort -u | while read -r image; do
+    owner=$(docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' "$image" 2>/dev/null) || continue
+    if [[ ! ($owner =~ ^[0-9a-f]{16}$ && -d $ROOT/$owner) ]]; then
+        docker rmi -f "$image" >/dev/null 2>&1 || true
+    fi
+done || echo "taskcrane-reap: could not list the sessions' images" >&2
+
+# The label filter spares what a live session has built, however old the layers
+# in it are.
+docker image prune -af --filter "until=168h" --filter "label!=taskcrane-session" >/dev/null || true
+# buildx has this option, plain docker does not.
+docker builder prune -af --max-used-space "$CACHE_MAX" >/dev/null ||
+    echo "taskcrane-reap: could not cap the build cache at $CACHE_MAX" >&2
+
+free_mb=$(df -Pm "$HOME" | awk 'NR==2 {print $4}')
+if [ "$free_mb" -lt "$MIN_FREE_MB" ]; then
+    echo "taskcrane-reap: ${free_mb} MB free, removing every unused image and the build cache" >&2
+    docker image prune -af --filter "label!=taskcrane-session" >/dev/null || true
+    docker builder prune -af >/dev/null || true
+fi
+
+# The prunes can remove the images install.sh pulled (an image's age is its
+# build date): bring back any that are missing. Not fatal: a registry outage
+# must not fail the run. A pull goes through dockerd, so like a job it
+# waits for the network filter.
+if [ -f "$IMAGE_LIST" ] && egress_ok; then
+    while read -r img; do
+        [ -n "$img" ] || continue
+        docker image inspect "$img" >/dev/null 2>&1 ||
+            timeout 600 docker pull --quiet "$img" >/dev/null 2>&1 || true
+    done <"$IMAGE_LIST"
+fi

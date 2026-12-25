@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck install.sh tests/*.sh worker/taskcrane-shell worker/taskcrane-reap worker/taskcrane-egress proxmox/create-worker.sh
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: pytest
+        run: |
+          python -m pip install pytest==9.2.0
+          python -m pytest tests/py
+      - name: docker option filter
+        run: bash tests/test-docker-filter.sh
+      - name: disk clean-up
+        run: bash tests/test-reap-disk.sh
+      - name: job image pull
+        run: bash tests/test-job-image.sh
+      - name: installer arguments
+        run: bash tests/test-install-args.sh
+      - name: installer steps
+        run: bash tests/test-install-steps.sh
+      - name: network filter rules
+        run: bash tests/test-egress-rules.sh
+      - name: Proxmox script
+        run: bash tests/test-create-worker.sh
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install a worker and run a job on it
+        run: bash tests/e2e.sh

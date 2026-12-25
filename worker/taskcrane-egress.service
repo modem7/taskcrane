@@ -1,0 +1,15 @@
+[Unit]
+Description=Keep taskcrane jobs off the local network (nftables)
+# nftables.service empties the whole ruleset when it starts.
+After=network-pre.target nftables.service systemd-resolved.service
+# Loaded before the network is up. This does not order worker's Docker: that is
+# in the drop-in for user@<uid>.service, which install.sh writes.
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/taskcrane-egress apply
+
+[Install]
+WantedBy=multi-user.target

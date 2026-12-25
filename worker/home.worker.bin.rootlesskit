@@ -1,0 +1,13 @@
+# Ubuntu restricts unprivileged user namespaces (apparmor_restrict_unprivileged_userns).
+# Rootless Docker needs them, so allow them for the worker's rootlesskit binary only,
+# not system wide. Loaded by install.sh. Docker's own installer prints this profile.
+# ref: https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces
+abi <abi/4.0>,
+include <tunables/global>
+
+/home/worker/bin/rootlesskit flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/home.worker.bin.rootlesskit>
+}

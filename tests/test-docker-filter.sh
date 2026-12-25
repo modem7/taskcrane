@@ -1,0 +1,1085 @@
+#!/bin/bash
+# Checks which `docker` arguments taskcrane-shell lets through. A stub
+# stands in for docker, so this needs no Docker and no worker, only flock. Run: bash tests/test-docker-filter.sh
+set -euo pipefail
+
+src=$(cd "$(dirname "$0")/../worker" && pwd)/taskcrane-shell
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+id=0123456789abcdef
+# Copies, of the shell and the reaper, that read their job image list and filter
+# mode from here and probe the filter through $tmp/probe (see the stub below).
+shell=$tmp/shell
+reap=$tmp/reap
+stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
+    -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#"
+    -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
+    -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
+    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=2#")
+sed "${stubbed[@]}" "$src" >"$shell"
+sed "${stubbed[@]}" "${src%-shell}-reap" >"$reap"
+printf 'ubuntu:24.04\nghcr.io/example/job:v1\n' >"$tmp/images"
+export MSYS=winsymlinks:nativestrict # real symlinks under Git Bash
+mkdir -p "$tmp/bin" "$tmp/work/$id/sub" "$tmp/outside"
+touch "$tmp/work/$id/Dockerfile" "$tmp/outside/Dockerfile"
+ln -s "$tmp/outside" "$tmp/work/$id/escape"
+ln -s "$tmp/outside/Dockerfile" "$tmp/work/$id/Dockerfile.link"
+ln -s "$tmp/outside/Dockerfile" "$tmp/work/$id/="
+mkdir -p "$tmp/work/$id/linked" "$tmp/work/$id/b/c/d"
+ln -s "$tmp/outside/Dockerfile" "$tmp/work/$id/linked/Dockerfile"
+ln -s b/c/d "$tmp/work/$id/a"
+# The stub logs its arguments. An image or container exists when a file is named
+# after it, with its session label in it; running containers are in "running".
+# With HOLD=x a run or build (or the command in HOLD_ON) says started.x and goes
+# on once release.x is there. The command in HANG never answers.
+mkdir "$tmp/img" "$tmp/ctr"
+: >"$tmp/running"
+: >"$tmp/labelled"
+: >"$tmp/all"
+: >"$tmp/own"
+cat >"$tmp/bin/docker" <<'STUB'
+#!/bin/bash
+echo "$*" >>"$HOME/calls"
+[[ -z ${HANG:-} || "$* " != "$HANG "* ]] || exec sleep 60
+if [[ -n ${HOLD:-} && " ${HOLD_ON:-run build} " == *" $1 "* ]]; then
+    : >"$HOME/started.$HOLD"
+    for _ in {1..200}; do [ -e "$HOME/release.$HOLD" ] || sleep 0.1; done
+fi
+case "$1 ${2:-}" in
+    "image inspect")
+        [[ ${*: -1} != *[A-Z]* ]] || { echo "invalid reference format: must be lowercase" >&2; exit 1; }
+        [[ $* != *RepoTags* ]] || { echo "${BUILT_NAMES:-0 0}"; exit 0; }
+        # The ID of image X is id-of-X.
+        name=${*: -1}
+        name=${name#id-of-}
+        [[ $* != *'{{.Id}}'* ]] || {
+            [ -z "${TAKEN_AT_ID:-}" ] || echo "$TAKEN_AT_ID" >"$HOME/img/$name"
+            [ -e "$HOME/img/$name" ] || exit 1
+            echo "id-of-$name"
+            exit 0
+        }
+        exec cat "$HOME/img/$name" ;;
+    "container inspect")
+        label=$(cat "$HOME/ctr/${*: -1}") || exit 1
+        echo "cid-${*: -1} $label"
+        exit 0 ;;
+esac
+case "$1" in
+    ps) cat "$HOME/running" ;;
+    logs) echo RAN ;;
+    rmi)
+        [ -z "${RMI_KEEPS:-}" ] || exit 0
+        [ -z "${RMI_REPLACED:-}" ] || { echo '<no value>' >"$HOME/img/${*: -1}"; exit 1; }
+        [ -z "${RMI_FAILS:-}" ] && mv "$HOME/img/${*: -1}" "$HOME/untagged" 2>/dev/null ;;
+    images)
+        # As docker: without -a an untagged image is not listed.
+        hidden=
+        [[ " $* " == *' -a '* ]] || hidden=$(awk '$2 == "<none>:<none>" { print $1 }' "$HOME/all")
+        shown() { grep -vxF -f <(cut -d' ' -f1 <<<"$hidden"); }
+        case "$*" in
+            *'--filter label=taskcrane-session='*) shown <"$HOME/own" ;;
+            *'--filter label=taskcrane-session') shown <"$HOME/labelled" ;;
+            *--format*) awk -v a="$hidden" '$2 != "<none>:<none>" || a == ""' "$HOME/all" ;;
+            *) cut -d' ' -f1 "$HOME/all" | shown ;;
+        esac
+        exit 0 ;;
+    pull)
+        [ -z "${PULL_FAILS:-}" ] || exit 1
+        [ -e "$HOME/img/${*: -1}" ] || echo "${PULLED_LABEL-<no value>}" >"$HOME/img/${*: -1}" ;;
+    tag)
+        [ -z "${ENDS_MEANWHILE:-}" ] || mv "$HOME/work/$ENDS_MEANWHILE" "$HOME/work/$ENDS_MEANWHILE.ending"
+        [ -z "${TAG_FAILS:-}" ] || exit 1
+        cp "$HOME/img/$3" "$HOME/img/$4" ;;
+    run|build)
+        # A build leaves an image, labelled as asked unless BUILT_LABEL says
+        # otherwise, and its ID in the --iidfile.
+        if [ "$1" = build ]; then
+            [ -z "${BUILD_FAILS:-}" ] || exit 1
+            iid=${BUILT_ID-sha256:$(printf 'b%.0s' {1..64})}
+            label=${3#*=}
+            echo "${BUILT_LABEL-$label}" >"$HOME/img/$iid"
+            [ -z "$iid" ] || printf %s "$iid" >"$5"
+            [ -z "${NO_LIST:-}" ] || rm "$HOME"/work/*.images
+            [ -z "${TAKEN_MEANWHILE:-}" ] || echo fedcba9876543210 >"$HOME/img/$TAKEN_MEANWHILE"
+        fi
+        [ "$BUILDX_GIT_INFO$BUILDX_GIT_LABELS${DOCKER_BUILDKIT:-}" = falsefalse1 ] && echo RAN ;;
+esac
+STUB
+printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
+# Stands in for the shell that sends the probe. The send fails with the text in
+# the probe file; empty: it works.
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ -s "$3" ] || exit 0\ncat "$3" >&2\nexit 1\n' >"$tmp/probe-shell"
+# A "bash" that a job or a stray install might put first on PATH: not used.
+printf '#!/bin/sh\necho "Operation not permitted" >&2\nexit 1\n' >"$tmp/bin/bash"
+chmod +x "$tmp/bin/docker" "$tmp/bin/nproc" "$tmp/bin/bash" "$tmp/probe-shell"
+
+# What the probe meets: rules loaded (blocked) or anything else (down).
+loaded() { echo 'bash: line 1: echo: write error: Operation not permitted' >"$tmp/probe"; }
+not_loaded() { : >"$tmp/probe"; }
+loaded
+
+fails=0
+check() { # allow|deny ARGS...
+    local want=$1 got=deny out
+    shift
+    out=$(printf '%s\0' "$@" |
+        HOME=$tmp SSH_ORIGINAL_COMMAND="docker $id 30" bash "$shell" 2>/dev/null) || true
+    [[ $out != *RAN* ]] || got=allow
+    [ "$got" = "$want" ] || {
+        echo "FAIL: wanted $want: $*"
+        fails=$((fails + 1))
+    }
+}
+
+check allow run --rm img
+check allow run --rm -it -e A=1 -eB=2 --env=C=3 -w /x -u 1000 -p 127.0.0.1:8080:80 --name n img
+check allow run -d --network none --entrypoint sh img -c 'ls -v /'
+check allow run -- img
+check allow build .
+check allow build -t app -f Dockerfile --build-arg P=/usr/local --target x --no-cache --pull .
+check allow build --network=none sub
+
+check deny run -v /:/h img
+check deny run -iv /:/h img
+check deny run -dv/:/h img
+check deny run -itv=/:/h img
+check deny run --volume=/:/h img
+check deny run --mount type=bind,src=/,dst=/h img
+check deny run --volumes-from other img
+check deny run --privileged img
+check deny run --env-file /etc/passwd img
+check deny run --cidfile /tmp/x img
+check deny run --network host img
+check deny run --network=container:other img
+check deny run --pid=host img
+check deny run -l taskcrane-session=other img
+check deny run -ltaskcrane-session=other img
+check deny run --label=taskcrane-session img
+check deny run --label taskcrane-session=x img
+check deny run -e
+check deny build /etc
+check deny build ..
+check deny build escape
+check deny build -f Dockerfile.link .
+check deny build -f ../../outside/Dockerfile .
+check deny build -
+check deny build https://example.com/repo.git
+check deny build . escape
+check deny build -o . .
+check deny build --output=type=local,dest=x .
+check deny build --iidfile x .
+check deny build --build-context a=/ .
+check deny build --secret id=a,src=/etc/passwd .
+check deny build --network host .
+check deny build --label taskcrane-session=other .
+check allow run --label other=x img
+check allow build --label other=x .
+check deny compose up
+check allow run --network default --hostname h --cap-drop ALL img
+check allow build -t app:1 --load sub
+check deny build a/../..
+check deny build -f a/../../Dockerfile .
+# docker takes this for a URL, whatever the folder holds.
+mkdir -p "$tmp/work/$id/https:/x" "$tmp/work/$id/http:/x"
+touch "$tmp/work/$id/https:/x/Dockerfile" "$tmp/work/$id/http:/x/Dockerfile"
+for scheme in http https; do
+    check deny build -f "$scheme://x/Dockerfile" .
+    check deny build "-f$scheme://x/Dockerfile" .
+    check deny build "--file=$scheme://x/Dockerfile" .
+    check allow build -f "$scheme:/x/Dockerfile" .
+done
+check deny build -f= .
+check deny build --file= .
+check deny build linked
+check deny build -t ubuntu:24.04 .
+check deny build -tubuntu .
+check deny build --tag docker.io/library/ubuntu:latest .
+check deny build --tag=ghcr.io/example/job:v2 .
+check deny build -t UPPER .
+
+# One pinned frontend builds. What a Dockerfile says about it is left to BuildKit,
+# which ignores it (see tests/e2e.sh); the client may not choose one. The pin is on
+# one line, in the form that renovate.json looks for.
+frontend=$(sed -n 's/^FRONTEND_IMAGE=//p' "$src")
+[[ $frontend =~ ^docker/dockerfile:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] || {
+    echo "FAIL: the frontend is not pinned: $frontend"
+    fails=$((fails + 1))
+}
+for ref in docker/dockerfile:1 dockerfile.v0 evil ''; do
+    check deny build --build-arg "BUILDKIT_SYNTAX=$ref" .
+    check deny build "--build-arg=BUILDKIT_SYNTAX=$ref" .
+done
+check deny build --build-arg BUILDKIT_SYNTAX .
+check deny build --build-arg=BUILDKIT_SYNTAX .
+check deny build . --build-arg BUILDKIT_SYNTAX=evil
+check allow build --build-arg MY_BUILDKIT_SYNTAX=x --build-arg A=BUILDKIT_SYNTAX=x .
+for first in '# syntax=docker/dockerfile:1' '# syntax=evil' '//syntax=evil' '{"syntax": "evil"}'; do
+    printf '%s\nFROM a\n' "$first" >"$tmp/work/$id/sub/Dockerfile"
+    check allow build sub
+    check allow build -f sub/Dockerfile .
+done
+rm "$tmp/work/$id/sub/Dockerfile"
+# buildx reads a policy beside the Dockerfile itself, as the worker's user, through
+# links, and prints what it cannot parse. None is accepted, wherever it is.
+refused_beside() { # FILE ARGS...
+    local file=$tmp/work/$id/$1
+    shift
+    : >"$file"
+    check deny "$@"
+    rm "$file"
+    ln -s "$tmp/outside/Dockerfile" "$file"
+    check deny "$@"
+    ln -sfn missing "$file"
+    check deny "$@"
+    rm "$file"
+    check allow "$@"
+}
+mkdir "$tmp/work/$id/other"
+touch "$tmp/work/$id/other/app.dockerfile" "$tmp/work/$id/other/dockerfile"
+refused_beside Dockerfile.rego build .
+refused_beside dockerfile.rego build .
+refused_beside Dockerfile.rego build -f Dockerfile sub
+refused_beside sub/Dockerfile.rego build sub
+refused_beside other/dockerfile.rego build other
+refused_beside other/dockerfile.rego build -f other/dockerfile .
+refused_beside other/app.dockerfile.rego build -f other/app.dockerfile .
+refused_beside other/app.dockerfile.rego build --file=./other//app.dockerfile .
+# One that no build looks at.
+touch "$tmp/work/$id/other/policy.rego"
+check allow build -f other/app.dockerfile .
+# A folder as the Dockerfile: its policy would have another name (..rego, other.rego).
+for f in . other other/ other/. other/app.dockerfile/; do
+    check deny build -f "$f" .
+done
+# An ignore file may be a link, but not one that leaves the project.
+linked_ignore() { # FILE ARGS...
+    local file=$tmp/work/$id/$1
+    shift
+    ln -s "$tmp/outside/Dockerfile" "$file"
+    check deny "$@"
+    ln -sfn "$tmp/work/$id/Dockerfile" "$file"
+    check allow "$@"
+    rm "$file"
+    : >"$file"
+    check allow "$@"
+    rm "$file"
+}
+linked_ignore .dockerignore build .
+linked_ignore sub/.dockerignore build sub
+linked_ignore sub/.dockerignore build -f Dockerfile sub
+linked_ignore Dockerfile.dockerignore build .
+linked_ignore other/dockerfile.dockerignore build other
+linked_ignore other/app.dockerfile.dockerignore build -f other/app.dockerfile .
+# "$(...)" drops a trailing newline: a folder "d<newline>" must not stand for the link "d".
+mkdir "$tmp/work/$id/"$'d\n'
+touch "$tmp/work/$id/"$'d\n'/known "$tmp/outside/known"
+ln -s "$tmp/outside" "$tmp/work/$id/d"
+ln -s $'d\n' "$tmp/work/$id/l"
+check deny build -f Dockerfile $'d\n'
+check deny build -f Dockerfile l
+check deny build -f l/known .
+rm -r "$tmp/work/$id/d" "$tmp/work/$id/l" "$tmp/work/$id/"$'d\n' "$tmp/outside/known"
+# The digest keeps such an image from being used as the frontend.
+check allow build -t docker/dockerfile:1 -t docker/dockerfile-upstream -t dockerfile.v0 .
+
+# --- The network filter ------------------------------------------------------
+
+fail() {
+    echo "FAIL: $*"
+    fails=$((fails + 1))
+}
+
+# While filtering is on, a port may only be published on loopback.
+check allow run -p 127.0.0.1:8080:80 img
+check allow run -p127.0.0.1:8080:80 img
+check allow run --publish=127.0.0.1::80 img
+check allow run --publish '[::1]:8080:80/tcp' img
+check deny run -p 8080:80 img
+check deny run -p 80 img
+check deny run -p8080:80 img
+check deny run -p=8080:80 img
+check deny run --publish 8080:80 img
+check deny run --publish=0.0.0.0:1:1 img
+check deny run -p '[::]:1:1' img
+check deny run -p 127.0.0.1:80 img
+check deny run -p 127.0.0.10:1:1 img
+check deny run -p published=8080,target=80 img
+check deny run -p 127.0.0.1:1:1 -p 2:2 img
+check allow run img -p 8080:80
+
+# run_verb VERB-LINE: sets rc and out (stdout and stderr) for one call.
+run_verb() {
+    rc=0
+    case "$1" in
+        docker*) out=$(printf '%s\0' "${@:2}" |
+            HOME=$tmp SSH_ORIGINAL_COMMAND=$1 bash "$shell" 2>&1) || rc=$? ;;
+        *) out=$(HOME=$tmp SSH_ORIGINAL_COMMAND=$1 bash "$shell" 2>&1 </dev/null) || rc=$? ;;
+    esac
+}
+
+refused() { # VERB-LINE [ARGS...]
+    run_verb "$@"
+    [[ $rc -eq 2 && $out == *'egress rules are not loaded'* && $out != *RAN* ]] ||
+        fail "not refused (rc $rc): $*: $out"
+}
+runs() { # VERB-LINE [ARGS...]
+    run_verb "$@"
+    [[ $rc -eq 0 && $out == *RAN* ]] || fail "did not run (rc $rc): $*: $out"
+}
+every_verb() { # refused|runs
+    "$1" "exec $id img"
+    "$1" "put $id img"
+    "$1" "docker $id 30" run img
+    "$1" "docker $id 30" build .
+}
+reports() { # MODE
+    run_verb status
+    [[ $'\n'$out$'\n' == *$'\n'"egress=$1"$'\n'* && $'\n'$out == *$'\nversion=8\n'* ]] ||
+        fail "status: wanted version=8 and egress=$1: $out"
+}
+
+# No mode file counts as blocked.
+loaded
+every_verb runs
+reports blocked
+not_loaded
+every_verb refused
+refused "docker $id 30" images
+reports down
+# Any other failure of the send is not proof that the rules are loaded.
+echo 'bash: connect: Network is unreachable' >"$tmp/probe"
+every_verb refused
+reports down
+# Any text but "open" means blocked.
+echo blocked >"$tmp/egress"
+every_verb refused
+echo junk >"$tmp/egress"
+every_verb refused
+echo open >"$tmp/egress"
+every_verb runs
+reports open
+check allow run -p 8080:80 img
+check allow run --publish=0.0.0.0:1:1 img
+rm "$tmp/egress"
+
+# The check comes after the arguments are read: a client that holds them back
+# must not get a run on an answer from before the rules went.
+loaded
+rc=0
+out=$({
+    sleep 3
+    not_loaded
+    printf '%s\0' run img
+} | HOME=$tmp SSH_ORIGINAL_COMMAND="docker $id 30" bash "$shell" 2>&1) || rc=$?
+[[ $rc -eq 2 && $out == *'egress rules are not loaded'* && $out != *RAN* ]] ||
+    fail "late arguments ran after the rules went (rc $rc): $out"
+
+# --- Sessions are kept apart --------------------------------------------------
+
+loaded
+other=fedcba9876543210
+says() { # TEXT VERB-LINE [ARGS...]: refused with TEXT, and nothing ran
+    local text=$1
+    shift
+    run_verb "$@"
+    [[ $rc -eq 2 && $out == *"$text"* && $out != *RAN* ]] || fail "wanted '$text' (rc $rc): $*: $out"
+}
+called() { # DOCKER-ARGS: the stub got exactly these
+    grep -qxF -- "$1" "$tmp/calls" || fail "docker was not called with: $1"
+}
+
+# start NAME VERB-LINE [ARGS...]: run_verb in the background; docker waits for
+# finish NAME, which also sets rc and out.
+start() {
+    local name=$1
+    shift
+    (
+        export HOLD=$name
+        run_verb "$@"
+        printf '%s\n' "$out" >"$tmp/out.$name"
+        echo "$rc" >"$tmp/rc.$name"
+    ) &
+}
+appears() { # FILE
+    for _ in {1..100}; do
+        [ ! -e "$1" ] || return 0
+        sleep 0.1
+    done
+    fail "no ${1##*/} within 10 s"
+}
+finish() {
+    : >"$tmp/release.$1"
+    appears "$tmp/rc.$1"
+    rc=$(cat "$tmp/rc.$1") out=$(cat "$tmp/out.$1")
+}
+
+# ps and images list this session only; a filter of the client's comes on top.
+: >"$tmp/calls"
+run_verb "docker $id 30" ps -a
+called "ps --filter label=taskcrane-session=$id -a"
+run_verb "docker $id 30" images --filter label=x
+called "images --filter label=taskcrane-session=$id --filter label=x"
+
+# logs: one container, and it must be this session's.
+echo "$id" >"$tmp/ctr/mine"
+echo "$other" >"$tmp/ctr/theirs"
+echo '<no value>' >"$tmp/ctr/nobodys"
+runs "docker $id 30" logs mine
+runs "docker $id 30" logs -ft --tail 5 mine
+runs "docker $id 30" logs -fn 5 --since=1m mine
+runs "docker $id 30" logs mine -n5
+runs "docker $id 30" logs -- mine
+# By ID: the name can pass to another session's container after the check.
+: >"$tmp/calls"
+runs "docker $id 30" logs --tail 5 mine -t
+called 'logs --tail 5 cid-mine -t'
+for c in theirs nobodys missing; do
+    says 'this session has no container' "docker $id 30" logs "$c"
+    says 'this session has no container' "docker $id 30" logs --tail 5 "$c"
+done
+says 'needs one container' "docker $id 30" logs
+says 'needs one container' "docker $id 30" logs mine theirs
+says 'needs one container' "docker $id 30" logs --tail mine mine theirs
+says 'needs a value' "docker $id 30" logs mine -n
+says 'is not allowed' "docker $id 30" logs --context x mine
+
+# A build may only reuse the name of an image it built itself.
+echo "$id" >"$tmp/img/mine"
+mkdir -p "$tmp/work/$other"
+echo "$other" >"$tmp/img/theirs"
+# No workdir: that session is over.
+ended() { echo 00112233445566ff >"$tmp/img/ended:v1"; }
+ended
+echo '<no value>' >"$tmp/img/pulled"
+: >"$tmp/img/plain"
+check allow build -t mine .
+check allow build -t new .
+check allow build -t ended:v1 .
+[ -e "$tmp/img/ended:v1" ] || fail "a build untagged the name it takes over"
+check deny build -t theirs .
+check deny build -t pulled .
+check deny build --tag=plain .
+check deny build -t mine -ttheirs .
+
+# The tags are applied afterwards, and only to an image with this session's label:
+# one that lost it may be anyone's.
+built=sha256:$(printf 'b%.0s' {1..64})
+: >"$tmp/calls"
+runs "docker $id 30" build -t one --no-cache --tag=two:v1 -tthree -- .
+called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid --no-cache --build-arg BUILDKIT_SYNTAX=$frontend --policy disabled=true -- ."
+for name in one two:v1 three; do called "tag -- $built $name"; done
+[ ! -e "$tmp/work/$id.iid" ] || fail "a build left its image ID file"
+# Docker gets paths without links to folders: another session can own a part of such
+# a path, and change it after the check. The Dockerfile keeps its own name.
+ln -s "../$other/back" "$tmp/work/$id/roundabout"
+ln -s "../$id/other" "$tmp/work/$other/back"
+ln -s app.dockerfile "$tmp/work/$id/other/linked.dockerfile"
+: >"$tmp/calls"
+runs "docker $id 30" build -f roundabout/linked.dockerfile roundabout
+called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid -f ./other/linked.dockerfile --build-arg BUILDKIT_SYNTAX=$frontend --policy disabled=true -- ./other"
+rm "$tmp/work/$id/roundabout" "$tmp/work/$other/back"
+unlabelled() { # TEXT
+    rm -f "$tmp/img/lost"
+    : >"$tmp/calls"
+    run_verb "docker $id 30" build -t lost .
+    [[ $rc -eq 2 && $out == *"$1"* ]] || fail "wanted '$1' (rc $rc): $out"
+    if grep '^tag' "$tmp/calls"; then fail "tagged an image without the label"; fi
+    [ ! -e "$tmp/img/lost" ] || fail "an image without the label got a name"
+}
+for label in '' '<no value>' "$id$id"; do
+    BUILT_LABEL=$label unlabelled "does not carry this session's label"
+    called "rmi $built"
+done
+# One that has a name, or was there before the session, may be someone else's.
+for names in '1 1' '1 0' '0 1' ''; do
+    BUILT_LABEL='' BUILT_NAMES=${names:-x} unlabelled "does not carry this session's label"
+    if grep '^rmi' "$tmp/calls"; then fail "removed an image that has a name ($names)"; fi
+done
+BUILT_LABEL=$other unlabelled "does not carry this session's label"
+if grep '^rmi' "$tmp/calls"; then fail "removed another session's image"; fi
+BUILT_LABEL='' NO_LIST=1 unlabelled "does not carry this session's label"
+if grep '^rmi' "$tmp/calls"; then fail "removed an image without knowing its age"; fi
+run_verb "docker $id 30" run img # makes the list again
+cp "$tmp/work/$id.images" "$tmp/images.kept"
+echo "$built" >"$tmp/work/$id.images"
+BUILT_LABEL='' unlabelled "does not carry this session's label"
+if grep '^rmi' "$tmp/calls"; then fail "removed an image that was there before"; fi
+cp "$tmp/images.kept" "$tmp/work/$id.images"
+# An ID from an earlier build does not count.
+echo "$built" >"$tmp/work/$id.iid"
+BUILT_ID='' unlabelled 'gave no image ID'
+# The names are looked at again before they are given.
+sed 's#^    .*|| tag_build$#    build_tags=(theirs); tag_build#' "$shell" >"$tmp/shell3"
+: >"$tmp/calls"
+shell=$tmp/shell3 run_verb "docker $id 30" build -t fine .
+[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "took another session's name after a build (rc $rc): $out"
+if grep '^tag' "$tmp/calls"; then fail "took another session's name after a build"; fi
+# The name was free when the build began.
+TAKEN_MEANWHILE=lost run_verb "docker $id 30" build -t lost .
+[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "took a name given away meanwhile (rc $rc): $out"
+rm "$tmp/img/lost"
+TAG_FAILS=1 run_verb "docker $id 30" build -t lost .
+[[ $rc -eq 2 && $out == *'could not tag'* ]] || fail "a failed tag passed (rc $rc): $out"
+# Two sessions want the same name: the second waits, and then may not have it.
+sed 's/^DOCKER_SECONDS=.*/DOCKER_SECONDS=20/' "$shell" >"$tmp/shell4"
+mkdir -p "$tmp/work/$other"
+HOLD_ON=tag shell=$tmp/shell4 start t1 "docker $id 30" build -t both .
+appears "$tmp/started.t1"
+BUILT_ID=sha256:$(printf 'c%.0s' {1..64}) HOLD_ON=tag shell=$tmp/shell4 start t2 "docker $other 30" build -t both .
+sleep 2
+[ ! -e "$tmp/started.t2" ] || fail "two sessions tagged at once"
+: >"$tmp/release.t1"
+finish t1
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "t1 failed (rc $rc): $out"
+finish t2
+[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "t2 took t1's name (rc $rc): $out"
+rm "$tmp/img/both"
+# The session ends while its build gets a name: the image goes, names and all.
+mkdir -p "$tmp/work/$other"
+: >"$tmp/calls"
+ENDS_MEANWHILE=$other run_verb "docker $other 30" build -t late .
+[[ $rc -eq 2 && $out == *'no such session'* ]] || fail "a build outlived its session (rc $rc): $out"
+called "rmi -f $built"
+# Also when the name is refused.
+mv "$tmp/work/$other.ending" "$tmp/work/$other"
+: >"$tmp/calls"
+TAG_FAILS=1 ENDS_MEANWHILE=$other run_verb "docker $other 30" build -t late .
+[[ $rc -eq 2 && $out == *'no such session'* ]] || fail "a failed tag hid the end (rc $rc): $out"
+called "rmi -f $built"
+mv "$tmp/work/$other.ending" "$tmp/work/$other"
+rm -f "$tmp/img/late"
+# A build that fails keeps its status and gets no name.
+: >"$tmp/calls"
+BUILD_FAILS=1 run_verb "docker $id 30" build -t lost .
+[ "$rc" -eq 1 ] || fail "a failed build: rc $rc: $out"
+if grep '^tag' "$tmp/calls"; then fail "a failed build was tagged"; fi
+
+# Nor may a session run an image that another one built.
+for verb in put exec; do
+    says 'belongs to another session' "$verb $id theirs"
+    for image in mine pulled plain new; do runs "$verb $id $image"; done
+done
+check deny run theirs
+check deny run --rm -e A=1 -- theirs true
+check allow run mine theirs
+check allow run pulled
+
+# What runs is the image that was checked, by its ID, whatever becomes of the name.
+: >"$tmp/calls"
+runs "docker $id 30" run --rm mine sh -c 'echo x'
+grep -q '^run .* --pull never --rm id-of-mine sh -c echo x$' "$tmp/calls" || fail "run did not use the ID"
+runs "docker $id 30" run -it -- mine a
+grep -q '^run .* --pull never -it -- id-of-mine a$' "$tmp/calls" || fail "run -- did not use the ID"
+runs "put $id mine"
+grep -q '^run .* --pull never id-of-mine tar ' "$tmp/calls" || fail "put did not use the ID"
+runs "exec $id mine"
+grep -q '^run .* --pull never id-of-mine sh -s$' "$tmp/calls" || fail "exec did not use the ID"
+for call in "put $id" "exec $id"; do
+    TAKEN_AT_ID=$other says 'belongs to another session' "$call taken:v1"
+    rm -f "$tmp/img/taken:v1"
+    # The same, during the pull of a missing image.
+    PULLED_LABEL=$other says 'belongs to another session' "$call taken:v1"
+    rm -f "$tmp/img/taken:v1"
+done
+TAKEN_AT_ID=$other says 'belongs to another session' "docker $id 30" run taken:v1
+rm -f "$tmp/img/taken:v1"
+PULLED_LABEL=$other says 'belongs to another session' "docker $id 30" run taken:v1
+rm -f "$tmp/img/taken:v1"
+# The pull that docker run would do.
+pulls() { # EXPECTED-PULL-OR-EMPTY ARGS...
+    local want=$1
+    shift
+    : >"$tmp/calls"
+    runs "docker $id 30" run "$@"
+    [ "$(grep '^pull' "$tmp/calls" || true)" = "$want" ] || fail "run $*: pulled: $(grep '^pull' "$tmp/calls")"
+}
+pulls 'pull absent:v1' absent:v1
+pulls '' absent:v1
+pulls 'pull absent:v1' --pull always absent:v1
+pulls '' --pull=never absent:v1
+pulls 'pull --platform linux/386 --quiet absent:v1' --pull=always --platform linux/386 -dq absent:v1
+rm "$tmp/img/absent:v1"
+no_image() { # ARGS...
+    run_verb "docker $id 30" run "$@"
+    [[ $rc -eq 125 && $out != *RAN* ]] || fail "run $*: want 125, got $rc: $out"
+}
+no_image --pull never absent:v1
+PULL_FAILS=1 no_image absent:v1
+PULL_FAILS=1 no_image --pull always mine
+check deny run --pull sometimes mine
+check deny run -- --help
+
+# What an ended session left under a name is untagged, so that docker pulls the
+# real image. If that fails it is refused, never run.
+after_ended() { # VERB-LINE [ARGS...]
+    ended
+    : >"$tmp/calls"
+    runs "$@"
+    called 'rmi ended:v1'
+    ! grep -q 00112233445566ff "$tmp/img/ended:v1" || fail "ran an ended session's image: $*"
+    ended
+    RMI_FAILS=1 says 'left by an ended session' "$@"
+    HANG=rmi says 'left by an ended session' "$@"
+    # Docker said yes, but the name still leads to such an image.
+    RMI_KEEPS=1 says 'left by an ended session' "$@"
+    # Another call pulled the real image meanwhile.
+    RMI_REPLACED=1 runs "$@"
+}
+after_ended "put $id ended:v1"
+after_ended "exec $id ended:v1"
+after_ended "docker $id 30" run --rm ended:v1 true
+# Only those: the names of live sessions and of nobody stay.
+for image in theirs pulled mine; do
+    [ -e "$tmp/img/$image" ] || fail "$image was untagged"
+done
+check allow run new
+
+# --- Limits of docker run -----------------------------------------------------
+
+: >"$tmp/calls"
+runs "docker $id 30" run --rm img
+called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never --rm id-of-img"
+for value in 4g 4G 4gb 4GiB 4096m 1.5g 512m 4294967296 .5g; do
+    check allow run --memory "$value" img
+    check allow run "-m$value" img
+done
+for value in 8g 4.1g 4097m 4294967297 1t 1p 0 0g 0.1 -1 1e3 x ''; do
+    check deny run --memory "$value" img
+    check deny run "--memory=$value" img
+done
+check deny run -m8g img
+check deny run -m=8g img
+check deny run --memory 1g --memory 8g img
+for value in 4 1 0.5 .5 3.99; do check allow run --cpus "$value" img; done
+for value in 64 4.01 0 0.0 -1 1e9 x ''; do
+    check deny run --cpus "$value" img
+    check deny run "--cpus=$value" img
+done
+check allow run img --memory 8g --cpus 64
+printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
+: >"$tmp/calls"
+check allow run --cpus 2 img
+called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
+check deny run --cpus 3 img
+
+# --- The session lock ---------------------------------------------------------
+
+lock=$tmp/work/$id.lock
+waits() { # NAME: it has not reached docker, a second after it was started
+    sleep 1
+    [ ! -e "$tmp/started.$1" ] || fail "$1 did not wait"
+}
+
+# One docker call at a time, and no exec or put beside it.
+start d1 "docker $id 30" run img
+appears "$tmp/started.d1"
+start d2 "docker $id 30" run img
+start e1 "exec $id img 30"
+start p1 "put $id img"
+waits d2
+waits e1
+waits p1
+# The wait ends with the job's own limit, and does not touch the other call.
+: >"$tmp/calls"
+begun=$SECONDS
+run_verb "exec $id img 1"
+[[ $rc -eq 124 && $out == *'waited 1s for another call'* && $out != *RAN* ]] || fail "exec: no end to the wait (rc $rc): $out"
+run_verb "docker $id 1" run img
+[[ $rc -eq 124 && $out == *'waited 1s for another call'* && $out != *RAN* ]] || fail "docker: no end to the wait (rc $rc): $out"
+[ $((SECONDS - begun)) -lt 10 ] || fail "the wait was longer than the job's limit"
+[ ! -s "$tmp/calls" ] || fail "a call that got no lock used docker: $(cat "$tmp/calls")"
+for name in d2 e1 p1; do : >"$tmp/release.$name"; done
+finish d1
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "d1 failed (rc $rc): $out"
+for name in d2 e1 p1; do
+    finish "$name"
+    [[ $rc -eq 0 && $out == *RAN* ]] || fail "$name did not run after the wait (rc $rc): $out"
+done
+
+# exec and put calls overlap; a docker call waits for the last of them.
+start e2 "exec $id img 30"
+start e3 "exec $id img 30"
+start p2 "put $id img"
+for name in e2 e3 p2; do appears "$tmp/started.$name"; done
+start d3 "docker $id 30" run img
+finish e2
+finish e3
+waits d3
+finish p2
+finish d3
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "d3 did not run after the wait (rc $rc): $out"
+
+# Another session is not held up.
+mkdir -p "$tmp/work/$other"
+start d4 "docker $id 30" run img
+appears "$tmp/started.d4"
+runs "exec $other img 5"
+finish d4
+
+# ps, images and logs only look: they do not wait for a run, and leave its
+# container and the session's files alone.
+mkdir -p "$tmp/work/$other"
+echo "$other" >"$tmp/ctr/others"
+start d8 "docker $other 30" run img
+appears "$tmp/started.d8"
+rm "$tmp/work/$other.images"
+: >"$tmp/calls"
+begun=$SECONDS
+runs "docker $other 5" logs others
+for sub in ps images; do
+    run_verb "docker $other 5" "$sub"
+    [ "$rc" -eq 0 ] || fail "$sub during a run (rc $rc): $out"
+done
+[ $((SECONDS - begun)) -lt 4 ] || fail "logs, ps or images waited for the run"
+if grep -E '^(rm|ps -aq)' "$tmp/calls"; then fail "logs, ps or images cleaned up"; fi
+[ ! -e "$tmp/work/$other.images" ] || fail "logs, ps or images wrote the image list"
+finish d8
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "d8 failed (rc $rc): $out"
+rm "$tmp/work/$other.lock"
+runs "docker $other 5" logs others
+[ ! -e "$tmp/work/$other.lock" ] || fail "logs made a lock file"
+
+# What a job changes while a build waits is seen by the build's checks.
+start e4 "exec $id img 30"
+appears "$tmp/started.e4"
+start b1 "docker $id 30" build swapped
+mkdir "$tmp/work/$id/swapped"
+sleep 1
+rmdir "$tmp/work/$id/swapped"
+ln -s "$tmp/outside" "$tmp/work/$id/swapped"
+: >"$tmp/release.b1"
+finish e4
+finish b1
+[[ $rc -eq 2 && $out == *'build path swapped is not allowed'* ]] || fail "a build took a swapped path (rc $rc): $out"
+
+# The wait counts against the job's limit.
+start d5 "docker $id 30" run img
+appears "$tmp/started.d5"
+start e5 "exec $id img 4"
+sleep 2
+begun=$SECONDS
+finish d5
+appears "$tmp/rc.e5"
+[[ $(cat "$tmp/rc.e5") -eq 124 && $(cat "$tmp/out.e5") == *'exceeded 4s'* ]] || fail "e5: $(cat "$tmp/out.e5")"
+[ $((SECONDS - begun)) -lt 4 ] || fail "waiting added to the job's limit"
+
+# A container left by a call that was killed.
+echo 0a1b2c >"$tmp/running"
+says 'still running' "docker $id 30" build .
+runs "docker $id 30" run img
+: >"$tmp/running"
+runs "docker $id 30" build .
+
+# end does not wait, and a call that was waiting does not start afterwards.
+[ -e "$lock" ] || fail "no lock file at $lock"
+start d6 "docker $other 30" run img
+appears "$tmp/started.d6"
+start e6 "exec $other img 30"
+waits e6
+begun=$SECONDS
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+[ $((SECONDS - begun)) -lt 5 ] || fail "end waited for the lock"
+[ ! -e "$tmp/work/$other" ] || fail "end left the workdir"
+: >"$tmp/release.e6"
+finish d6
+finish e6
+[[ $rc -eq 2 && $out == *'no such session'* && $out != *RAN* ]] || fail "e6 ran after end (rc $rc): $out"
+[ ! -e "$tmp/work/$other.lock" ] || fail "end or a waiting call left the lock file"
+
+# The workdir goes first, so nothing starts in a session while end cleans up.
+mkdir "$tmp/work/$other"
+HOLD_ON='ps' start n1 "end $other"
+appears "$tmp/started.n1"
+says 'no such session' "exec $other img 5"
+says 'no such session' "docker $other 5" run img
+finish n1
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+[ -z "$(find "$tmp/work" -name "$other*")" ] || fail "end left: $(find "$tmp/work" -name "$other*")"
+
+# What a failed end left under the new name goes with the next one.
+mkdir "$tmp/work/$other"
+run_verb "docker $other 5" run img # makes the lock and image files
+run_verb "end $other"
+mkdir "$tmp/work/$other.ending"
+: >"$tmp/work/$other.iid" # from a build that was killed
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "second end failed (rc $rc): $out"
+[ -z "$(find "$tmp/work" -name "$other*")" ] || fail "second end left: $(find "$tmp/work" -name "$other*")"
+
+# A session that ends while an exec pulls its image.
+mkdir "$tmp/work/$other"
+HOLD_ON='pull' start e7 "exec $other img 30"
+appears "$tmp/started.e7"
+run_verb "end $other"
+finish e7
+[[ $rc -eq 2 && $out == *'no such session'* && $out != *RAN* ]] || fail "e7 ran after end (rc $rc): $out"
+
+# end removes what came in since the session's first docker call, but not what
+# another session built meanwhile.
+mkdir "$tmp/work/$other"
+echo 'sha256:old old:latest' >"$tmp/all"
+runs "docker $id 30" run img
+runs "docker $other 30" run img
+printf 'sha256:old old:latest\nsha256:new new:latest\nsha256:app app:latest\n' >"$tmp/all"
+echo sha256:app >"$tmp/labelled"
+: >"$tmp/calls"
+printf 'sha256:old\n' >"$tmp/work/$other.images"
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+[ "$(grep '^rmi' "$tmp/calls")" = 'rmi new:latest' ] || fail "end removed: $(grep '^rmi' "$tmp/calls")"
+# Not knowing whose they are, it removes none.
+mkdir "$tmp/work/$other"
+echo sha256:old >"$tmp/work/$other.images"
+: >"$tmp/calls"
+HANG='images -a -q --no-trunc --filter label=taskcrane-session' run_verb "end $other"
+[ "$rc" -ne 0 ] || fail "end passed without the list of labelled images"
+if grep '^rmi' "$tmp/calls"; then fail "end removed images it knew nothing about"; fi
+run_verb "end $other"
+
+# A build without a tag leaves an image that only `images -a` shows. One that
+# was there before the session stays; the session's own go, and another
+# session's stays.
+mkdir "$tmp/work/$other"
+echo 'sha256:before <none>:<none>' >"$tmp/all"
+: >"$tmp/labelled"
+runs "docker $other 30" run img
+printf 'sha256:%s <none>:<none>\n' before base theirs mine >"$tmp/all"
+echo sha256:theirs >"$tmp/labelled"
+echo sha256:mine >"$tmp/own"
+echo "$other" >"$tmp/img/sha256:mine" # or the stub's rmi fails
+: >"$tmp/calls"
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "end with untagged images failed (rc $rc): $out"
+# The stub keeps listing "mine" after its removal, so it is asked for twice.
+[ "$(grep '^rmi' "$tmp/calls")" = "$(printf 'rmi %s\n' '-f sha256:mine' sha256:base sha256:mine)" ] ||
+    fail "end with untagged images removed: $(grep '^rmi' "$tmp/calls")"
+: >"$tmp/all"
+: >"$tmp/labelled"
+: >"$tmp/own"
+
+# --- Docker does not answer ---------------------------------------------------
+
+# A call that holds the lock gives up, and does not take silence for a yes.
+begun=$SECONDS
+export HANG='image inspect'
+says 'did not answer' "exec $id img 30"
+says 'did not answer' "docker $id 30" run img
+says 'did not answer' "docker $id 30" build -t new .
+HANG='container inspect' says 'has no container' "docker $id 30" logs mine
+HANG='ps -q' says 'did not answer' "docker $id 30" build .
+mkdir "$tmp/work/$other"
+HANG='images -a -q' says 'did not answer' "docker $other 30" run img
+[ ! -e "$tmp/work/$other.images" ] || fail "an image list was written without an answer"
+HANG='rm -f' runs "exec $id img 30"
+HANG='ps -aq' runs "docker $id 30" run img
+unset HANG
+run_verb "end $other"
+[ $((SECONDS - begun)) -lt 40 ] || fail "docker calls had no time limit"
+
+# put is given no limit by the client: it waits less than the client does, and
+# its container does not run for good.
+sed -e 's/^PUT_WAIT_SECONDS=.*/PUT_WAIT_SECONDS=1/' -e 's/^PUT_SECONDS=.*/PUT_SECONDS=2/' "$shell" >"$tmp/shell2"
+start d7 "docker $id 30" run img
+appears "$tmp/started.d7"
+shell=$tmp/shell2 run_verb "put $id img"
+[[ $rc -eq 124 && $out == *'waited 1s for another call'* ]] || fail "put: no end to the wait (rc $rc): $out"
+finish d7
+: >"$tmp/calls"
+HOLD=p3 shell=$tmp/shell2 run_verb "put $id img"
+[[ $rc -eq 124 && $out == *'put exceeded 2s'* && $out != *RAN* ]] || fail "put: not stopped (rc $rc): $out"
+grep -q '^rm -f tc-' "$tmp/calls" || fail "put left its container"
+
+# --- What a job left is hard to remove ----------------------------------------
+
+# A folder with a file called "theirs" stands for one with files of another user
+# of a container: only root in the user namespace can remove it.
+cat >"$tmp/bin/rm" <<'STUB'
+#!/bin/bash
+for a; do [[ ! -e $a/theirs || -n ${AS_ROOT:-} ]] || exit 1; done
+exec /bin/rm "$@"
+STUB
+cat >"$tmp/bin/rootlesskit" <<'STUB'
+#!/bin/bash
+echo "rootlesskit $*" >>"$HOME/calls"
+[ -z "${KIT_FAILS:-}" ] || exit 1
+AS_ROOT=1 exec "$@"
+STUB
+chmod +x "$tmp/bin/rm" "$tmp/bin/rootlesskit"
+read_only() { # DIR: with a file that cannot be removed before a chmod
+    mkdir -p "$1/ro"
+    : >"$1/ro/f"
+    chmod 500 "$1/ro"
+}
+foreign() { # DIR
+    mkdir -p "$1"
+    : >"$1/theirs"
+}
+: >"$tmp/calls"
+read_only "$tmp/work/$other"
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "end with a read-only folder failed (rc $rc): $out"
+[ -z "$(find "$tmp/work" -name "$other*")" ] || fail "end left a read-only folder"
+if grep '^rootlesskit' "$tmp/calls"; then fail "rootlesskit used without need"; fi
+foreign "$tmp/work/$other"
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "end with another user's file failed (rc $rc): $out"
+[ -z "$(find "$tmp/work" -name "$other*")" ] || fail "end left another user's file"
+# If that fails too, end says so.
+foreign "$tmp/work/$other"
+KIT_FAILS=1 run_verb "end $other"
+[ "$rc" -ne 0 ] || fail "end passed with a folder left"
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "the next end failed (rc $rc): $out"
+
+# Every call notes its time in ID.used, outside the workdir, so that a job cannot.
+run_verb begin
+used=$tmp/work/$out.used
+[ -e "$used" ] || fail "begin made no $used"
+rm -rf "$tmp/work/$out" "$used"
+used=$tmp/work/$id.used
+notes() { # VERB-LINE [ARGS...]
+    touch -d '2 days ago' "$used"
+    run_verb "$@"
+    [ -n "$(find "$used" -mmin -5)" ] || fail "$1 ${2:-} did not note its time"
+}
+notes "put $id img"
+notes "exec $id img"
+notes "get $id" 2>/dev/null # stderr: bash on the NULs of the archive
+# A session made before calls noted their time.
+rm -f "$used"
+run_verb "exec $id img"
+[ -e "$used" ] || fail "a session without ID.used got none"
+for sub in 'run img' 'build .' ps images 'logs mine'; do
+    read -ra words <<<"$sub"
+    notes "docker $id 30" "${words[@]}"
+done
+
+# The reaper. Folders go by the time of the session's last call. Images, lock
+# files and image lists go when the session has no workdir, however old they are.
+reap() {
+    rc=0
+    out=$(HOME=$tmp bash "$reap" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] || fail "reaper failed (rc $rc): $out"
+}
+old() { touch -d '2 days ago' "$@"; }
+gone() { for f; do [ ! -e "$tmp/work/$f" ] || fail "the reaper left $f"; done; }
+kept() { for f; do [ -e "$tmp/work/$f" ] || fail "the reaper removed $f"; done; }
+a=aaaaaaaaaaaaaaaa b=bbbbbbbbbbbbbbbb c=cccccccccccccccc dead=dddddddddddddddd
+foreign "$tmp/work/$a"
+read_only "$tmp/work/$b"
+foreign "$tmp/work/$c.ending"
+old "$tmp/work/$a.used" "$tmp/work/$b.used" "$tmp/work/$c.used"
+# A job can give its folder any time: neither of these two counts.
+touch -d '2099-01-01' "$tmp/work/$b"
+old "$tmp/work/$id"
+touch "$used"
+mkdir "$tmp/work/$other.ending"
+: >"$tmp/work/$other.images"
+: >"$tmp/work/$id.lock"
+: >"$tmp/work/$id.images"
+old "$tmp/work/$id.lock" "$tmp/work/$id.images"
+: >"$tmp/work/$dead.lock"
+: >"$tmp/work/$dead.images"
+: >"$tmp/work/$dead.iid"
+KIT_FAILS=1 reap
+# Renamed first, as in end, so that no call starts in what is left.
+kept "$a.ending" "$c.ending"
+gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid"
+kept "$id" "$id.lock" "$id.images" "$other.ending" "$other.images"
+[[ $out == *"cannot remove $tmp/work/$a.ending"* ]] || fail "the reaper does not say what it left: $out"
+for owner in "$id" "$a" "$dead" "$other"; do echo "$owner" >"$tmp/img/sha256:$owner"; done
+echo not-a-session >"$tmp/img/sha256:foreign"
+printf 'sha256:%s\n' "$id" "$a" "$dead" "$other" foreign >"$tmp/labelled"
+# One of them untagged, as a build without -t leaves it.
+echo "sha256:$dead <none>:<none>" >"$tmp/all"
+: >"$tmp/calls"
+reap
+# The next run tried them again.
+gone "$a.ending" "$a.used" "$c.ending" "$c.used"
+# $a is removed in the same run; $other is only a folder that is being ended.
+# A label that names no session does not save an image.
+[ "$(grep '^rmi' "$tmp/calls" | sort)" = "$(printf 'rmi -f sha256:%s\n' "$a" "$dead" "$other" foreign)" ] ||
+    fail "the reaper removed: $(grep '^rmi' "$tmp/calls")"
+# One that cannot be removed does not stop it.
+echo "$dead" >"$tmp/img/sha256:$dead"
+RMI_FAILS=1 reap
+: >"$tmp/labelled"
+: >"$tmp/all"
+rmdir "$tmp/work/$other.ending"
+rm "$tmp/bin/rm" "$tmp/work/$other.images"
+
+# A call that is still working keeps its session, whatever the times say.
+mkdir "$tmp/work/$a"
+start r1 "exec $a img 30"
+appears "$tmp/started.r1"
+old "$tmp/work/$a" "$tmp/work/$a.used"
+reap
+kept "$a" "$a.lock"
+finish r1
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "r1 failed (rc $rc): $out"
+# Without a time (a session of an older worker) the count starts now.
+rm -f "$tmp/work/$a.used"
+old "$tmp/work/$a"
+reap
+kept "$a" "$a.used"
+old "$tmp/work/$a.used"
+reap
+[ -z "$(find "$tmp/work" -name "$a*")" ] || fail "the reaper left: $(find "$tmp/work" -name "$a*")"
+
+# One whose time or lock file cannot be made (no inodes left) is skipped, and
+# the rest still goes.
+for f in used lock; do
+    mkdir "$tmp/work/$a" "$tmp/work/$b"
+    old "$tmp/work/$b.used"
+    [ "$f" = used ] || old "$tmp/work/$a.used"
+    rm -f "$tmp/work/$a.$f"
+    ln -s /nowhere/file "$tmp/work/$a.$f"
+    # A dangling link has its own time, which "unused" reads.
+    [ "$f" = used ] || old "$tmp/work/$a.used"
+    reap
+    kept "$a"
+    gone "$b"
+    rm -rf "$tmp/work/$a" "$tmp/work/$a.used" "$tmp/work/$a.lock" "$tmp/work/$b"
+done
+# If the rename fails, the message names what is left.
+printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/mv"
+chmod +x "$tmp/bin/mv"
+mkdir "$tmp/work/$a"
+old "$tmp/work/$a.used"
+reap
+kept "$a" "$a.used"
+[[ $out == *"cannot remove $tmp/work/$a,"* ]] || fail "the reaper does not name what is left: $out"
+rm "$tmp/bin/mv"
+reap
+gone "$a" "$a.used"
+
+# The reaper pulls missing job images through dockerd, so only behind the filter.
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncase "$1 $2" in "image inspect") exit 1 ;; "pull "*) echo "$*" >>"%s" ;; esac\n' \
+    "$tmp/pulls" >"$tmp/bin/docker"
+reaps() { # pulls|skips
+    : >"$tmp/pulls"
+    mkdir -p "$tmp/work/stale"
+    touch -d '2 days ago' "$tmp/work/stale.used"
+    HOME=$tmp bash "$reap" >/dev/null 2>&1 || fail "reaper failed"
+    [ ! -e "$tmp/work/stale" ] || fail "reaper left an old workdir"
+    case "$1" in
+        pulls) [ "$(grep -c . "$tmp/pulls")" -eq 2 ] || fail "reaper did not pull the job images" ;;
+        skips) [ ! -s "$tmp/pulls" ] || fail "reaper pulled without the filter" ;;
+    esac
+}
+loaded
+reaps pulls
+not_loaded
+reaps skips
+echo open >"$tmp/egress"
+reaps pulls
+rm "$tmp/egress"
+
+if [ "$fails" -ne 0 ]; then
+    echo "$fails failed"
+    exit 1
+fi
+echo "all docker filter checks passed"

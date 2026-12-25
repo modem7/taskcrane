@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>modem7/renovate-config"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The Dockerfile frontend that the worker pins",
+      "managerFilePatterns": ["/^worker/taskcrane-shell$/"],
+      "matchStrings": [
+        "\\nFRONTEND_IMAGE=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})\\n"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}

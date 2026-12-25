@@ -1,0 +1,12 @@
+[Unit]
+Description=Reload the taskcrane network filter when addresses change
+After=taskcrane-egress.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/taskcrane-egress watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

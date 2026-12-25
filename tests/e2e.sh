@@ -1,0 +1,490 @@
+#!/usr/bin/env bash
+# Installs a worker on this machine and runs a job on it over ssh, with the
+# client. It runs install.sh with sudo, so it changes the machine: it is for a
+# throwaway one, such as a GitHub Actions Ubuntu runner, and refuses to start
+# unless CI=true. Run: bash tests/e2e.sh
+set -euo pipefail
+
+die() {
+    echo "e2e.sh: $*" >&2
+    exit 1
+}
+[ "${CI:-}" = true ] || die "this installs a worker on this machine; only for a throwaway one (CI=true)"
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+web=
+cleanup() {
+    [ -z "$web" ] || kill "$web" || true
+    # The server in the namespace runs as root.
+    sudo ip netns pids tc-lan 2>/dev/null | xargs -r sudo kill || true
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+
+ssh-keygen -q -t ed25519 -N '' -C e2e -f "$tmp/key"
+
+# Docker's own log says why it did not start; install.sh cannot show it.
+docker_log() {
+    sudo journalctl --no-pager -n 80 _UID="$(id -u worker)" || true
+}
+
+# GitHub's runner images set XDG_* for the runner user in /etc/environment,
+# which PAM gives to every user, worker included. A normal machine does not.
+grep '^XDG_' /etc/environment || true
+sudo sed -i '/^XDG_/d' /etc/environment
+
+# Twice: a second run must not fail or write the key again.
+sudo "$root/install.sh" --key "$tmp/key.pub" || { docker_log; die "install failed"; }
+sudo "$root/install.sh" --key "$tmp/key.pub"
+lines=$(wc -l </etc/ssh/authorized_keys.d/worker)
+[ "$lines" -eq 1 ] || die "want 1 key line after two installs, got $lines"
+
+# install.sh reloads sshd but does not start it.
+sudo systemctl start ssh.service
+
+# The alias "tc", in a config of our own so that ~/.ssh is left alone. The host
+# key is read from the file, so it is pinned without trusting the connection.
+echo "localhost $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)" >"$tmp/known_hosts"
+cat >"$tmp/ssh_config" <<EOF
+Host tc
+    HostName localhost
+    User worker
+    IdentityFile $tmp/key
+    IdentitiesOnly yes
+    UserKnownHostsFile $tmp/known_hosts
+    StrictHostKeyChecking yes
+EOF
+printf '#!/bin/sh\nexec ssh -F "%s" "$@"\n' "$tmp/ssh_config" >"$tmp/ssh"
+chmod +x "$tmp/ssh"
+
+export LINUX_RUN_SSH=$tmp/ssh LINUX_RUN_HOST=tc
+unset LINUX_RUN_BACKEND LINUX_RUN_IMAGE LINUX_RUN_TIMEOUT
+client() { python3 "$root/client/linux_run.py" "$@"; }
+
+mkdir "$tmp/src"
+echo sent >"$tmp/src/in.txt"
+id=$(client begin)
+client put "$id" --src "$tmp/src"
+client exec "$id" -- sh -c 'cat in.txt >out.txt'
+client get "$id" --dest "$tmp/back"
+[ "$(cat "$tmp/back/out.txt")" = sent ] || die "out.txt did not come back with the content of in.txt"
+
+# A job over its time limit: exit 124 and a message.
+rc=0
+client --timeout 5 exec "$id" -- sleep 60 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 124 ] || die "timed-out job: want exit 124, got $rc"
+grep -F 'job exceeded 5s and was killed' "$tmp/err" >/dev/null || die "timed-out job: no message"
+
+# The killed job's container must be gone before "end" removes by label.
+uid=$(id -u worker)
+worker_docker() {
+    (cd / && sudo runuser -u worker -- env HOME=/home/worker \
+        DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
+        /home/worker/bin/docker "$@")
+}
+containers() { worker_docker ps -aq --filter label=taskcrane-session; }
+left=$(containers)
+[ -z "$left" ] || die "container left after a timeout: $left"
+
+# A job that ends with 137 inside its limit is not a timeout.
+rc=0
+client exec "$id" -- sh -c 'exit 137' 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 137 ] || die "job exiting 137: want exit 137, got $rc"
+if grep -F 'was killed' "$tmp/err" >/dev/null; then die "job exiting 137 reported as a timeout"; fi
+
+# --- The network filter -------------------------------------------------------
+
+as_worker() { (cd / && sudo runuser -u worker -- "$@"); }
+# Loaded rules make this send fail with exactly this error.
+canary() { as_worker bash -c 'echo x >/dev/udp/127.255.255.254/9' 2>&1; }
+[[ $(canary || true) == *'Operation not permitted'* ]] || die "the filter is not loaded"
+
+# A local network of its own: a namespace behind a veth pair, with a web server
+# at .2 of two subnets. 203.0.113.0/24 stands for a public one. It is made after
+# the install, so the watch service has to notice the subnets. A second server
+# answers on this machine's own addresses.
+sudo ip netns add tc-lan
+sudo ip link add tc-near type veth peer name tc-far netns tc-lan
+for net in 10.99.0 203.0.113; do
+    sudo ip address add "$net.1/24" dev tc-near
+    sudo ip -n tc-lan address add "$net.2/24" dev tc-far
+done
+sudo ip link set tc-near up
+sudo ip -n tc-lan link set tc-far up
+mkdir "$tmp/www"
+echo reached >"$tmp/www/index.html"
+serve=(python3 -m http.server --bind 0.0.0.0 --directory "$tmp/www" 8099)
+"${serve[@]}" >/dev/null 2>&1 &
+web=$!
+sudo ip netns exec tc-lan "${serve[@]}" >/dev/null 2>&1 &
+own=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+[ -n "$own" ] || die "this machine has no primary address"
+lan=(10.99.0.2 203.0.113.2 10.99.0.1 203.0.113.1 "$own")
+for host in 127.0.0.1 "${lan[@]}"; do
+    curl -fsS --retry 5 --retry-connrefused --max-time 20 "http://$host:8099/" >/dev/null ||
+        die "the test server does not answer on $host"
+done
+for _ in $(seq 1 15); do
+    rules=$(sudo nft list table inet taskcrane)
+    [[ $rules != *203.0.113.0/24* ]] || break
+    sleep 1
+done
+[[ $rules == *203.0.113.0/24* ]] || die "a new subnet did not reach the rules"
+
+image=$(head -n 1 /etc/taskcrane/images)
+fetch() { client --image "$image" exec "$id" -- curl -fsS -o /dev/null --max-time 10 "$1"; }
+# The filter drops, so curl must run into its time limit (28). Any other error
+# would mean that something else stopped the job.
+lan_refused() {
+    local host rc
+    for host in "${lan[@]}"; do
+        rc=0
+        fetch "http://$host:8099/" || rc=$?
+        [ "$rc" -eq 28 ] || die "$1: a job fetching from $host: want curl exit 28, got $rc"
+    done
+}
+fetch https://github.com || die "a job cannot reach the internet"
+lan_refused "after the install"
+
+# dockerd fetches an ADD itself, so it must not see this machine's loopback.
+# The first build shows that such a build works at all.
+add_build() { # URL
+    mkdir -p "$tmp/build"
+    printf 'FROM ubuntu:24.04\nADD %s /added\n' "$1" >"$tmp/build/Dockerfile"
+    client docker --src "$tmp/build" -- build . 2>&1
+}
+add_build https://github.com/robots.txt || die "a build cannot ADD from the internet"
+if out=$(add_build http://127.0.0.1:8099/index.html); then
+    die "a build reached the machine's loopback"
+fi
+echo "$out"
+[[ $out == *'127.0.0.1:8099'*'connection refused'* ]] || die "the build failed, but not on its connection"
+
+# The filter does not see connections coming in, so a port stays on loopback.
+rc=0
+client docker --id "$id" -- run -p 8080:80 ubuntu:24.04 true 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 2 ] || die "docker run -p 8080:80: want exit 2, got $rc"
+grep -F 'publish on 127.0.0.1 only' "$tmp/err" >/dev/null || die "docker run -p 8080:80: no message"
+
+# --- Docker sessions ----------------------------------------------------------
+
+# One session's image is refused in another, and outlives that other's end. The
+# second session's first docker run comes before the build, so to its "end" the
+# image is a new one.
+mkdir "$tmp/app"
+printf 'FROM ubuntu:24.04\nRUN echo built >/built\n' >"$tmp/app/Dockerfile"
+a=$(client begin)
+b=$(client begin)
+client docker --id "$b" -- run ubuntu:24.04 true
+client put "$a" --src "$tmp/app"
+client docker --id "$a" -- build -t tc-e2e-app .
+other_refused() { # CLIENT-ARGS...
+    local rc=0
+    client "$@" 2>"$tmp/err" || rc=$?
+    cat "$tmp/err" >&2
+    [ "$rc" -eq 2 ] || die "$*: want exit 2, got $rc"
+    grep -F 'belongs to another session' "$tmp/err" >/dev/null || die "$*: no message"
+}
+other_refused docker --id "$b" -- run tc-e2e-app true
+other_refused --image tc-e2e-app exec "$b" -- true
+client end "$b"
+[ "$(client docker --id "$a" -- run tc-e2e-app cat /built)" = built ] ||
+    die "the image is gone after another session's end"
+
+# The limits of docker run, read inside the container. Capabilities stay at
+# Docker's default, so the effective set is not empty.
+# The container's shell expands these, not this one.
+# shellcheck disable=SC2016
+limits=$(client docker --id "$a" -- run ubuntu:24.04 sh -c \
+    'cd /sys/fs/cgroup; echo $(cat memory.max pids.max cpu.max); grep -E "^(NoNewPrivs|CapEff)" /proc/self/status')
+echo "$limits"
+cpus=$(nproc)
+[ "$cpus" -le 4 ] || cpus=4
+grep -xF "4294967296 512 ${cpus}00000 100000" <<<"$limits" >/dev/null || die "docker run: wrong limits"
+grep -E '^NoNewPrivs:[[:space:]]+1$' <<<"$limits" >/dev/null || die "docker run: new privileges are allowed"
+if grep -E '^CapEff:[[:space:]]+0+$' <<<"$limits" >/dev/null; then die "docker run: no capabilities left"; fi
+rc=0
+client docker --id "$a" -- run --memory 8g ubuntu:24.04 true || rc=$?
+[ "$rc" -eq 2 ] || die "docker run --memory 8g: want exit 2, got $rc"
+client end "$a"
+
+# --- Build frontends ----------------------------------------------------------
+
+# A Dockerfile can name the program that builds it, but only the one that the
+# worker's shell pins may run. This one is Docker's own, but loses the label that
+# says whose image it is.
+pin=$(sed -n 's/^FRONTEND_IMAGE=//p' /usr/local/bin/taskcrane-shell)
+f=$(client begin)
+g=$(client begin)
+mkdir "$tmp/frontend"
+cat >"$tmp/frontend/Dockerfile" <<'EOF'
+FROM docker/dockerfile:1 AS official
+FROM ubuntu:24.04
+COPY --from=official /bin/dockerfile-frontend /bin/dockerfile-frontend
+COPY frontend.sh /frontend.sh
+ENTRYPOINT ["sh", "/frontend.sh"]
+EOF
+cat >"$tmp/frontend/frontend.sh" <<'EOF'
+for v in $(env | sed -n 's/^\(BUILDKIT_FRONTEND_OPT_[0-9]*\)=label:taskcrane-session=.*/\1/p'); do
+    unset "$v"
+done
+exec /bin/dockerfile-frontend
+EOF
+client put "$f" --src "$tmp/frontend"
+client docker --id "$f" -- build -t tc-e2e-frontend:1 .
+# The worker's own shell without the flag, to show that each form below does start
+# an external frontend, so that the checks for one can fail.
+unflagged=$(mktemp)
+sed 's/^FRONTEND=.*/FRONTEND=()/' /usr/local/bin/taskcrane-shell >"$unflagged"
+if cmp -s "$unflagged" /usr/local/bin/taskcrane-shell; then die "the shell has no FRONTEND line"; fi
+chmod 644 "$unflagged"
+frontend_build() { # flagged|unflagged FIRST-LINE BUILD-ARGS...: sets rc, output in $tmp/err
+    printf '%b\nFROM ubuntu:24.04\nRUN echo foreign >/built\n' "$2" >"$tmp/app/Dockerfile"
+    # BuildKit reads a syntax from JSON only when the whole file is JSON.
+    [[ $2 != '{'* ]] || echo "$2" >"$tmp/app/Dockerfile"
+    client put "$f" --src "$tmp/app"
+    rc=0
+    if [ "$1" = flagged ]; then
+        client docker --id "$f" -- build --progress plain -t tc-e2e-foreign "${@:3}" . >"$tmp/err" 2>&1 || rc=$?
+    else
+        printf '%s\0' build --progress plain -t tc-e2e-foreign "${@:3}" . |
+            (cd / && sudo runuser -u worker -- env HOME=/home/worker \
+                SSH_ORIGINAL_COMMAND="docker $f 300" bash "$unflagged") >"$tmp/err" 2>&1 || rc=$?
+    fi
+    cat "$tmp/err" >&2
+}
+# docker names each frontend that it loads.
+loaded() { sed -n 's#^.*resolve image config for docker-image://\([^ ]*\).*#\1#p' "$tmp/err" | sort -u; }
+external() { loaded | grep -vxF "docker.io/$pin" >/dev/null; }
+is_ours() { [ "$(worker_docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' tc-e2e-foreign)" = "$f" ]; }
+syntax_ignored() { # FIRST-LINE
+    frontend_build flagged "$1"
+    [ "$(loaded)" = "docker.io/$pin" ] || die "$1: loaded another frontend than the pinned one: $(loaded)"
+    grep -F 'load build definition from Dockerfile' "$tmp/err" >/dev/null || die "$1: the build did not start"
+}
+images_before=$(worker_docker images -a -q --no-trunc | sort -u)
+# The first two are comments to the frontend.
+for first in '# syntax=tc-e2e-frontend:1' '#\0302\0240syntax=tc-e2e-frontend:1'; do
+    frontend_build unflagged "$first"
+    external || die "$first: no other frontend without the flag"
+    # The backstop: what it makes does not get a name, or stay.
+    [ "$rc" -eq 2 ] || die "a build that lost its label: want exit 2, got $rc"
+    grep -F "does not carry this session's label" "$tmp/err" >/dev/null || die "a build that lost its label: no message"
+    if worker_docker image inspect tc-e2e-foreign >/dev/null 2>&1; then die "a build that lost its label has a name"; fi
+    [ "$(worker_docker images -a -q --no-trunc | sort -u)" = "$images_before" ] ||
+        die "a build that lost its label left an image"
+done
+for first in '# syntax=tc-e2e-frontend:1' '#\0302\0240syntax=tc-e2e-frontend:1'; do
+    syntax_ignored "$first"
+    [ "$rc" -eq 0 ] || die "$first: the build failed ($rc)"
+    is_ours || die "$first: the image does not carry the session's label"
+done
+# These are errors in a Dockerfile.
+for first in '//syntax=tc-e2e-frontend:1' '{"syntax":"tc-e2e-frontend:1"}'; do
+    frontend_build unflagged "$first"
+    external || die "$first: no other frontend without the flag"
+    syntax_ignored "$first"
+    [ "$rc" -ne 0 ] || die "$first: built"
+done
+# Docker's own, but not the pinned one.
+frontend_build unflagged '# syntax=docker/dockerfile:1'
+external || die "docker/dockerfile:1: no other frontend without the flag"
+[ "$rc" -eq 0 ] || die "a build with docker/dockerfile:1 failed ($rc)"
+syntax_ignored '# syntax=docker/dockerfile:1'
+[ "$rc" -eq 0 ] || die "a build that asks for docker/dockerfile:1 failed ($rc)"
+rm -f "$unflagged"
+# What the clean-up above goes by, for a local build without a name and with one.
+plain_id=$(printf 'FROM ubuntu:24.04\nLABEL e2e=names\n' | worker_docker build --quiet -)
+names() { worker_docker image inspect -f '{{len .RepoTags}} {{len .RepoDigests}} {{.RepoDigests}}' "$plain_id"; }
+echo "unnamed local build: $(names)"
+[[ $(names) == '0 0 '* ]] || die "an unnamed local build has names"
+worker_docker tag "$plain_id" tc-e2e-names
+echo "named local build: $(names)"
+worker_docker rmi tc-e2e-names >/dev/null
+frontend_build flagged '' --build-arg BUILDKIT_SYNTAX=tc-e2e-frontend:1
+[ "$rc" -eq 2 ] || die "BUILDKIT_SYNTAX: want exit 2, got $rc"
+# An image that a session gives the pin's name is not used, and docker gives no image
+# a name with a digest.
+client put "$f" --src "$tmp/frontend"
+client docker --id "$f" -- build -t "${pin%@*}" . || die "a build tagged ${pin%@*} failed"
+rc=0
+client docker --id "$f" -- build -t "$pin" . 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 2 ] || die "a build tagged with the pin: want exit 2, got $rc"
+syntax_ignored '# syntax=docker/dockerfile:1'
+[ "$rc" -eq 0 ] || die "a build beside an image ${pin%@*} failed ($rc)"
+is_ours || die "a session's image ${pin%@*} was used as the frontend"
+
+# --- Files that docker build reads on the worker ------------------------------
+
+# buildx itself reads a policy beside the Dockerfile, as the worker's user and through
+# links, and shows a line that it cannot parse. The file here stands in for another
+# session's. The worker's shell without its check shows that this proof can fail.
+secret=/home/worker/tc-e2e-secret
+as_worker sh -c "umask 077; echo 'tc-e2e-canary = = 1' >$secret"
+unchecked=$(mktemp)
+sed -e 's/^    check_beside .*/    :/' -e 's/ --policy disabled=true//' /usr/local/bin/taskcrane-shell >"$unchecked"
+[ "$(diff "$unchecked" /usr/local/bin/taskcrane-shell | grep -c '^>')" -eq 2 ] || die "the shell's policy lines are not as expected"
+chmod 644 "$unchecked"
+mkdir "$tmp/policy"
+printf 'FROM ubuntu:24.04\n' >"$tmp/policy/Dockerfile"
+unchecked_build() { # sets rc, output in $tmp/err
+    rc=0
+    printf '%s\0' build --progress plain . |
+        (cd / && sudo runuser -u worker -- env HOME=/home/worker \
+            SSH_ORIGINAL_COMMAND="docker $f 300" bash "$unchecked") >"$tmp/err" 2>&1 || rc=$?
+    cat "$tmp/err" >&2
+}
+checked_build() { # sets rc, output in $tmp/err
+    rc=0
+    client docker --id "$f" -- build --progress plain . >"$tmp/err" 2>&1 || rc=$?
+    cat "$tmp/err" >&2
+}
+shown() { grep -F tc-e2e-canary "$tmp/err" >/dev/null; }
+client put "$f" --src "$tmp/policy"
+# As a job could make it.
+as_worker ln -sfn "$secret" "/home/worker/work/$f/Dockerfile.rego"
+unchecked_build
+shown || die "buildx did not show the policy file, so this check proves nothing"
+checked_build
+[ "$rc" -eq 2 ] || die "a build with a policy: want exit 2, got $rc"
+if shown; then die "a build showed a file outside the session"; fi
+grep -F 'Dockerfile.rego' "$tmp/err" >/dev/null || die "a build with a policy: no message"
+as_worker rm "/home/worker/work/$f/Dockerfile.rego"
+
+# The ignore files: a link out is refused too.
+for name in .dockerignore Dockerfile.dockerignore; do
+    as_worker ln -sfn "$secret" "/home/worker/work/$f/$name"
+    checked_build
+    [ "$rc" -eq 2 ] || die "a build with a link as $name: want exit 2, got $rc"
+    if shown; then die "a build showed a file outside the session"; fi
+    as_worker rm "/home/worker/work/$f/$name"
+done
+checked_build
+[ "$rc" -eq 0 ] || die "a build without a policy failed ($rc)"
+
+# Without buildx docker would use its old builder, which reads .dockerignore on the
+# worker and takes no pinned frontend. It must not. This machine may have another
+# buildx for all users, so the worker's own is replaced by a broken one.
+plugin=/home/worker/.docker/cli-plugins/docker-buildx
+as_worker mv "$plugin" "$plugin.away"
+as_worker sh -c "printf '#!/bin/sh\\nexit 1\\n' >$plugin; chmod 755 $plugin"
+checked_build
+as_worker mv -f "$plugin.away" "$plugin"
+[ "$rc" -ne 0 ] || die "a build without buildx worked"
+grep -F 'buildx component is missing' "$tmp/err" >/dev/null || die "a build without buildx: no message"
+as_worker rm "$secret"
+rm -f "$unchecked"
+
+# Every tag is applied.
+frontend_build flagged '' -t tc-e2e-second:v1
+[ "$rc" -eq 0 ] || die "a build with two tags failed ($rc)"
+for name in tc-e2e-foreign tc-e2e-second:v1; do
+    [ "$(client docker --id "$f" -- run "$name" cat /built)" = foreign ] || die "$name does not run"
+    other_refused docker --id "$g" -- run "$name" true
+done
+# A run is by image ID; the pull options still work.
+client docker --id "$f" -- run --rm --pull always --platform linux/386 busybox:1.37 true ||
+    die "a run with --pull and --platform failed"
+client docker --id "$f" -- run --rm --platform linux/386 busybox:1.37 true || die "a second run with --platform failed"
+rc=0
+client docker --id "$f" -- run --pull never tc-e2e-absent true || rc=$?
+[ "$rc" -eq 125 ] || die "a run of a missing image: want exit 125, got $rc"
+# So does a build for another platform, whose image is not this machine's kind.
+printf 'FROM scratch\nCOPY Dockerfile /\n' >"$tmp/app/Dockerfile"
+client put "$f" --src "$tmp/app"
+client docker --id "$f" -- build --platform linux/arm64 -t tc-e2e-arm . || die "a build for arm64 failed"
+worker_docker image inspect tc-e2e-arm >/dev/null || die "the arm64 build has no name"
+# A name that docker cannot take is refused before the work is done.
+rc=0
+client docker --id "$f" -- build -t 'Not:A:Name' . 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 2 ] || die "an invalid tag: want exit 2, got $rc"
+client end "$f"
+client end "$g"
+for name in "${pin%@*}" tc-e2e-frontend:1 tc-e2e-foreign tc-e2e-second:v1 tc-e2e-arm; do
+    if worker_docker image inspect "$name" >/dev/null 2>&1; then die "$name is left after end"; fi
+done
+
+# A build without a tag: `docker images` hides its image without -a.
+u=$(client begin)
+printf 'FROM ubuntu:24.04\nRUN echo untagged >/untagged\n' >"$tmp/app/Dockerfile"
+client put "$u" --src "$tmp/app"
+untagged=$(client docker --id "$u" -- build --quiet .)
+[[ $untagged == sha256:* ]] || die "no image ID from the untagged build: $untagged"
+worker_docker image inspect "$untagged" >/dev/null || die "the untagged build is not there before end"
+client end "$u"
+if worker_docker image inspect "$untagged" >/dev/null 2>&1; then die "an untagged build is left after end"; fi
+
+# The reaper's disk clean-up on real Docker, told that the disk is low: what an
+# open session built stays, an unused one and one with a made-up label go, docker
+# takes the cache options, and the job image is pulled back.
+r=$(client begin)
+printf 'FROM ubuntu:24.04\nRUN echo kept >/kept\n' >"$tmp/app/Dockerfile"
+client put "$r" --src "$tmp/app"
+kept=$(client docker --id "$r" -- build --quiet .)
+forged=$(printf 'FROM ubuntu:24.04\nLABEL taskcrane-session=made-up\n' | worker_docker build --quiet -)
+worker_docker image inspect "$forged" >/dev/null || die "no image with a made-up label to test with"
+# Too new for the 7-day prune, so only the low-disk one removes it.
+plain=$(printf 'FROM ubuntu:24.04\nLABEL e2e=plain\n' | worker_docker build --quiet -)
+worker_docker image inspect "$plain" >/dev/null || die "no unused image to test with"
+(cd / && sudo runuser -u worker -- env HOME=/home/worker MIN_FREE_MB=999999999 \
+    /usr/local/bin/taskcrane-reap) 2>"$tmp/err" || { cat "$tmp/err" >&2; die "the reaper failed"; }
+cat "$tmp/err" >&2
+grep -F 'MB free, removing' "$tmp/err" >/dev/null || die "the reaper saw no low disk"
+if grep -F 'could not cap' "$tmp/err" >/dev/null; then die "docker refused the build cache cap"; fi
+worker_docker image inspect "$kept" >/dev/null || die "the reaper removed an open session's image"
+if worker_docker image inspect "$forged" >/dev/null 2>&1; then die "an image with a made-up label is left"; fi
+if worker_docker image inspect "$plain" >/dev/null 2>&1; then die "the reaper left an unused image on a low disk"; fi
+worker_docker image inspect "$(head -n 1 /etc/taskcrane/images)" >/dev/null || die "the job image is not back"
+client end "$r"
+
+# The switch: open, then blocked again by a run without the flag.
+sudo "$root/install.sh" --key "$tmp/key.pub" --allow-lan
+for host in "${lan[@]}"; do
+    fetch "http://$host:8099/" || die "--allow-lan: a job cannot reach $host"
+done
+sudo "$root/install.sh" --key "$tmp/key.pub"
+lan_refused "after a run without --allow-lan"
+
+# Fail closed: without its rules the worker refuses work and says why.
+sudo nft flush ruleset
+rc=0
+client exec "$id" -- true 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 2 ] || die "exec without the rules: want exit 2, got $rc"
+grep -F 'egress rules are not loaded' "$tmp/err" >/dev/null || die "exec without the rules: no message"
+status=$("$tmp/ssh" tc status)
+grep -xF 'egress=down' <<<"$status" >/dev/null || die "status does not report egress=down"
+sudo systemctl restart taskcrane-egress.service
+client exec "$id" -- true || die "exec still refused after the filter was restarted"
+status=$("$tmp/ssh" tc status)
+grep -xF 'egress=blocked' <<<"$status" >/dev/null || die "status does not report egress=blocked"
+lan_refused "after the filter was restarted"
+
+# At boot, worker's Docker must wait for the filter.
+after=$(systemctl show -p After --value "user@$uid.service")
+[[ " $after " == *' taskcrane-egress.service '* ]] || die "Docker is not ordered after the filter"
+
+# What "end" must be able to remove: a folder without write permission, and files
+# of another user of the container.
+printf 'FROM ubuntu:24.04\nUSER 1000\n' >"$tmp/app/Dockerfile"
+client put "$id" --src "$tmp/app"
+client docker --id "$id" -- build -t tc-e2e-user .
+client exec "$id" -- sh -c 'mkdir ro open && touch ro/f && chmod 500 ro && chmod 777 open'
+client --image tc-e2e-user exec "$id" -- sh -c 'mkdir open/theirs && touch open/theirs/f'
+[ "$(client exec "$id" -- stat -c %u open/theirs/f)" = 1000 ] || die "no file of uid 1000 to test end with"
+
+client end "$id"
+status=$("$tmp/ssh" tc status)
+echo "$status"
+grep -xF 'work_dirs=0' <<<"$status" >/dev/null || die "work directory left after end"
+left=$(containers)
+[ -z "$left" ] || die "session containers left after end: $left"
+
+client doctor
+echo "e2e: all checks passed"

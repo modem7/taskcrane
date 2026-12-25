@@ -1,0 +1,292 @@
+# taskcrane
+
+A throwaway Linux box for Claude Code, over SSH. No Linux or Docker needed on your PC.
+
+**Not a security sandbox.** Jobs have internet access. They cannot reach your local network unless you allow it.
+
+Your coding agent sends a project to a Linux machine you own, runs a command there in a throwaway container and brings the output back. Ending the session removes its files, containers and built images. The worker holds no secrets and needs no model credentials.
+
+This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it and there is no uninstaller.
+
+## What you need
+
+- **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root. On Proxmox, [a script makes the VM](#proxmox).
+- **A PC:** Python 3 (3.10.12, 3.11.4, 3.12 or later, so that results can be copied back) Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git` installs Git; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
+
+## Quick start (Windows)
+
+These are PowerShell commands. On Linux, use [the Linux quick start](#quick-start-linux).
+
+**1. Make a key on your PC.** Press Enter twice for an empty passphrase: the client never prompts for one (with a passphrase, load the key into `ssh-agent`).
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.ssh"
+ssh-keygen -t ed25519 -f "$HOME\.ssh\taskcrane"
+```
+
+**2. Install the worker.** Copy `taskcrane.pub` (the public half only) to the worker, using a login you already have there:
+
+```powershell
+scp "$HOME\.ssh\taskcrane.pub" <user>@<worker-address>:
+```
+
+Then on the worker, as that user. If you are logged in as root (as on a Debian without `sudo`), leave `sudo` out:
+
+```sh
+sudo apt-get update && sudo apt-get install -y git
+git clone https://github.com/modem7/taskcrane
+sudo ./taskcrane/install.sh --key taskcrane.pub
+cat /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+The last command prints the worker's host key. You need it in the next step.
+
+**3. Tell your PC about the worker.** Put your worker's address and the host key from step 2 into these two commands, then run them. They add to your SSH config and `known_hosts`:
+
+```powershell
+Add-Content -Encoding ascii "$HOME\.ssh\config" @'
+
+Host taskcrane
+    HostName <worker-address>
+    User worker
+    IdentityFile ~/.ssh/taskcrane
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+'@
+```
+
+```powershell
+Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed25519 AAAA..."
+```
+
+**4. Run a job.**
+
+```powershell
+git clone https://github.com/modem7/taskcrane
+cd taskcrane
+$env:LINUX_RUN_HOST = "taskcrane"
+$env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.3.0"
+py -3 client\linux_run.py doctor
+$id = py -3 client\linux_run.py begin
+py -3 client\linux_run.py put $id --src .
+py -3 client\linux_run.py exec $id -- uname -a
+py -3 client\linux_run.py end $id
+```
+
+`doctor` names the first check that fails. The image is one the installer has already pulled, with common build and test tools; without `LINUX_RUN_IMAGE` jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
+
+```powershell
+[Environment]::SetEnvironmentVariable("LINUX_RUN_HOST", "taskcrane", "User")
+[Environment]::SetEnvironmentVariable("LINUX_RUN_IMAGE", "ghcr.io/modem7/tooling-linux-worker:0.3.0", "User")
+```
+
+**5. Give it to Claude Code.** Copy the client in as a skill, from the repo folder:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.claude\skills\linux-run"
+Copy-Item client\* "$HOME\.claude\skills\linux-run"
+```
+
+[`client/SKILL.md`](client/SKILL.md) lists every command and option. For other agents, see [Other agents](#other-agents).
+
+## Quick start (Linux)
+
+**1. Make a key on your PC.** Press Enter twice for an empty passphrase, or load the key into `ssh-agent`.
+
+```sh
+mkdir -p ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/taskcrane
+```
+
+**2. Install the worker.** Copy the public key to it:
+
+```sh
+scp ~/.ssh/taskcrane.pub <user>@<worker-address>:
+```
+
+Then run the `sh` commands of [step 2 above](#quick-start-windows) on the worker, and keep the host key they print.
+
+**3. Tell your PC about the worker.** Put in your worker's address and host key:
+
+```sh
+cat >>~/.ssh/config <<'EOT'
+
+Host taskcrane
+    HostName <worker-address>
+    User worker
+    IdentityFile ~/.ssh/taskcrane
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+EOT
+echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
+```
+
+**4. Run a job.**
+
+```sh
+git clone https://github.com/modem7/taskcrane
+cd taskcrane
+export LINUX_RUN_HOST=taskcrane
+export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+python3 client/linux_run.py doctor
+id=$(python3 client/linux_run.py begin)
+python3 client/linux_run.py put "$id" --src .
+python3 client/linux_run.py exec "$id" -- uname -a
+python3 client/linux_run.py end "$id"
+```
+
+To keep the two variables, add the `export` lines to your shell profile.
+
+**5. Give it to Claude Code,** from the repo folder:
+
+```sh
+mkdir -p ~/.claude/skills/linux-run
+cp client/linux_run.py client/SKILL.md ~/.claude/skills/linux-run/
+```
+
+## Other agents
+
+Any agent that can run commands can use the worker. Keep a clone of this repo, set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`, with your own path:
+
+```markdown
+## Linux worker
+
+When a task needs Linux or Docker and this machine cannot run it, use the taskcrane worker.
+The client is <path-to-taskcrane>/client/linux_run.py (run it with python3, or py -3 on Windows).
+
+1. `linux_run.py begin` prints a session id.
+2. `linux_run.py put <id> --src .` sends the project.
+3. `linux_run.py exec <id> -- <command>` runs one command in a throwaway container.
+   For more than one (`a && b`), write a script and use `exec <id> -f <script>`.
+4. `linux_run.py get <id> --dest <folder outside the project>` fetches the whole work folder,
+   sources included. Only if you need results.
+5. `linux_run.py end <id>` removes the session. Always run it, also after a failure.
+
+For Docker, use `linux_run.py docker --src . -- build .`, not `exec`.
+
+Never send secrets. `put` holds back only `.env*` files and `.ssh` folders: it sends other
+untracked files that git does not ignore, and outside a git repository everything but `.git`.
+Check the folder before `put`.
+
+Jobs have internet access but no local network access unless the worker's owner allows it.
+If a job needs a local host, ask; do not work around the block. The worker is not a sandbox
+for untrusted code, and check what `get` brings back before running it.
+
+`exec` exits with the command's code; 124 means the time limit was hit (raise it with
+`linux_run.py --timeout <seconds> exec ...`), and 255 can be ssh or the command.
+Run `linux_run.py doctor` if a call fails. For other options and limits,
+read <path-to-taskcrane>/client/SKILL.md.
+```
+
+## Proxmox
+
+`proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.
+
+Run it as root on a node, from a clone of the repo there, with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
+
+```sh
+./proxmox/create-worker.sh --vmid 900 --key worker.pub --admin-key admin.pub \
+    --ip 192.0.2.10/24 --gateway 192.0.2.1 --storage local-lvm
+```
+
+Add `--os debian-13` for Debian. `--name` sets the VM's name, `taskcrane-worker` by default, which helps when there is [one for each person](#sessions).
+
+The script also installs the QEMU guest agent in the VM. Without `--admin-key` the VM has no administrator login; with it, you log in as `taskadmin`. `--help` lists the other options.
+
+The script makes the VM's SSH host key on the node and passes it to the VM in a cloud-init snippet, so it never trusts an unknown key. It needs a storage with "Snippets" enabled (Datacenter > Storage); `local` is used unless you give `--snippets`. One snippet holds the VM's private host key until the VM has booted. A second, with the VM's network settings, stays: the VM needs it to start, so prefer a storage on the node to a network share. Remove it after you destroy the VM. The VM takes its address, gateway and DNS servers from that file, not from the Proxmox "Cloud-Init" tab, and finds its network card by the MAC address in it. Editing it makes the next boot a first boot, with a new host key.
+
+For a VM on a VLAN, add `--vlan` and, if needed, `--bridge`. The host key snippet is removed once the VM has booted. If you later change the VM's cloud-init user, keys or network settings in Proxmox, cloud-init sees a new machine and makes a new host key, and your `known_hosts` line no longer matches. The script ends by printing the line for your `known_hosts`. It never removes a VM: if it fails or is interrupted after making one, it prints the command that does. Interrupted while the VM is still being made, it tells you to check that VM ID instead.
+
+## Network access
+
+Jobs can reach the internet, and the worker's name servers on port 53. While the filter is on, which is the default, they cannot reach:
+
+- private, carrier-grade NAT and link-local addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`) and the `198.18.0.0/15` test range
+- any subnet the worker is directly connected to, public ones included
+- the worker's own addresses
+- broadcast and multicast
+- anything over IPv6
+
+While the filter is on, `docker run -p` can publish only on loopback (`-p 127.0.0.1:8080:80`): the filter covers what jobs send, not connections coming in to a published port.
+
+If other parts of your network use public IPv4 addresses and sit behind a router, the filter does not know them: block those in your firewall. A router that answers on its own public address from inside your network is not covered either.
+
+The filter is controlled on the worker, as root. A client or a job cannot change it.
+
+If the filter should be on and its rules are not loaded, the worker refuses `put`, `exec` and `docker`. `linux_run.py doctor` shows the state: `egress=blocked` (on), `egress=open` (turned off) or `egress=down` (refusing).
+
+**Allow single addresses.** Add them to `/etc/taskcrane/egress-allow`, one IP address or CIDR range per line (`#` starts a comment). A line that is not valid is ignored, with a message in the journal. Then load the list:
+
+```sh
+sudo systemctl restart taskcrane-egress
+```
+
+**Turn the filter off.** Run the installer with `--allow-lan`. Running it again without that option turns the filter back on.
+
+```sh
+sudo ./install.sh --key <public-key-file> --allow-lan
+```
+
+`sudo taskcrane-egress show` prints the rules.
+
+## Behind a proxy
+
+The installer passes `http_proxy`, `https_proxy` and `no_proxy` on to what it runs as the worker user. `sudo` normally drops them, so keep them:
+
+```sh
+sudo --preserve-env=http_proxy,https_proxy,no_proxy ./install.sh --key <public-key-file>
+```
+
+A password in a proxy URL is visible in `ps`, to other users of the machine, while the installer runs. Use a proxy URL without one if that matters.
+
+**A proxy on your local network** is blocked by the filter, which is loaded before the installer downloads Docker. Before the first run, put the proxy's IP address in the allow list; the installer keeps a file that is already there. Jobs can then reach that address too.
+
+```sh
+sudo mkdir -p /etc/taskcrane
+echo '<proxy-ip-address>' | sudo tee /etc/taskcrane/egress-allow
+```
+
+Or run the installer with `--allow-lan`, which turns the filter off.
+
+Docker itself gets no proxy setting, so image pulls may fail on a machine that can only get out through the proxy.
+
+## Sessions
+
+Work happens in a session: `begin` makes one with its own work folder, `end` removes the folder, the session's containers and the images it built or pulled. An hourly clean-up removes containers older than 12 hours, sessions not used for that long, and images built by sessions that are gone.
+
+**Disk space.** The same clean-up removes unused images built more than 7 days ago (not those open sessions built) and caps the Docker build cache at 10 GB. With less than 10 GB free it removes every unused image and all build cache, then pulls the job images again; images that open sessions built are kept. To change the limits, set `CACHE_MAX` (such as `20GB`) or `MIN_FREE_MB` (in MB) with `sudo systemctl --global edit taskcrane-reap.service`, then run `sudo systemctl --user -M worker@ daemon-reload`:
+
+```ini
+[Service]
+Environment=CACHE_MAX=20GB MIN_FREE_MB=20480
+```
+
+**One Docker build or run at a time.** While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit status 124 when it runs out; `put` waits at most 2 minutes). Two calls are exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work. Several `exec` and `put` calls can run side by side. `docker ps`, `docker images` and `docker logs` never wait, so you can read the logs of a run that is still going; they may show a run or build half done. Other sessions are not held up.
+
+**Limits.** `exec` and `docker run` get at most 4 GB of memory, 4 CPUs (fewer if the worker has fewer) and 512 processes, and cannot gain new privileges. `docker run` may ask for less memory or CPU, not more. It keeps Docker's default capabilities; `exec` has none. `docker build` has no memory or CPU limit.
+
+**What a session sees.** `docker ps` and `docker images` list only the session's own containers and the images it built, and `docker logs` reads only its own containers. A session cannot run an image that another live session built, or build over its name. What an ended session left under a name is never run.
+
+This keeps sessions from getting in each other's way; it does not protect them from each other. A Dockerfile's `FROM name` uses whatever image has that name on the worker, another session's included. So a session can build an image under a public name that is not on the worker yet, such as `python:3.12`, and while that session is open, another session's `docker build` with `FROM python:3.12` uses that image instead of the real one.
+
+**Use one worker per person.** Share a worker only between people who trust each other.
+
+**Build frontends.** Every build uses one version of Docker's Dockerfile frontend, `docker/dockerfile`, pinned by digest in `worker/taskcrane-shell`. A `# syntax=` line is ignored and the `BUILDKIT_SYNTAX` build argument is refused, so a Dockerfile that needs a newer version or a labs one (`docker/dockerfile:1-labs`) may fail. Another frontend could leave out the label that says which session an image belongs to; a build also gets its tags only after that label has been checked. The worker pulls the frontend from Docker Hub for the first build, and again if the clean-up has removed it.
+
+**Build policies.** `docker build` refuses a project that has a buildx policy beside its Dockerfile (`Dockerfile.rego`, or the Dockerfile's own name with `.rego`): buildx reads that file outside any container. A `.dockerignore` may not be a link that leads out of the project.
+
+**Build cache.** All sessions share one build cache, and `end` does not empty it. Another session's build can reuse your layers and `RUN --mount=type=cache` folders, so keep secrets out of both.
+
+**Image pulls.** `put` and `exec` pull an image with no tag or `:latest` each time, so you get the current release. If the pull fails or takes too long (2 minutes, or half of the job's remaining time if that is less), they use the copy on the worker. Any other tag or digest is pulled only when it is missing.
+
+## Alternatives
+
+[Kilntainers](https://github.com/Kiln-AI/Kilntainers) is the nearest simple tool: an MCP server that gives an agent a sandbox, including Docker over `ssh://`. With Docker over SSH, the key controls the whole daemon. taskcrane's key is limited to a few verbs, and it sends your project for you.
+
+## Security
+
+Please report vulnerabilities privately, through [a security advisory](https://github.com/modem7/taskcrane/security/advisories/new), not in a public issue.
+
+## Licence
+
+[MIT](LICENSE)
