@@ -8,7 +8,6 @@ repository:
   homepage: https://github.com/modem7/taskcrane
   topics: claude-code, ai-agents, ssh, docker, linux, proxmox
 
-  private: true
   has_issues: true
   has_wiki: false
   has_downloads: true
