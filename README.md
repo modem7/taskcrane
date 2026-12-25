@@ -1,5 +1,10 @@
 # taskcrane
 
+[![CI](https://github.com/modem7/taskcrane/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/modem7/taskcrane/actions/workflows/ci.yml)
+[![Licence: MIT](https://img.shields.io/github/license/modem7/taskcrane?label=licence)](LICENSE)
+![Worker: Ubuntu 24.04 and 26.04, Debian 13](https://img.shields.io/badge/worker-Ubuntu%2024.04%20%7C%2026.04%20%7C%20Debian%2013-informational)
+![PC: Windows and Linux](https://img.shields.io/badge/PC-Windows%20%7C%20Linux-informational)
+
 A throwaway Linux box for Claude Code, over SSH. No Linux or Docker needed on your PC.
 
 **Not a security sandbox.** Jobs have internet access. They cannot reach your local network unless you allow it.
