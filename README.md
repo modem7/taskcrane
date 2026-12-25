@@ -8,6 +8,14 @@ Your coding agent sends a project to a Linux machine you own, runs a command the
 
 This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it and there is no uninstaller.
 
+## How it works
+
+On your PC, your agent runs `client/linux_run.py`, which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
+
+![Architecture. On your PC, a coding agent runs linux_run.py, which holds the SSH key and calls taskcrane-shell on the worker. The shell manages one work folder per session and drives rootless Docker, which starts throwaway job containers that mount that folder. Their traffic passes the taskcrane-egress filter: the internet is allowed, the local network is dropped unless you allow it. The worker holds no secrets and no model credentials.](docs/architecture.svg)
+
+![One job. begin returns a session id; put sends the project, which is unpacked in a container with no network; exec or docker runs the work and returns output and exit code; get returns the work folder; end removes the session's containers, the images its docker calls built or pulled, and the work folder. The worker's job images and the Docker build cache stay.](docs/job-sequence.svg)
+
 ## What you need
 
 - **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root. On Proxmox, [a script makes the VM](#proxmox).
