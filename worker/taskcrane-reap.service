@@ -1,5 +1,5 @@
 [Unit]
-Description=Clean old taskcrane sessions
+Description=Clean old Taskcrane sessions
 
 [Service]
 Type=oneshot

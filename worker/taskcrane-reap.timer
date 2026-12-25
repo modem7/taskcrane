@@ -1,5 +1,5 @@
 [Unit]
-Description=Clean old taskcrane sessions hourly
+Description=Clean old Taskcrane sessions hourly
 
 [Timer]
 OnBootSec=10min

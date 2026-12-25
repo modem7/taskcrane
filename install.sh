@@ -1,5 +1,5 @@
 #!/bin/bash
-# Turns a fresh Ubuntu or Debian machine into a taskcrane worker. Run it as root:
+# Turns a fresh Ubuntu or Debian machine into a Taskcrane worker. Run it as root:
 #   sudo ./install.sh --key <public-key-file> [--allow-lan]
 # It is meant for a machine or VM used for nothing else. It creates the user
 # "worker", limits that user's ssh login to taskcrane-shell, installs rootless
