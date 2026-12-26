@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks when taskcrane-shell pulls a job image before put and exec. A stub
 # stands in for docker, so this needs no Docker and no worker. Run: bash tests/test-job-image.sh
 set -euo pipefail

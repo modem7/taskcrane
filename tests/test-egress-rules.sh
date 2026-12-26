@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks the rules that taskcrane-egress writes. A stub stands in for ip and
 # nothing is loaded, so this needs no root and no nftables.
 # Run: bash tests/test-egress-rules.sh

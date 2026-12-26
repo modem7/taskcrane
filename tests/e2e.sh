@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Installs a worker on this machine and runs a job on it over ssh, with the
 # client. It runs install.sh with sudo, so it changes the machine: it is for a
 # throwaway one, such as a GitHub Actions Ubuntu runner, and refuses to start

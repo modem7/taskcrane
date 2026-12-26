@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks how install.sh handles its arguments. It must refuse a bad one before
 # it looks at the machine, so this needs no root and changes nothing.
 # Run: bash tests/test-install-args.sh
