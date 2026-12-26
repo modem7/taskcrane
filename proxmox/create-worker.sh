@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Creates a Taskcrane worker VM. Run it as root on a Proxmox node, from a full
 # copy of the repo:
 #   ./proxmox/create-worker.sh --vmid N --key <public-key-file> \

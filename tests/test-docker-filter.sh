@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks which `docker` arguments taskcrane-shell lets through. A stub
 # stands in for docker, so this needs no Docker and no worker, only flock. Run: bash tests/test-docker-filter.sh
 set -euo pipefail

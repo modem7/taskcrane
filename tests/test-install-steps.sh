@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks single steps of install.sh with stubs for what they call. It loads the
 # functions only, never the part that installs, so it changes nothing.
 # Run: bash tests/test-install-steps.sh

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks how taskcrane-reap keeps the disk in check. Stubs stand in for docker
 # and df, so this needs no Docker and no worker, only flock. Run: bash tests/test-reap-disk.sh
 set -euo pipefail

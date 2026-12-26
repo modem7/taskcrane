@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Removes what a crashed or hung session left behind: labelled containers
 # (running ones too) older than MAX_HOURS (default 12), workdirs of sessions not
 # used for that long, and the images, lock files and image lists of sessions that

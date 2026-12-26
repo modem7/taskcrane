@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Keeps jobs off the local network. Everything a job sends leaves the machine
 # as the user "worker", because rootless Docker's network driver (slirp4netns)
 # is one of worker's own programs. The rules match that user, and the

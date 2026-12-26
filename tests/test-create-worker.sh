@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # Checks proxmox/create-worker.sh with stubs for qm, the download and ssh, so it
 # needs no Proxmox and changes nothing. Run: bash tests/test-create-worker.sh
 set -euo pipefail

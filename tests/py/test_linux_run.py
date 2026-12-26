@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
 """client/linux_run.py against a fake ssh.
 
 Runs on Windows and Linux: no shell, docker or real ssh is used. The fake

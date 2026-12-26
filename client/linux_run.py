@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
 """linux-run: send Linux-only work to a stateless worker over ssh.
 
 Five work verbs, one per call, plus `docker` and `doctor`; the worker keeps no state:

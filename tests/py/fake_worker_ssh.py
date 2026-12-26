@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
 """A stand-in for ssh that behaves like the worker's forced command.
 
 Called as: fake_worker_ssh.py [-o OPT ...] -- HOST "VERB ARGS". State lives in

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/modem7/taskcrane/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/modem7/taskcrane/actions/workflows/ci.yml)
 ![Built for Claude Code](https://img.shields.io/badge/built%20for-Claude%20Code-D97757?logo=claude&logoColor=white)
-[![Licence: MIT](https://img.shields.io/github/license/modem7/taskcrane?label=licence)](LICENSE)
+[![Licence: AGPL v3](https://img.shields.io/github/license/modem7/taskcrane?label=licence)](LICENSE)
 ![Worker: Ubuntu 24.04 and 26.04, Debian 13](https://img.shields.io/badge/worker-Ubuntu%2024.04%20%7C%2026.04%20%7C%20Debian%2013-informational)
 ![PC: Windows and Linux](https://img.shields.io/badge/PC-Windows%20%7C%20Linux-informational)
 
@@ -303,4 +303,4 @@ Please report vulnerabilities privately, through [a security advisory](https://g
 
 ## Licence
 
-[MIT](LICENSE)
+[AGPL-3.0-or-later](LICENSE), with attribution terms in [NOTICE](NOTICE). Versions released before the change remain available under MIT.

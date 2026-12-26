@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Alex Lane (modem7)
+
 # ssh forced command for the Taskcrane worker (set by ForceCommand in
 # 99-taskcrane.conf; the key line is "no-pty,... ssh-ed25519 AAAA...").
 # It accepts only these verbs (SSH_ORIGINAL_COMMAND):
