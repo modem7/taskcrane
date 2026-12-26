@@ -1,6 +1,6 @@
 ---
 name: linux-run
-description: Use when a task needs Linux-only software (a Linux build, a package or tool that is not on this machine, a Docker image, a test suite that needs Linux) and this machine has no Linux of its own. Sends the project to a stateless worker over ssh, runs the command in a throwaway container and brings the output back. Needs LINUX_RUN_HOST set.
+description: Use when a task needs Linux-only software (a Linux build, a package or tool that is not on this machine, a Docker image, a test suite that needs Linux) and this machine has no Linux of its own. Sends the project to a stateless worker over ssh, runs the command in a throwaway container and brings the output back. Also use when the user asks what linux-run can do or what its options are. Needs LINUX_RUN_HOST set.
 ---
 
 # linux-run
@@ -13,6 +13,24 @@ Run Linux-only work on a disposable worker. The agent, its memory and its settin
 - Not for work that runs locally, and never for anything that needs secrets: the worker has none and gets none. Never put a token or password in a script or file you send.
 
 If `LINUX_RUN_HOST` is not set, say so and stop; do not guess a host. If the user names another Linux host to test on, use that instead.
+
+## When the user asks what you can do
+
+If the user asks what linux-run can do, or what the options are, answer with this overview in plain words. Do not paste the rest of this file, and do not run anything to answer. Offer more detail on any line.
+
+| You want to | Ask for something like | Command or option |
+|---|---|---|
+| Check the worker works | "Is the Linux worker OK?" | `doctor` |
+| Run tests or a command on Linux | "Run the tests on Linux" | `begin`, `put`, `exec`, `end` |
+| Run a longer script | "Run this script on the worker" | `exec -f script.sh` |
+| Build or run a Docker image | "Check the Dockerfile builds" | `docker -- build .` |
+| Get files back | "Bring the build output back" | `get --dest` |
+| Use different tools | "Run it on Debian 12" | `--image debian:12` |
+| Allow a job more time | "Give it 30 minutes" | `--timeout 1800` (2 hours at most) |
+| Use another worker | "Run it on my other worker" | `--host` |
+| Send `.env*` and `.ssh` files too | Only if you say so yourself | `--include-secrets` |
+
+Limits to mention: a job gets no secrets and, by default, cannot reach the local network; `exec` and `docker run` get at most 4 GB of memory and 4 CPUs.
 
 ## How
 

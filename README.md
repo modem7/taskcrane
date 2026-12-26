@@ -1,6 +1,7 @@
 # Taskcrane
 
 [![CI](https://github.com/modem7/taskcrane/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/modem7/taskcrane/actions/workflows/ci.yml)
+![Built for Claude Code](https://img.shields.io/badge/built%20for-Claude%20Code-D97757?logo=claude&logoColor=white)
 [![Licence: MIT](https://img.shields.io/github/license/modem7/taskcrane?label=licence)](LICENSE)
 ![Worker: Ubuntu 24.04 and 26.04, Debian 13](https://img.shields.io/badge/worker-Ubuntu%2024.04%20%7C%2026.04%20%7C%20Debian%2013-informational)
 ![PC: Windows and Linux](https://img.shields.io/badge/PC-Windows%20%7C%20Linux-informational)
@@ -23,7 +24,7 @@ On your PC, your agent runs `client/linux_run.py`, which talks to the worker ove
 
 ## What you need
 
-- **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root. On Proxmox, [a script makes the VM](#proxmox).
+- **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image and all build cache). On Proxmox, [a script makes the VM](#proxmox).
 - **A PC:** Python 3 (3.10.12, 3.11.4, 3.12 or later, so that results can be copied back) Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git` installs Git; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
 
 ## Quick start (Windows)
@@ -47,7 +48,7 @@ Then on the worker, as that user. If you are logged in as root (as on a Debian w
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/modem7/taskcrane
+git clone --branch v0.1.0 https://github.com/modem7/taskcrane
 sudo ./taskcrane/install.sh --key taskcrane.pub
 cat /etc/ssh/ssh_host_ed25519_key.pub
 ```
@@ -75,7 +76,7 @@ Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed255
 **4. Run a job.**
 
 ```powershell
-git clone https://github.com/modem7/taskcrane
+git clone --branch v0.1.0 https://github.com/modem7/taskcrane
 cd taskcrane
 $env:LINUX_RUN_HOST = "taskcrane"
 $env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.3.0"
@@ -137,7 +138,7 @@ echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 **4. Run a job.**
 
 ```sh
-git clone https://github.com/modem7/taskcrane
+git clone --branch v0.1.0 https://github.com/modem7/taskcrane
 cd taskcrane
 export LINUX_RUN_HOST=taskcrane
 export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
