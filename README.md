@@ -160,7 +160,7 @@ cp client/linux_run.py client/SKILL.md ~/.claude/skills/linux-run/
 
 ## Other agents
 
-Any agent that can run commands can use the worker. Keep a clone of this repo, set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`, with your own path:
+Any agent that can run commands can use the worker. Keep a clone of the release (`git clone --branch v0.2.0 https://github.com/modem7/taskcrane`), set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`, with your own path:
 
 ```markdown
 ## Linux worker

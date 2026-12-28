@@ -31,4 +31,6 @@ printf '## [1.2.0] - 2027-01-01\n\n[1.2.0]: https://example.invalid\n' >"$tmp/CH
 
 version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/pyproject.toml")
 bash "$script" "v$version" >/dev/null || fail "the repo's version $version has no changelog section"
+stale=$(grep -o -- '--branch v[0-9][0-9.]*' "$root/README.md" | grep -vxF -- "--branch v$version" || true)
+[ -z "$stale" ] || fail "README clones another version than $version: $stale"
 echo "release notes: ok"
