@@ -48,7 +48,7 @@ Then on the worker, as that user. If you are logged in as root (as on a Debian w
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone --branch v0.1.0 https://github.com/modem7/taskcrane
+git clone --branch v0.2.0 https://github.com/modem7/taskcrane
 sudo ./taskcrane/install.sh --key taskcrane.pub
 cat /etc/ssh/ssh_host_ed25519_key.pub
 ```
@@ -76,7 +76,7 @@ Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed255
 **4. Run a job.**
 
 ```powershell
-git clone --branch v0.1.0 https://github.com/modem7/taskcrane
+git clone --branch v0.2.0 https://github.com/modem7/taskcrane
 cd taskcrane
 $env:LINUX_RUN_HOST = "taskcrane"
 $env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.3.0"
@@ -138,7 +138,7 @@ echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 **4. Run a job.**
 
 ```sh
-git clone --branch v0.1.0 https://github.com/modem7/taskcrane
+git clone --branch v0.2.0 https://github.com/modem7/taskcrane
 cd taskcrane
 export LINUX_RUN_HOST=taskcrane
 export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
@@ -160,7 +160,7 @@ cp client/linux_run.py client/SKILL.md ~/.claude/skills/linux-run/
 
 ## Other agents
 
-Any agent that can run commands can use the worker. Keep a clone of this repo, set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`, with your own path:
+Any agent that can run commands can use the worker. Keep a clone of the release (`git clone --branch v0.2.0 https://github.com/modem7/taskcrane`), set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`, with your own path:
 
 ```markdown
 ## Linux worker
@@ -196,7 +196,7 @@ read <path-to-taskcrane>/client/SKILL.md.
 
 `proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.
 
-Run it as root on a node, from a clone of the repo there, with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
+Run it as root on a node, from a clone of the release there (`git clone --branch v0.2.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
 
 ```sh
 ./proxmox/create-worker.sh --vmid 900 --key worker.pub --admin-key admin.pub \

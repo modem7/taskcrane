@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.2.0] - 2026-12-28
+
+The first published release.
+
+### Added
+
+- The client, `client/linux_run.py` with its agent skill: sends a project to the worker, runs commands there in throwaway containers and brings the output back.
+- The worker installer for Ubuntu 24.04 and 26.04 and Debian 13 (amd64), with a restricted SSH key, rootless Docker, a network filter that keeps jobs off the local network and an hourly clean-up.
+- A script that creates a worker VM on Proxmox.
+
+### Changed
+
+- Relicensed from MIT to AGPL-3.0-or-later, with attribution terms in `NOTICE`. Versions before the change remain available under MIT.
+
+[0.2.0]: https://github.com/modem7/taskcrane/releases/tag/v0.2.0
