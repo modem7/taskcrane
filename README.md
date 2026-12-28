@@ -48,7 +48,7 @@ Then on the worker, as that user. If you are logged in as root (as on a Debian w
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone --branch v0.1.0 https://github.com/modem7/taskcrane
+git clone --branch v0.2.0 https://github.com/modem7/taskcrane
 sudo ./taskcrane/install.sh --key taskcrane.pub
 cat /etc/ssh/ssh_host_ed25519_key.pub
 ```
@@ -76,7 +76,7 @@ Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed255
 **4. Run a job.**
 
 ```powershell
-git clone --branch v0.1.0 https://github.com/modem7/taskcrane
+git clone --branch v0.2.0 https://github.com/modem7/taskcrane
 cd taskcrane
 $env:LINUX_RUN_HOST = "taskcrane"
 $env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.3.0"
@@ -138,7 +138,7 @@ echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 **4. Run a job.**
 
 ```sh
-git clone --branch v0.1.0 https://github.com/modem7/taskcrane
+git clone --branch v0.2.0 https://github.com/modem7/taskcrane
 cd taskcrane
 export LINUX_RUN_HOST=taskcrane
 export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0

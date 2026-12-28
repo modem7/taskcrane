@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck install.sh tests/*.sh worker/taskcrane-shell worker/taskcrane-reap worker/taskcrane-egress proxmox/create-worker.sh
+        run: shellcheck install.sh tests/*.sh .github/release-notes.sh worker/taskcrane-shell worker/taskcrane-reap worker/taskcrane-egress proxmox/create-worker.sh
 
   test:
     runs-on: ubuntu-26.04
@@ -48,6 +48,8 @@ jobs:
         run: bash tests/test-egress-rules.sh
       - name: Proxmox script
         run: bash tests/test-create-worker.sh
+      - name: release notes
+        run: bash tests/test-release-notes.sh
 
   e2e:
     runs-on: ubuntu-26.04
