@@ -196,7 +196,7 @@ read <path-to-taskcrane>/client/SKILL.md.
 
 `proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.
 
-Run it as root on a node, from a clone of the repo there, with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
+Run it as root on a node, from a clone of the release there (`git clone --branch v0.2.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
 
 ```sh
 ./proxmox/create-worker.sh --vmid 900 --key worker.pub --admin-key admin.pub \
