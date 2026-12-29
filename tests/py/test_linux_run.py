@@ -1209,3 +1209,69 @@ def test_install_skill_default_folder(tmp_path, monkeypatch, capfd):
     monkeypatch.setattr(lr.Path, "home", classmethod(lambda cls: tmp_path))
     assert run(capfd, "install-skill")[0] == 0
     assert (tmp_path / ".claude" / "skills" / "linux-run" / "linux_run.py").is_file()
+
+
+# --- Windows: no program from the current folder -------------------------------
+
+def test_program_search_on_windows_keeps_only_absolute_folders(monkeypatch):
+    monkeypatch.setattr(lr.os, "name", "nt")
+    monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "before")
+    monkeypatch.setenv("PATH", ";".join([
+        "", ".", "bin", r"..\bin", r"\rooted", "C:", r"C:bin", " ", r"%X%\bin", '""', '"bin"',
+        r"C:\Windows", "D:/tools", r'"C:\Program Files\Git\cmd"', r"\\server\share\bin", ""]))
+    # main() must do it before anything runs; --timeout 0 stops it right after.
+    assert lr.main(["--timeout", "0", "doctor"]) == 2
+    assert os.environ["NoDefaultCurrentDirectoryInExePath"] == "1"
+    assert os.environ["PATH"].split(";") == [
+        r"C:\Windows", "D:/tools", r"C:\Program Files\Git\cmd", r"\\server\share\bin"]
+
+
+def test_program_search_elsewhere_is_left_alone(monkeypatch):
+    monkeypatch.setattr(lr.os, "name", "posix")
+    monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "before")
+    monkeypatch.setenv("PATH", ":bin:/usr/bin")
+    assert lr.main(["--timeout", "0", "doctor"]) == 2
+    assert os.environ["PATH"] == ":bin:/usr/bin"
+    assert os.environ["NoDefaultCurrentDirectoryInExePath"] == "before"
+
+
+def test_host_pinned_on_windows_never_runs_what_which_found(tmp_path, monkeypatch):
+    kh = tmp_path / "kh"
+    kh.write_text("x")
+    monkeypatch.setattr(lr.shutil, "which", lambda n: ".\\ssh-keygen.EXE")
+    ran = []
+
+    def fake_run(argv, **k):
+        ran.append(argv[0])
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(lr.subprocess, "run", fake_run)
+    monkeypatch.setattr(lr, "native_path", lambda p: p)
+    monkeypatch.setattr(lr.os, "name", "nt")
+    found = lr.host_pinned("h", [str(kh)], lambda: 1)
+    monkeypatch.undo()  # pytest itself needs the real os.name
+    assert found is None and ran == ["ssh-keygen"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows looks in the current folder")
+@pytest.mark.parametrize("entry", [None, "", ".", "bin"])
+def test_a_planted_program_is_not_run(tmp_path, entry):
+    """Copies of cmd.exe named ssh.exe, git.exe and ssh-keygen.exe: any of them
+    would run `/c echo PLANTED`."""
+    cmd = Path(os.environ["SystemRoot"], "System32", "cmd.exe").read_bytes()
+    (tmp_path / "bin").mkdir()
+    for name in ("ssh", "git", "ssh-keygen"):
+        for folder in (tmp_path, tmp_path / "bin"):
+            (folder / f"{name}.exe").write_bytes(cmd)
+    code = ("import importlib.util as u, subprocess, sys\n"
+            "s = u.spec_from_file_location('lr', sys.argv[1]); m = u.module_from_spec(s)\n"
+            "s.loader.exec_module(m); m.main(['--timeout', '0', 'doctor'])\n"
+            "for p in ('ssh', 'git', 'ssh-keygen'):\n"
+            "    try: subprocess.run([p, '/c', 'echo PLANTED'], stdin=subprocess.DEVNULL)\n"
+            "    except FileNotFoundError: pass\n")
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("PATH", "NODEFAULTCURRENTDIRECTORYINEXEPATH")}
+    env["PATH"] = ";".join(([] if entry is None else [entry]) + [os.environ["PATH"]])
+    r = subprocess.run([sys.executable, "-c", code, str(SCRIPT)], cwd=tmp_path, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert "--timeout must be" in r.stderr and "PLANTED" not in r.stdout
