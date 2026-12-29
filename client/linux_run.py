@@ -1233,6 +1233,11 @@ def selection_from(args: argparse.Namespace) -> Selection:
     return Selection(only, check_src(Path(args.src)))
 
 
+def print_session(sid: str) -> None:
+    """Say the id at once: a killed client skips `end`, and the caller can then run it."""
+    print(f"linux-run: session {sid}", file=sys.stderr, flush=True)
+
+
 def run_docker(backend, args: argparse.Namespace) -> int:
     """begin, put, docker, optional get, end: one throwaway docker run.
 
@@ -1256,6 +1261,7 @@ def run_docker(backend, args: argparse.Namespace) -> int:
     report.stage = "begin"
     sid = report.session = backend.begin()
     try:
+        print_session(sid)
         report.stage = "put"
         backend.put(sid, image, Path(args.src or "."),
                     args.timeout, args.include_secrets, selection.baseline)
@@ -1328,6 +1334,7 @@ def run_steps(backend, args: argparse.Namespace) -> int:
     report.stage = "begin"
     sid = report.session = backend.begin()
     try:
+        print_session(sid)
         report.stage = "put"
         backend.put(sid, image, src, args.timeout, args.include_secrets,
                     selection.baseline)
