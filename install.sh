@@ -616,7 +616,8 @@ remove_account() {
         # Not left to userdel -r: that fails on a very deep tree, when the account
         # is gone already. Nothing of worker's runs now, so nothing can change it.
         [ ! -L "$WORKER_HOME" ] || die "$WORKER_HOME is a link now; it and the account were left"
-        rm -rf --one-file-system -- "$WORKER_HOME"
+        rm -rf --one-file-system -- "$WORKER_HOME" ||
+            die "cannot remove $WORKER_HOME; if something is mounted in it, reboot and run this again"
     fi
     # Before userdel, while the uid is known: a line may give that.
     for file in /etc/subuid /etc/subgid; do
