@@ -135,6 +135,8 @@ pull_back() { # IMAGE
         err=$(timeout 600 docker pull --quiet "$1" 2>&1 >/dev/null </dev/null) || rc=$?
         [ "$rc" -ne 0 ] || return 0
         echo "taskcrane-reap: could not pull $1 (try $try of 3, exit $rc): $err" >&2
+        # A pull that ran out of time is not tried again: the timer comes back.
+        [ "$rc" -ne 124 ] || return 0
         [ "$try" -eq 3 ] || sleep 10
     done
 }

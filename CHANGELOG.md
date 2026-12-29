@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- The worker's hourly clean-up tries a failed image pull three times and reports why it failed, instead of dropping the error.
+- The worker's hourly clean-up tries a failed image pull three times and reports why it failed, instead of dropping the error. It also says when it pulls nothing because the network filter is not loaded.
 
 ## [0.4.0] - 2026-12-29
 
