@@ -607,6 +607,14 @@ worker_docker image inspect "$kept" >/dev/null || die "the reaper removed an ope
 if worker_docker image inspect "$forged" >/dev/null 2>&1; then die "an image with a made-up label is left"; fi
 if worker_docker image inspect "$plain" >/dev/null 2>&1; then die "the reaper left an unused image on a low disk"; fi
 worker_docker image inspect "$(head -n 1 /etc/taskcrane/images)" >/dev/null || die "the job image is not back"
+# TEMPORARY, removed before merge: repeat the clean-up to reproduce the flake.
+for i in $(seq 20); do
+    echo "=== clean-up run $i"
+    (cd / && sudo runuser -u worker -- env HOME=/home/worker MIN_FREE_MB=999999999 \
+        /usr/local/bin/taskcrane-reap) 2>"$tmp/err" || { cat "$tmp/err" >&2; die "the reaper failed"; }
+    cat "$tmp/err" >&2
+    worker_docker image inspect "$(head -n 1 /etc/taskcrane/images)" >/dev/null || die "run $i: the job image is not back"
+done
 client end "$r"
 
 # The switch: open, then blocked again by a run without the flag.
