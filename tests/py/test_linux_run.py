@@ -2707,7 +2707,7 @@ def test_json_of_an_end_timeout_in_docker(worker, monkeypatch, tmp_path, capfd, 
     opts = ["--dest", str(tmp_path / "out")] if dest else []
     got, _ = report(capfd, "docker", "--json", "--src", str(tmp_path), *opts, "--", "images")
     assert (got["exit_code"], got["stage"]) == (1, "get" if dest else "docker")
-    assert got["error"].startswith("TimeoutExpired: ")
+    assert got["error"] == "TimeoutExpired: after 120 seconds"
     assert got["end_error"] == "end failed: TimeoutExpired"
 
 
@@ -2778,7 +2778,8 @@ def test_json_lists_what_was_written_before_the_stream_broke(
     monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
     got, _ = report(capfd, *job_argv(verb, tmp_path))
     assert (got["exit_code"], got["stage"]) == (1, "get")
-    assert got["fetched"] == ["first"] and got["skipped"] == {"link": ["l"]}
+    assert got["fetched"] == ["first", "second"]  # "second" is there, cut short
+    assert got["skipped"] == {"link": ["l"]}
     assert got["error"].startswith("ReadError: ")
 
 
@@ -2793,3 +2794,74 @@ def test_without_json_the_jobs_output_stays_on_stdout(worker, tmp_path, capfd, v
     command = ["true"] if verb == "run" else ["images"]
     code, out, err = run(capfd, verb, "--src", str(tmp_path), "--", *command)
     assert code == 0 and "ran" in out and "exit_code" not in out and "ran" not in err
+
+
+@pytest.mark.parametrize("argv,step", [
+    (["run"], "begin"), (["run"], "put"), (["run"], "get"),
+    (["docker"], "begin"), (["docker"], "put"), (["docker"], "get"),
+    (["get"], "get"),
+])
+def test_json_of_a_timeout_does_not_hold_the_ssh_command(
+        worker, monkeypatch, tmp_path, capfd, argv, step):
+    timeout = subprocess.TimeoutExpired(["ssh", "secret-host"], 120)
+    monkeypatch.setattr(lr.StaticVm, step, raising(timeout))
+    command = (["get", SID, "--json", "--dest", str(tmp_path / "out")] if argv == ["get"]
+               else job_argv(argv[0], tmp_path))
+    got, err = report(capfd, *command)
+    assert got["error"] == "TimeoutExpired: after 120 seconds"
+    assert "secret-host" not in json.dumps(got)
+    assert "secret-host" in err  # as without --json
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_file_cut_short_by_an_error_is_listed(tmp_path, monkeypatch, error, existing):
+    def half(self, member, path):
+        Path(path).write_text("ha")
+        raise error
+
+    dest = tmp_path / "out"
+    if existing:
+        put_on_disk(dest, "sub/f")
+    monkeypatch.setattr(tarfile.TarFile, "makefile", half)
+    seen = lr.Report()
+    with pytest.raises(type(error)):
+        lr.unpack(make_tar(("sub/f", "new")), dest, report=seen)
+    assert seen.fetched == ["sub/f"] and (dest / "sub" / "f").read_text() == "ha"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_file_that_was_never_written_is_not_listed(tmp_path, monkeypatch, existing):
+    dest = tmp_path / "out"
+    if existing:
+        put_on_disk(dest, "f")
+    monkeypatch.setattr(tarfile.TarFile, "makefile", raising(OSError("disk full")))
+    seen = lr.Report()
+    with pytest.raises(OSError):
+        lr.unpack(make_tar(("f", "new")), dest, report=seen)
+    assert seen.fetched == []
+
+
+def test_fetched_names_the_file_as_the_file_system_wrote_it(tmp_path):
+    """Windows drops trailing dots and spaces, and one dot at the end of a folder."""
+    dest = tmp_path / "out"
+    seen = lr.Report()
+    lr.unpack(make_tar(("x.py ", "1"), ("y.txt.", "2"), ("d./z. . ", "3")), dest, report=seen)
+    assert seen.fetched == (["x.py", "y.txt", "d/z"] if os.name == "nt"
+                            else ["x.py ", "y.txt.", "d./z. . "])
+    assert sorted(seen.fetched) == files_in(dest)
+
+
+@pytest.mark.parametrize("flag", [[], ["--json"]])
+def test_docker_second_ctrl_c_during_end_warns(worker, monkeypatch, tmp_path, capfd, flag):
+    monkeypatch.setattr(lr.StaticVm, "docker", raising(KeyboardInterrupt()))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(KeyboardInterrupt()))
+    argv = ["docker", *flag, "--src", str(tmp_path), "--", "images"]
+    if flag:
+        got, err = report(capfd, *argv)
+        assert brief(got) == (130, "docker", "interrupted", SID, "end failed: KeyboardInterrupt")
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            lr.main(argv)
+        err = capfd.readouterr().err
+    assert f"linux-run: end failed: KeyboardInterrupt; run `end {SID}` by hand" in err

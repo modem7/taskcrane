@@ -957,6 +957,15 @@ def clashes(member: tarfile.TarInfo, root: str) -> bool:
     return False
 
 
+def written_name(parts: list[str]) -> str:
+    """The name a written file has: Windows drops its trailing dots and spaces,
+    and a single dot at the end of a folder's name."""
+    if os.name == "nt":
+        parts = [*(p[:-1] if p.endswith(".") and not p.endswith("..") else p
+                   for p in parts[:-1]), parts[-1].rstrip(". ")]
+    return "/".join(parts)
+
+
 def warn_skipped(names: list[str], what: str) -> None:
     if names:
         shown = ", ".join(clean(n) for n in names[:5])
@@ -1092,9 +1101,14 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
                 except tarfile.FilterError:  # raised before anything is written
                     refused.append(member.name)
                     continue
+                except BaseException:
+                    # Nothing was at the name by now, so a file there was cut short.
+                    if member.isreg() and os.path.lexists(path):
+                        report.fetched.append(written_name(parts))
+                    raise
                 count += 1
                 if not member.isdir():
-                    report.fetched.append("/".join(parts))
+                    report.fetched.append(written_name(parts))
     finally:
         reasons = {"unsafe": unsafe, "git": git, "head": heads, "beside_head": held,
                    "link": links, "refused": refused, "clash": clashing}
@@ -1235,8 +1249,9 @@ def run_docker(backend, args: argparse.Namespace) -> int:
         except Failure as exc:
             report.end_error = str(exc)
             print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
-        except BaseException as exc:
+        except BaseException as exc:  # a second Ctrl-C too
             report.end_error = end_failure(exc)
+            print(f"linux-run: {report.end_error}; run `end {sid}` by hand", file=sys.stderr)
             raise
     if code:  # it is the command's, though `get` ran since
         report.stage = "docker"
@@ -1252,6 +1267,13 @@ def docker_steps(backend, args: argparse.Namespace, sid: str, argv: list[str],
         args.report.stage = "get"
         backend.get(sid, Path(args.dest), args.timeout, selection, args.report)
     return code
+
+
+def report_error(exc: BaseException) -> str:
+    """An exception for the JSON `error`."""
+    if isinstance(exc, subprocess.TimeoutExpired):  # its text holds the ssh command
+        return f"{type(exc).__name__}: after {exc.timeout} seconds"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def end_failure(exc: BaseException) -> str:
@@ -1301,14 +1323,16 @@ def run_steps(backend, args: argparse.Namespace) -> int:
                 backend.get(sid, Path(args.dest), args.timeout, selection, report)
             except Failure as exc:
                 why, get_code = str(exc), exc.code
+                error = why
             except (tarfile.TarError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 why, get_code = f"{type(exc).__name__}: {exc}", 1
+                error = report_error(exc)
             else:
                 why, get_code = None, 0
             if why is not None:
                 print(f"linux-run: {why}", file=sys.stderr)
                 if not code:
-                    report.error = why
+                    report.error = error
                     return get_code
         if code:  # it is the command's, though `get` ran since
             report.stage = "exec"
@@ -1450,7 +1474,7 @@ def run_reported(args: argparse.Namespace) -> int:
         args.report.error = "interrupted"
         code = 130
     except BaseException as exc:
-        args.report.error = f"{type(exc).__name__}: {exc}"
+        args.report.error = report_error(exc)
         raise
     finally:
         print(args.report.line(code, time.monotonic() - began), flush=True)
@@ -1514,8 +1538,8 @@ def dispatch(args: argparse.Namespace) -> int:
         print(f"linux-run: {exc}", file=sys.stderr)
         return exc.code
     except (tarfile.TarError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        args.report.error = f"{type(exc).__name__}: {exc}"
-        print(f"linux-run: {args.report.error}", file=sys.stderr)
+        args.report.error = report_error(exc)
+        print(f"linux-run: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
 
