@@ -1950,4 +1950,4 @@ def test_a_planted_program_is_not_run(tmp_path, entry):
     env["PATH"] = ";".join(([] if entry is None else [entry]) + [os.environ["PATH"]])
     r = subprocess.run([sys.executable, "-c", code, str(SCRIPT)], cwd=tmp_path, env=env,
                        capture_output=True, text=True, timeout=60)
-    assert "--timeout must be" in r.stderr and "PLANTED" not in r.stdout
+    assert "--timeout must be" in r.stdout and "PLANTED" not in r.stdout
