@@ -25,6 +25,8 @@ cleanup() {
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
+# Older files are not worker's: the runner's image may hold some with its uid.
+touch "$tmp/stamp"
 
 ssh-keygen -q -t ed25519 -N '' -C e2e -f "$tmp/key"
 
@@ -66,10 +68,11 @@ note_worker() {
     read -r sub_first sub_count < <(awk -F: '$1 == "worker" { print $2, $3 }' /etc/subuid)
     read -r subg_first subg_count < <(awk -F: '$1 == "worker" { print $2, $3 }' /etc/subgid)
 }
-# Files of worker, or of the subordinate ids that its containers use.
+# Files of worker, or of the subordinate ids that its containers use, that were
+# made or changed since this script started.
 owned_by_worker() {
     # A file of another program may vanish while find looks at it.
-    sudo find /tmp /var /run /etc /usr/local /home -xdev \( \
+    sudo find /tmp /var /run /etc /usr/local /home -xdev -cnewer "$tmp/stamp" \( \
         -uid "$old_uid" -o -gid "$old_gid" \
         -o -uid "+$((sub_first - 1))" -uid "-$((sub_first + sub_count))" \
         -o -gid "+$((subg_first - 1))" -gid "-$((subg_first + subg_count))" \) -print || true
@@ -89,7 +92,7 @@ uninstall_and_check() {
     note_worker
     # So that the checks below can fail.
     profile_loaded || die "the AppArmor profile is not loaded before the uninstall"
-    [ -n "$(owned_by_worker)" ] || die "no file of worker is found before the uninstall"
+    [[ $(owned_by_worker) == */home/worker/* ]] || die "no file of worker is found before the uninstall"
 
     session=$(client begin)
     client exec "$session" -- sleep 600 >/dev/null 2>&1 &
@@ -107,7 +110,11 @@ uninstall_and_check() {
         sleep 1
     done
     [[ $left == *'sleep 601'* ]] || die "no process of a subordinate uid to test with"
-    if command -v crontab >/dev/null; then echo '@reboot true' | sudo crontab -u worker -; fi
+    if command -v crontab >/dev/null; then
+        echo '@reboot true' | sudo crontab -u worker -
+    else
+        echo "no crontab here: its removal is not tested"
+    fi
 
     sudo "$root/install.sh" --uninstall || die "uninstall failed"
     wait "$job" || true
