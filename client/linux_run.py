@@ -114,11 +114,15 @@ def check_image(value: str, file: str | None = None) -> str:
     return value
 
 
+def image_patterns(patterns: str) -> list[str]:
+    return [p for p in re.split(r"[,\s]+", patterns) if p]
+
+
 def image_allowed(image: str, patterns: str) -> bool:
     """Whether `project_images` names the image: exact names, or a prefix
     ending in `*`, separated by commas or whitespace."""
     return any(image.startswith(p[:-1]) if p.endswith("*") else image == p
-               for p in re.split(r"[,\s]+", patterns) if p)
+               for p in image_patterns(patterns))
 
 
 def need_image(args: argparse.Namespace) -> str:
@@ -230,6 +234,13 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
             ok = False
         if not ok:
             raise broken("timeout must be a whole number of at least 1")
+    allowed = values.get("project_images", "")
+    # `a ; was *` or `ghcr.io/me/ *` would allow every image by accident.
+    if "#" in allowed or ";" in allowed:
+        raise broken("project_images has a # or ;: put a comment on its own line")
+    entries = image_patterns(allowed)
+    if "*" in entries and len(entries) > 1:
+        raise broken("project_images has a * beside other entries: it must be the only one")
     return values, warnings
 
 
@@ -496,7 +507,7 @@ def run_doctor(args: argparse.Namespace,
         return rows
     if not HOST_RE.match(host):
         add("FAIL", "host",
-            bad_in_file("host", host_file) if host_file else f"bad host {host!r}")
+            clean(bad_in_file("host", host_file), 1000) if host_file else f"bad host {host!r}")
         return rows
     add("ok", "host", host)
     try:
@@ -568,7 +579,7 @@ def run_doctor(args: argparse.Namespace,
     try:
         image = need_image(args)
     except Failure as exc:
-        add("FAIL", "probe", str(exc))  # already safe to print, and long
+        add("FAIL", "probe", clean(str(exc), 1000))  # it names two paths
         return rows
     sid = None
     try:

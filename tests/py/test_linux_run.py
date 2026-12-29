@@ -1689,3 +1689,53 @@ def test_user_file_path_is_shown_without_control_characters(
     project_file(isolated_config, "image = evil:1")
     code, _, err = run(capfd, "exec", SID, "--", "true")
     assert code == 2 and "?[31m/linux-run/config.ini" in err and "\x1b" not in err
+
+
+@pytest.mark.parametrize("lines", [
+    ["ghcr.io/s3cret/a ; was *"], ["ghcr.io/s3cret/a # was *"], ["s3cret:1;b:1"],
+    ["s3cret:1#x"], ["", "  s3cret:1", "  b:1 # *"],
+    ["ghcr.io/s3cret/ *"], ["*, s3cret:1"], ["", "  s3cret:1", "  *"],
+])
+def test_unclear_project_images_is_a_broken_file(worker, isolated_config, capfd, lines):
+    project_file(isolated_config, "image = evil:1")
+    path = user_file("project_images = " + lines[0], *lines[1:])
+    code, out, err = run(capfd, "begin")
+    assert code == 2 and f"broken config file {path}: project_images " in err
+    assert "s3cret" not in out + err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("lines", [
+    ["", "  a:1", "  # was *", "  ; or *", "# *", "  ok:1"], ["*"], ["*,"], ["", "  *"],
+])
+def test_project_images_with_comment_lines_or_a_lone_star(
+        session, isolated_config, capfd, lines):
+    path = project_file(isolated_config, "image = ok:1")
+    user_file("project_images = " + lines[0], *lines[1:])
+    assert exec_words(capfd, session)[2] == "ok:1"
+    if len(lines) > 2:  # the stars in the comments allow nothing
+        project_file(isolated_config, "image = evil:1")
+        code, _, err = run(capfd, "exec", SID, "--", "true")
+        assert code == 2 and refusal(path, "evil:1") in err
+
+
+@pytest.mark.parametrize("bad", ["image", "host"])
+def test_doctor_prints_a_path_the_console_cannot_encode(
+        worker, pinned, tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    folder = tmp_path / "\u65e5\u672c"
+    if bad == "image":
+        project_file(folder, "image = evil:1")
+        monkeypatch.chdir(folder)
+    else:
+        monkeypatch.delenv("LINUX_RUN_HOST")
+        for var in ("XDG_CONFIG_HOME", "APPDATA"):
+            monkeypatch.setenv(var, str(folder))
+        user_file("host = s3cret host")
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    code = lr.main(["doctor"])
+    sys.stdout.flush()
+    out = raw.getvalue().decode("cp1252")
+    assert code == 1 and "??" in out
+    assert ("or pass --image" if bad == "image" else "bad value for host in ") in out
