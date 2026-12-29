@@ -63,7 +63,7 @@ IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,199}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,252}$")
 
 # This release; the same as in pyproject.toml and install.sh.
-RELEASE = "0.6.0"
+RELEASE = "0.6.1"
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 DEFAULT_IMAGE = "ubuntu:24.04"
 DEFAULT_TIMEOUT = 600
