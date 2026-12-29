@@ -1,0 +1,11 @@
+{
+  "name": "taskcrane",
+  "version": "0.6.0",
+  "description": "Run Linux-only work on a disposable worker: the linux-run skill and its client.",
+  "author": {
+    "name": "modem7"
+  },
+  "homepage": "https://github.com/modem7/taskcrane",
+  "repository": "https://github.com/modem7/taskcrane",
+  "license": "AGPL-3.0-or-later"
+}

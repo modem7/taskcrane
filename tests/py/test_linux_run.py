@@ -496,6 +496,21 @@ def test_the_releases_agree():
 
     assert only("pyproject.toml", r'^version = "([^"]+)"$') == lr.RELEASE
     assert only("install.sh", r"^RELEASE=(.*)$") == lr.RELEASE
+    assert only("client/.claude-plugin/plugin.json", r'^  "version": "([^"]+)",$') == lr.RELEASE
+
+
+def test_the_plugin_holds_the_skill_and_the_client():
+    root = Path(__file__).resolve().parents[2]
+    market = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    (entry,) = market["plugins"]
+    plugin = root / entry["source"]
+    manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    # The README's install command and the skill's name are built from these.
+    assert market["name"] == entry["name"] == manifest["name"] == "taskcrane"
+    assert "\nname: linux-run\n" in (plugin / "SKILL.md").read_text(encoding="utf-8")
+    # The plugin is the folder install-skill copies from, so there is one copy of each file.
+    assert (plugin / "SKILL.md").is_file() and (plugin / "linux_run.py").samefile(SCRIPT)
+    assert not (plugin / "skills").exists()  # a skills/ folder would replace the root SKILL.md
 
 
 def test_worker_output_is_never_echoed(worker, pinned, monkeypatch, capfd):

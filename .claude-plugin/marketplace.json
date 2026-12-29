@@ -1,0 +1,14 @@
+{
+  "name": "taskcrane",
+  "owner": {
+    "name": "modem7"
+  },
+  "description": "Taskcrane: run Linux-only work on a disposable worker.",
+  "plugins": [
+    {
+      "name": "taskcrane",
+      "source": "./client",
+      "description": "Run Linux-only work on a disposable worker: the linux-run skill and its client."
+    }
+  ]
+}

@@ -12,6 +12,12 @@
 - Ensure your changes don't break existing functionality.
 - Update documentation if needed.
 
+## Releasing
+
+- Set the version in `pyproject.toml`, `install.sh`, `client/linux_run.py` and `client/.claude-plugin/plugin.json`; a test checks that they agree.
+- Change the tags in `README.md` and give the version its section in `CHANGELOG.md`.
+- Push the tag after the merge. The plugin install line in the README works only once the tag exists.
+
 ## Code Style
 
 - Follow the `.editorconfig` settings (LF line endings, UTF-8, trailing newline).
