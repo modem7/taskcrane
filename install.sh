@@ -57,7 +57,7 @@ usage: sudo ./install.sh --key <public-key-file> [--allow-lan]
        sudo ./install.sh --uninstall
   --key        the public ssh key that may use the worker
   --allow-lan  let jobs reach the local network. Without it they cannot; a
-               later run without it turns the filter back on.
+               later --key run without it turns the filter back on.
   --upgrade    bring an installed worker to this release, with the latest
                rootless Docker. Keys, network settings and added images stay.
                Running jobs stop.
@@ -542,24 +542,52 @@ worker_pids() {
         } }' ids=1 FS=: "$subuid" ids=0 FS=' ' -
 }
 
+# Stops worker's user manager, with Docker and the timer in it, and removes what
+# could start something of worker's again. Nothing here runs as worker: a program
+# that a job left in its home could hang this.
+stop_worker() {
+    # logind does not know the name when the account is gone.
+    if getent passwd worker >/dev/null; then loginctl disable-linger worker; fi
+    # systemd gives it 120 seconds, but the manager may ask for more.
+    timeout 150 systemctl stop "user@$uid.service" ||
+        warn "worker's user manager did not stop; its processes are killed instead"
+    rm -f /var/spool/cron/crontabs/worker
+}
+
 # Dies when something of worker's still runs, so that the filter stays.
 stop_jobs() {
     local found pids=() _
-    as_worker timeout 60 systemctl --user stop taskcrane-reap.timer docker.service ||
-        warn "could not stop Docker the normal way; its processes are killed instead"
-    loginctl disable-linger worker
-    systemctl stop "user@$uid.service"
-    # Before the kill, or cron could start something after it, with the filter gone.
-    rm -f /var/spool/cron/crontabs/worker
+    stop_worker
     for _ in $(seq 1 10); do
         found=$(worker_pids)
-        [ -n "$found" ] || return 0
+        if [ -z "$found" ]; then
+            # Before it was killed, a process may have set linger or a crontab again.
+            stop_worker
+            found=$(worker_pids)
+            [ -n "$found" ] || return 0
+        fi
         mapfile -t pids <<<"$found"
         # One that has ended by now is no failure.
         kill -KILL "${pids[@]}" 2>/dev/null || true
         sleep 1
     done
     die "these processes of worker do not stop, so its network filter stays: ${pids[*]}"
+}
+
+# For when only the account is gone: its processes may still run. The uid is in
+# the name of a folder that install_egress made, which remove_egress removes.
+stop_old_jobs() {
+    local file uid
+    for file in /etc/systemd/system/user@*.service.d/taskcrane.conf; do
+        uid=${file%.service.d/taskcrane.conf}
+        uid=${uid##*/user@}
+        [[ $uid =~ ^[1-9][0-9]*$ ]] || continue
+        if getent passwd "$uid" >/dev/null; then
+            warn "the uid $uid, once worker's, is another user's now; left its processes alone"
+            continue
+        fi
+        stop_jobs
+    done
 }
 
 remove_egress() {
@@ -584,13 +612,20 @@ remove_egress() {
 
 remove_account() {
     local file
+    if [ -n "$uid" ]; then
+        # Not left to userdel -r: that fails on a very deep tree, when the account
+        # is gone already. Nothing of worker's runs now, so nothing can change it.
+        [ ! -L "$WORKER_HOME" ] || die "$WORKER_HOME is a link now; it and the account were left"
+        rm -rf --one-file-system -- "$WORKER_HOME"
+    fi
     # Before userdel, while the uid is known: a line may give that.
     for file in /etc/subuid /etc/subgid; do
         [ ! -f "$file" ] || sed -i -E "/^(worker${uid:+|$uid}):/d" "$file"
     done
-    # userdel leaves it, and a later install would bring it back to life.
-    rm -f /var/spool/cron/crontabs/worker
+    # userdel leaves these, and a later install would bring them back to life.
+    rm -f /var/spool/cron/crontabs/worker /var/lib/systemd/linger/worker
     if [ -n "$uid" ]; then
+        # For the mail spool. It says that there is no home, but does not fail.
         userdel -r worker
         if getent group worker >/dev/null; then groupdel worker; fi
         return 0
@@ -622,10 +657,8 @@ uninstall() {
     trap '[ $? -eq 0 ] || echo "install.sh: uninstall FAILED, see the messages above; it is safe to run again" >&2' EXIT
     say "removing worker's ssh access"
     remove_ssh_access
-    if [ -n "$uid" ]; then
-        say "stopping its jobs and Docker"
-        stop_jobs
-    fi
+    say "stopping its jobs and Docker"
+    if [ -n "$uid" ]; then stop_jobs; else stop_old_jobs; fi
     say "removing the network filter, the account and the files"
     remove_egress
     remove_account

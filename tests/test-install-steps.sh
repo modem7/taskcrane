@@ -159,7 +159,8 @@ our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane
     /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer
     /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
     /etc/taskcrane/images /etc/taskcrane/egress /run/taskcrane-install.running
-    /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker)
+    /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker
+    /var/lib/systemd/linger/worker)
 installed() {
     local file
     rm -rf -- "$R"
@@ -173,21 +174,33 @@ installed() {
     printf '%s\n' alice:100000:65536 worker:165536:65536 1001:300000:10 10011:400000:10 >"$R/etc/subuid"
     cp "$R/etc/subuid" "$R/etc/subgid"
     : >"$tmp/calls"
+    : >"$tmp/ps-calls"
     : >"$tmp/sshd"
     chmod +x "$tmp/sshd"
     printf '%s\n' "1 0 0 0 0" "50 1000 1000 1000 1000" "60 165535 165535 165535 165535" >"$tmp/ps"
 }
-# The stubs note each call. P is the passwd line, G the group line.
+# The stubs note each call. P is the passwd line, G the group line, TAKEN the
+# passwd line for a uid. PS_n is a process that the n-th ps shows for the first time.
 stubs='log() { echo "$*" >>"$tmp/calls"; }
 id() { echo 0; }
-getent() { case "$1" in passwd) [ -n "$P" ] && echo "$P" ;; group) [ -n "$G" ] && echo "$G" ;; esac; }
+getent() { case "$1" in
+    passwd) case "$2" in [0-9]*) [ -n "${TAKEN:-}" ] && echo "$TAKEN" ;; *) [ -n "$P" ] && echo "$P" ;; esac ;;
+    group) [ -n "$G" ] && echo "$G" ;;
+esac; }
+timeout() { shift; "$@"; }
 for c in systemctl loginctl as_worker apparmor_parser; do eval "$c() { log $c \"\$@\"; }"; done
 nft() { log nft; cat >>"$tmp/calls"; }
-rm() { log rm "$@"; command rm "$@"; }
+rm() { log rm "$@"; [[ -z ${RM_FAILS:-} || $* != *"-- $WORKER_HOME" ]] || return 1; command rm "$@"; }
 sleep() { :; }
-ps() { cat "$tmp/ps"; }
+ps() {
+    local new
+    echo x >>"$tmp/ps-calls"
+    new=PS_$(($(wc -l <"$tmp/ps-calls")))
+    [ -z "${!new:-}" ] || echo "${!new} 1001 1001 1001 1001" >>"$tmp/ps"
+    cat "$tmp/ps"
+}
 kill() { log kill "$@"; [ -n "${STUCK:-}" ] || sed -i -E "/^($(shift; IFS="|"; echo "$*")) /d" "$tmp/ps"; }
-userdel() { log userdel "$@"; [ -z "${USERDEL_FAILS:-}" ] || return 8; command rm -rf "$WORKER_HOME"; P=; }
+userdel() { log userdel "$@"; [ -z "${USERDEL_FAILS:-}" ] || return 8; P=; [ ! -e "$WORKER_HOME" ] || return 12; }
 groupdel() { log groupdel "$@"; G=; }
 '
 box() { # CODE, as step
@@ -302,11 +315,14 @@ for file in /etc/subuid /etc/subgid; do
     [ "$(cat "$R$file")" = $'alice:100000:65536\n10011:400000:10' ] || fail "uninstall: $file: $(cat "$R$file")"
 done
 in_order "uninstall" "authorized_keys.d/worker" "systemctl try-reload-or-restart ssh.service" \
-    "as_worker" "loginctl disable-linger worker" "systemctl stop user@1001.service" "cron/crontabs/worker" "kill -KILL" \
+    "loginctl disable-linger worker" "systemctl stop user@1001.service" "cron/crontabs/worker" "kill -KILL" \
+    "loginctl disable-linger worker" "systemctl stop user@1001.service" "cron/crontabs/worker" \
     "systemctl disable --now taskcrane-egress-watch.service" "systemctl disable --now taskcrane-egress.service" \
-    "delete table inet taskcrane" "userdel -r worker" "groupdel worker" "99-taskcrane.conf" \
+    "delete table inet taskcrane" "rm -rf --one-file-system -- $R/home/worker" "userdel -r worker" "groupdel worker" "99-taskcrane.conf" \
     "systemctl try-reload-or-restart ssh.service" "apparmor_parser -R" \
     "systemctl daemon-reload" "/var/lib/taskcrane"
+# A program that a job left in worker's home could hang it.
+if grep '^as_worker' "$tmp/calls"; then fail "uninstall: ran something as worker"; fi
 P='' G=
 : >"$tmp/calls"
 box "$uninstall"
@@ -325,6 +341,23 @@ for file in /usr/local/sbin/taskcrane-egress /etc/systemd/system/taskcrane-egres
     present "$file" || fail "uninstall, a process stays: removed $file"
 done
 if grep -E '^(nft|userdel|systemctl disable)' "$tmp/calls"; then fail "uninstall, a process stays: went on"; fi
+# One that comes back whenever nothing is left ends too, with the filter there.
+installed
+box "PS_2=80 PS_4=80 PS_6=80 PS_8=80 PS_10=80 PS_12=80 PS_14=80 PS_16=80 PS_18=80 PS_20=80; $uninstall"
+wants "uninstall, a process comes back" 1 "80"
+present /usr/local/sbin/taskcrane-egress || fail "uninstall, a process comes back: removed the filter"
+# One that came back once, after its linger or crontab was set again.
+installed
+box "PS_2=80; $uninstall"
+wants "uninstall, a process came back once" 0 "uidmap"
+in_order "uninstall, a process came back once" "disable-linger" "crontabs/worker" "disable-linger" "crontabs/worker" \
+    "kill -KILL 80" "disable-linger" "stop user@1001.service" "crontabs/worker" "taskcrane-egress-watch.service"
+# A user manager that does not stop is killed.
+installed
+echo "70 1001 1001 1001 1001" >>"$tmp/ps"
+box "systemctl() { log systemctl \"\$@\"; [ \"\$1\" != stop ]; }; $uninstall"
+wants "uninstall, the user manager hangs" 0 "uidmap"
+in_order "uninstall, the user manager hangs" "stop user@1001.service" "kill -KILL 70" "userdel"
 # Not knowing what runs is no better.
 installed
 box "ps() { return 1; }; $uninstall"
@@ -340,6 +373,24 @@ box "$uninstall"
 wants "uninstall after a failure" 0 "uidmap"
 gone "uninstall after a failure"
 
+# The home cannot be removed: the account stays, so that the next run goes on.
+installed
+box "RM_FAILS=1; $uninstall"
+wants "uninstall, the home stays" 1 "safe to run again"
+if grep '^userdel' "$tmp/calls"; then fail "uninstall, the home stays: removed the account"; fi
+grep -q '^worker:' "$R/etc/subuid" || fail "uninstall, the home stays: removed the subordinate ids"
+box "$uninstall"
+wants "uninstall after the home stayed" 0 "uidmap"
+gone "uninstall after the home stayed"
+# Never through a link.
+installed
+mv "$R/home/worker" "$R/home/moved"
+ln -s "$R/home/moved" "$R/home/worker"
+box "uid=1001; remove_account"
+wants "remove_account, a linked home" 1 "link"
+present /home/moved/work/file || fail "remove_account, a linked home: followed it"
+if grep '^userdel' "$tmp/calls"; then fail "remove_account, a linked home: removed the account"; fi
+
 # The account is gone, the rest is not. A home or group that is there now may be
 # somebody else's.
 installed
@@ -351,6 +402,38 @@ present /home/worker/work/file || fail "uninstall without the account: removed t
 if grep -E '^(userdel|groupdel|kill|loginctl)' "$tmp/calls"; then fail "uninstall without the account: went for one"; fi
 rm -r "$R/home/worker"
 gone "uninstall without the account"
+
+# The account is gone, but what it ran is not: the uid is in a folder's name.
+installed
+old_processes() {
+    printf '%s\n' "70 1001 1001 1001 1001" "72 165536 165536 165536 165536" "77 1002 1002 1002 1002" >>"$tmp/ps"
+}
+old_processes
+box "STUCK=1; $uninstall"
+wants "uninstall, a process without its account stays" 1 "70 72"
+present /usr/local/sbin/taskcrane-egress || fail "uninstall, a process without its account stays: removed the filter"
+: >"$tmp/calls"
+box "$uninstall"
+wants "uninstall, a process without its account" 0 "left $R/home/worker"
+in_order "uninstall, a process without its account" "systemctl stop user@1001.service" "kill -KILL 70 72" \
+    "taskcrane-egress-watch.service"
+if grep -E '^(userdel|groupdel|loginctl)' "$tmp/calls"; then fail "uninstall, a process without its account: went for one"; fi
+present /home/worker/work/file || fail "uninstall, a process without its account: removed the home"
+# Not when the uid is somebody else's now, or when the name holds no uid.
+installed
+old_processes
+box "TAKEN=bob:x:1001:1001::/home/bob:/bin/sh; $uninstall"
+wants "uninstall, the uid is taken" 0 "1001"
+if grep -E '^(kill|systemctl stop)' "$tmp/calls"; then fail "uninstall, the uid is taken: stopped something"; fi
+installed
+old_processes
+mv "$R/etc/systemd/system/user@1001.service.d" "$R/etc/systemd/system/user@0.service.d"
+for name in 01001 1001x '' 1001@1001; do
+    cp -r "$R/etc/systemd/system/user@0.service.d" "$R/etc/systemd/system/user@$name.service.d"
+done
+box "$uninstall"
+wants "uninstall, no uid in the name" 0 "uidmap"
+if grep -E '^(kill|systemctl stop)' "$tmp/calls"; then fail "uninstall, no uid in the name: stopped something"; fi
 
 # An install that failed at its packages.
 installed
