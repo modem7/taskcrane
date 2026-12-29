@@ -14,7 +14,7 @@ ended=0123456789abcdef
 sed -e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/job-images#" \
     -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#" "$src" >"$tmp/reap"
 echo open >"$tmp/egress"
-echo job:latest >"$tmp/job-images"
+printf '%s\n' job:latest base:1 >"$tmp/job-images"
 mkdir "$tmp/bin" "$tmp/img"
 # The stub logs its arguments. An image with a session label is a file in img,
 # with the label's value in it, and a line in "labelled". No job image is there.
@@ -27,13 +27,24 @@ case "$1 ${2:-}" in
         cat "$HOME/labelled" ;;
     "image inspect") exec cat "$HOME/img/${*: -1}" 2>/dev/null ;;
     "builder prune") [[ -z ${CAP_FAILS:-} || "$*" != *--max-used-space* ]] || exit 125 ;;
+    "pull --quiet")
+        cat >/dev/null # takes the rest of the image list, if it is given it
+        [ -z "${PULL_TIMES_OUT:-}" ] || exit 124
+        # The first PULL_FAILS calls fail, as an unreachable registry does.
+        if [ "$(grep -c '^pull ' "$HOME/calls")" -le "${PULL_FAILS:-0}" ]; then
+            echo "registry unreachable" >&2
+            exit 1
+        fi ;;
 esac
 STUB
 cat >"$tmp/bin/df" <<'STUB'
 #!/bin/sh
 printf 'header\nfs 0 0 %s 0%% /\n' "$(cat "$HOME/free_mb")"
 STUB
-chmod +x "$tmp/bin/docker" "$tmp/bin/df"
+# $* and $HOME are for the stub to expand.
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho "sleep $*" >>"$HOME/calls"\n' >"$tmp/bin/sleep"
+chmod +x "$tmp/bin/docker" "$tmp/bin/df" "$tmp/bin/sleep"
 
 fails=0
 fail() {
@@ -100,6 +111,33 @@ step="the image listing fails"
 LIST_FAILS=1 reap 500
 called "$low_prune"
 before "$all_cache" "$pull"
+
+pulls() { grep -cxF -- "$pull" "$tmp/calls" || true; }
+step="a pull fails once"
+PULL_FAILS=1 reap 50000
+[ "$(pulls)" -eq 2 ] || fail "pulled $(pulls) times, not 2"
+called 'pull --quiet base:1'
+[[ $out == *'could not pull job:latest (try 1 of 3, exit 1): registry unreachable'* ]] ||
+    fail "did not say why: $out"
+
+step="a pull keeps failing"
+PULL_FAILS=9 reap 50000
+[ "$(pulls)" -eq 3 ] || fail "pulled $(pulls) times, not 3"
+[[ $out == *'try 3 of 3'* ]] || fail "did not report the last try: $out"
+[ "$(grep -cxF 'sleep 10' "$tmp/calls")" -ge 2 ] || fail "did not wait between tries"
+
+step="a pull that times out"
+PULL_TIMES_OUT=1 reap 50000
+[ "$(pulls)" -eq 1 ] || fail "pulled $(pulls) times, not 1"
+called 'pull --quiet base:1'
+
+step="the filter is not loaded"
+echo filtered >"$tmp/egress"
+sed -i 's#^PROBE_ADDR=.*#PROBE_ADDR=/dev/null#' "$tmp/reap"
+reap 50000
+not_called "$pull"
+[[ $out == *'network filter is not loaded'* ]] || fail "did not say so: $out"
+echo open >"$tmp/egress"
 
 # A pulled image can carry our label with any value.
 step="labelled images"
