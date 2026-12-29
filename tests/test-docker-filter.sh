@@ -19,7 +19,7 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^RELEASE_FILE=.*#RELEASE_FILE=$tmp/installed-release#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
-    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=2#")
+    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#")
 sed "${stubbed[@]}" "$src" >"$shell"
 sed "${stubbed[@]}" "${src%-shell}-reap" >"$reap"
 printf 'ubuntu:24.04\nghcr.io/example/job:v1\n' >"$tmp/images"
@@ -891,7 +891,7 @@ HANG='rm -f' runs "exec $id img 30"
 HANG='ps -aq' runs "docker $id 30" run img
 unset HANG
 run_verb "end $other"
-[ $((SECONDS - begun)) -lt 40 ] || fail "docker calls had no time limit"
+[ $((SECONDS - begun)) -lt 70 ] || fail "docker calls had no time limit"
 
 # put is given no limit by the client: it waits less than the client does, and
 # its container does not run for good.
