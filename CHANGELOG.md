@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The client needs Python 3.12 or later (was 3.10): 3.10 has reached end of life. On a system whose own Python is older, such as Ubuntu 22.04 or Debian 12, `pipx` no longer installs it; `uv tool install` fetches a newer Python.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
