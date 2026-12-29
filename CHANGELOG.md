@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Security
 
-- On Windows the client no longer runs an `ssh`, `git` or `ssh-keygen` found in the current folder, or through an empty or relative `PATH` entry. Before, a program with one of those names in a cloned repository, or in files brought back by `get`, ran on your PC when you used the client from that folder. Linux and macOS are not changed.
+- On Windows the client no longer runs an `ssh`, `git` or `ssh-keygen` found in the current folder, or through an empty or relative `PATH` entry. Before, a program with one of those names in a cloned repository, or in files brought back by `get`, ran on your PC when you used the client from that folder. Linux and macOS are not changed. After upgrading, run `linux-run install-skill --force` to replace the copy your agent runs, and replace any copy you made by hand.
 
 ## [0.3.0] - 2026-12-29
 
