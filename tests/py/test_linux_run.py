@@ -1170,3 +1170,42 @@ def test_skips_are_told_when_get_fails_part_way(tmp_path, capfd):
         lr.unpack(io.BytesIO(buf.getvalue()[:8000]), tmp_path / "out")
     err = capfd.readouterr().err
     assert "named HEAD" in err and "into .git" in err
+
+
+def test_install_skill(tmp_path, monkeypatch, capfd):
+    monkeypatch.delenv("LINUX_RUN_HOST", raising=False)  # needs no worker
+    dest = tmp_path / "skills" / "linux-run"
+    assert run(capfd, "install-skill", "--dest", str(dest))[0] == 0
+    for name in ("linux_run.py", "SKILL.md"):
+        assert (dest / name).read_bytes() == (SCRIPT.parent / name).read_bytes()
+    assert run(capfd, "install-skill", "--dest", str(dest))[0] == 0  # unchanged files
+
+
+def test_install_skill_keeps_changed_files_without_force(tmp_path, capfd):
+    (tmp_path / "SKILL.md").write_text("mine")
+    code, _, err = run(capfd, "install-skill", "--dest", str(tmp_path))
+    assert code != 0 and "SKILL.md" in err and "--force" in err
+    assert (tmp_path / "SKILL.md").read_text() == "mine"
+    assert not (tmp_path / "linux_run.py").exists()  # nothing written on refusal
+    assert run(capfd, "install-skill", "--dest", str(tmp_path), "--force")[0] == 0
+    assert (tmp_path / "SKILL.md").read_bytes() == (SCRIPT.parent / "SKILL.md").read_bytes()
+
+
+def test_install_skill_replaces_a_link_and_keeps_its_target(tmp_path, capfd):
+    mine = tmp_path / "mine.md"
+    mine.write_text("mine")
+    dest = tmp_path / "skill"
+    dest.mkdir()
+    try:
+        (dest / "SKILL.md").symlink_to(mine)
+    except OSError:
+        pytest.skip("no right to create links here")
+    assert run(capfd, "install-skill", "--dest", str(dest), "--force")[0] == 0
+    assert not (dest / "SKILL.md").is_symlink()
+    assert mine.read_text() == "mine"
+
+
+def test_install_skill_default_folder(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(lr.Path, "home", classmethod(lambda cls: tmp_path))
+    assert run(capfd, "install-skill")[0] == 0
+    assert (tmp_path / ".claude" / "skills" / "linux-run" / "linux_run.py").is_file()

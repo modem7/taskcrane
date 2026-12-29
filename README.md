@@ -16,7 +16,7 @@ This is an early release. Install it only on a machine or VM used for nothing el
 
 ## How it works
 
-On your PC, your agent runs `client/linux_run.py`, which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
+On your PC, your agent runs the client (`client/linux_run.py`), which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
 
 ![Architecture. On your PC, a coding agent runs linux_run.py, which holds the SSH key and calls taskcrane-shell on the worker. The shell manages one work folder per session and drives rootless Docker, which starts throwaway job containers that mount that folder. Their traffic passes the taskcrane-egress filter: the internet is allowed, the local network is dropped unless you allow it. The worker holds no secrets and no model credentials.](docs/architecture.svg)
 
@@ -25,7 +25,7 @@ On your PC, your agent runs `client/linux_run.py`, which talks to the worker ove
 ## What you need
 
 - **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image and all build cache). On Proxmox, [a script makes the VM](#proxmox).
-- **A PC:** Python 3 (3.10.12, 3.11.4, 3.12 or later, so that results can be copied back) Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git` installs Git; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
+- **A PC:** Python 3 (3.10.12, 3.11.4, 3.12 or later, so that results can be copied back), [uv](https://docs.astral.sh/uv/getting-started/installation/) or [pipx](https://pipx.pypa.io/) to install the client, Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git astral-sh.uv Python.Python.3.13` installs all three; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
 
 ## Quick start (Windows)
 
@@ -48,7 +48,7 @@ Then on the worker, as that user. If you are logged in as root (as on a Debian w
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone --branch v0.2.0 https://github.com/modem7/taskcrane
+git clone --branch v0.3.0 https://github.com/modem7/taskcrane
 sudo ./taskcrane/install.sh --key taskcrane.pub
 cat /etc/ssh/ssh_host_ed25519_key.pub
 ```
@@ -73,18 +73,26 @@ Host taskcrane
 Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed25519 AAAA..."
 ```
 
-**4. Run a job.**
+**4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```powershell
-git clone --branch v0.2.0 https://github.com/modem7/taskcrane
-cd taskcrane
+uv tool install git+https://github.com/modem7/taskcrane@v0.3.0
+uv tool update-shell
+```
+
+Open a new terminal, so that `linux-run` is found. Then run a job from a small test folder (`put` sends the folder you are in, and warns that this one is not a git repository):
+
+```powershell
+New-Item -ItemType Directory -Force taskcrane-test
+cd taskcrane-test
+Set-Content hello.txt "hello from my PC"
 $env:LINUX_RUN_HOST = "taskcrane"
 $env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.3.0"
-py -3 client\linux_run.py doctor
-$id = py -3 client\linux_run.py begin
-py -3 client\linux_run.py put $id --src .
-py -3 client\linux_run.py exec $id -- uname -a
-py -3 client\linux_run.py end $id
+linux-run doctor
+$id = linux-run begin
+linux-run put $id --src .
+linux-run exec $id -- cat hello.txt
+linux-run end $id
 ```
 
 `doctor` names the first check that fails. The image is one the installer has already pulled, with common build and test tools; without `LINUX_RUN_IMAGE` jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
@@ -94,14 +102,15 @@ py -3 client\linux_run.py end $id
 [Environment]::SetEnvironmentVariable("LINUX_RUN_IMAGE", "ghcr.io/modem7/tooling-linux-worker:0.3.0", "User")
 ```
 
-**5. Give it to Claude Code.** Copy the client in as a skill, from the repo folder:
+**5. Give it to Claude Code.** This copies the client and its skill into `~/.claude/skills/linux-run`:
 
 ```powershell
-New-Item -ItemType Directory -Force "$HOME\.claude\skills\linux-run"
-Copy-Item client\* "$HOME\.claude\skills\linux-run"
+linux-run install-skill
 ```
 
 [`client/SKILL.md`](client/SKILL.md) lists every command and option. For other agents, see [Other agents](#other-agents).
+
+After you upgrade the client (`uv tool install --force` or `pipx install --force`, with the new tag), run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
 
 ## Quick start (Linux)
 
@@ -135,48 +144,55 @@ EOT
 echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 ```
 
-**4. Run a job.**
+**4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```sh
-git clone --branch v0.2.0 https://github.com/modem7/taskcrane
-cd taskcrane
+uv tool install git+https://github.com/modem7/taskcrane@v0.3.0
+uv tool update-shell
+```
+
+Open a new terminal, so that `linux-run` is found. Then:
+
+```sh
+mkdir -p taskcrane-test
+cd taskcrane-test
+echo 'hello from my PC' >hello.txt
 export LINUX_RUN_HOST=taskcrane
 export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
-python3 client/linux_run.py doctor
-id=$(python3 client/linux_run.py begin)
-python3 client/linux_run.py put "$id" --src .
-python3 client/linux_run.py exec "$id" -- uname -a
-python3 client/linux_run.py end "$id"
+linux-run doctor
+id=$(linux-run begin)
+linux-run put "$id" --src .
+linux-run exec "$id" -- cat hello.txt
+linux-run end "$id"
 ```
 
 To keep the two variables, add the `export` lines to your shell profile.
 
-**5. Give it to Claude Code,** from the repo folder:
+**5. Give it to Claude Code:**
 
 ```sh
-mkdir -p ~/.claude/skills/linux-run
-cp client/linux_run.py client/SKILL.md ~/.claude/skills/linux-run/
+linux-run install-skill
 ```
 
 ## Other agents
 
-Any agent that can run commands can use the worker. Keep a clone of the release (`git clone --branch v0.2.0 https://github.com/modem7/taskcrane`), set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`, with your own path:
+Any agent that can run commands can use the worker. Install the client as in step 4, set `LINUX_RUN_HOST` and `LINUX_RUN_IMAGE` as above, and paste this into the agent's instructions file, such as `AGENTS.md`:
 
 ```markdown
 ## Linux worker
 
 When a task needs Linux or Docker and this machine cannot run it, use the Taskcrane worker.
-The client is <path-to-taskcrane>/client/linux_run.py (run it with python3, or py -3 on Windows).
+The client is the `linux-run` command.
 
-1. `linux_run.py begin` prints a session id.
-2. `linux_run.py put <id> --src .` sends the project.
-3. `linux_run.py exec <id> -- <command>` runs one command in a throwaway container.
+1. `linux-run begin` prints a session id.
+2. `linux-run put <id> --src .` sends the project.
+3. `linux-run exec <id> -- <command>` runs one command in a throwaway container.
    For more than one (`a && b`), write a script and use `exec <id> -f <script>`.
-4. `linux_run.py get <id> --dest <folder outside the project>` fetches the whole work folder,
+4. `linux-run get <id> --dest <folder outside the project>` fetches the whole work folder,
    sources included. Only if you need results.
-5. `linux_run.py end <id>` removes the session. Always run it, also after a failure.
+5. `linux-run end <id>` removes the session. Always run it, also after a failure.
 
-For Docker, use `linux_run.py docker --src . -- build .`, not `exec`.
+For Docker, use `linux-run docker --src . -- build .`, not `exec`.
 
 Never send secrets. `put` holds back only `.env*` files and `.ssh` folders: it sends other
 untracked files that git does not ignore, and outside a git repository everything but `.git`.
@@ -187,16 +203,16 @@ If a job needs a local host, ask; do not work around the block. The worker is no
 for untrusted code, and check what `get` brings back before running it.
 
 `exec` exits with the command's code; 124 means the time limit was hit (raise it with
-`linux_run.py --timeout <seconds> exec ...`), and 255 can be ssh or the command.
-Run `linux_run.py doctor` if a call fails. For other options and limits,
-read <path-to-taskcrane>/client/SKILL.md.
+`linux-run --timeout <seconds> exec ...`), and 255 can be ssh or the command.
+Run `linux-run doctor` if a call fails. For other options and limits,
+read https://github.com/modem7/taskcrane/blob/v0.3.0/client/SKILL.md.
 ```
 
 ## Proxmox
 
 `proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.
 
-Run it as root on a node, from a clone of the release there (`git clone --branch v0.2.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
+Run it as root on a node, from a clone of the release there (`git clone --branch v0.3.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
 
 ```sh
 ./proxmox/create-worker.sh --vmid 900 --key worker.pub --admin-key admin.pub \
@@ -227,7 +243,7 @@ If other parts of your network use public IPv4 addresses and sit behind a router
 
 The filter is controlled on the worker, as root. A client or a job cannot change it.
 
-If the filter should be on and its rules are not loaded, the worker refuses `put`, `exec` and `docker`. `linux_run.py doctor` shows the state: `egress=blocked` (on), `egress=open` (turned off) or `egress=down` (refusing).
+If the filter should be on and its rules are not loaded, the worker refuses `put`, `exec` and `docker`. `linux-run doctor` shows the state: `egress=blocked` (on), `egress=open` (turned off) or `egress=down` (refusing).
 
 **Allow single addresses.** Add them to `/etc/taskcrane/egress-allow`, one IP address or CIDR range per line (`#` starts a comment). A line that is not valid is ignored, with a message in the journal. Then load the list:
 

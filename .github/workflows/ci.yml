@@ -34,6 +34,12 @@ jobs:
         run: |
           python -m pip install pytest==9.2.0
           python -m pytest tests/py
+      - name: packaged client
+        run: |
+          python -m pip install .
+          cd "$RUNNER_TEMP"
+          linux-run install-skill --dest "$RUNNER_TEMP/skill"
+          cmp "$RUNNER_TEMP/skill/SKILL.md" "$GITHUB_WORKSPACE/client/SKILL.md"
       - name: docker option filter
         run: bash tests/test-docker-filter.sh
       - name: disk clean-up
