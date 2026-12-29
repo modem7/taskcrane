@@ -2877,10 +2877,19 @@ def tar_header(name: str, size: int, kind: bytes = tarfile.REGTYPE) -> bytes:
     tar_header("long", 2**62, tarfile.GNUTYPE_LONGNAME),
     tar_header("long", 2**70, tarfile.GNUTYPE_LONGNAME),
     tar_header("long", 0, tarfile.GNUTYPE_LONGNAME) * 1500,
-    tar_header("ok", 0) + tar_header("HEAD", -1024) + tar_header("later", 0),
-], ids=["huge header", "beyond huge header", "chained headers", "negative size"])
+], ids=["huge header", "beyond huge header", "chained headers"])
 def test_a_header_that_lies_is_a_read_error(tmp_path, data):
     # A real file: only there does reading a huge size fail as it does in `get`.
     (tmp_path / "sent.tar").write_bytes(data + bytes(1024))
     with (tmp_path / "sent.tar").open("rb") as stream, pytest.raises(tarfile.ReadError):
         lr.unpack(stream, tmp_path / "out")
+
+
+def test_a_negative_size_never_gets_past_it(tmp_path):
+    data = tar_header("ok", 0) + tar_header("HEAD", -1024) + tar_header("later", 0)
+    try:
+        count = lr.unpack(io.BytesIO(data + bytes(1024)), tmp_path / "out")
+    except tarfile.ReadError:
+        return  # a Python without the CVE-2025-8194 fix hands the member over
+    # With the fix, tarfile itself ends the archive there.
+    assert count == 1 and [p.name for p in (tmp_path / "out").iterdir()] == ["ok"]
