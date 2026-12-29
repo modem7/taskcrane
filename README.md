@@ -280,6 +280,8 @@ The client is the `linux-run` command.
 For one command, `linux-run run --src . -- <command>` does all five steps below and always
 removes the session. Add `--dest <folder outside the project>` to fetch results, and `--changed`
 to fetch only new and changed files. `run` is not in v0.5.0 or earlier: use the steps.
+If the client is killed outright, it cannot remove the session: run `linux-run end <id>` with
+the id it printed when it started.
 
 1. `linux-run begin` prints a session id.
 2. `linux-run put <id> --src .` sends the project.

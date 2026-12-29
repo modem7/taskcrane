@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- `run`, and `docker` without `--id`, print the session id on stderr as soon as the session starts, so that you can `end` it by hand if the client is killed. stdout and `--json` output are unchanged.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
