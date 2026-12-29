@@ -69,7 +69,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 | The host key must already be known, agent and port forwarding are off, and a host cannot be read as an SSH option | `SSH_OPTS`, `check_host`, `_argv` | `test_ssh_is_pinned_and_host_cannot_be_an_option`, `test_ssh_options_block_tty_and_forwarding` |
 | `get` writes nothing outside `--dest`, creates no link and writes no special or sparse file | `unpack` | `test_unpack_refuses_escapes`, `test_no_link_is_created` |
 | `get` writes nothing into `.git` and no `HEAD`, so a result does not become a repository whose hooks git runs | `unpack` | `test_unpack_skips_a_planted_git`, `test_unpack_never_writes_a_head` |
-| Worker error text and the names of skipped files are cut to printable ASCII | `clean` | `test_skipped_links_are_named_in_one_cleaned_message` |
+| Worker error text from `begin`, `put`, `get`, `end` and `doctor`, and the names of skipped files, are cut to printable ASCII | `clean` | `test_worker_stderr_is_cleaned`, `test_skipped_links_are_named_in_one_cleaned_message` |
 | On Windows, `ssh` and `git` are not taken from the current folder | `safe_program_search` | `test_a_planted_program_is_not_run` |
 | A repository's own config file cannot choose the worker, and can choose an image only from your allow list | `resolve_settings` | `test_project_file_cannot_set_host_or_project_images`, `test_project_image_refused_by_default` |
 | `.env*` files and `.ssh` folders are not sent unless you ask | `is_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named` |
@@ -89,7 +89,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Public addresses of your own that are not on the worker's subnets are not blocked, nor is a router answering on its public address.
 - Only the main routing table is read for local subnets.
 - The filter is checked when a call starts. A running job stays up if something else removes the rules, and the rules are reloaded by the next address or route change, not by that removal.
-- `--allow-lan` and `egress-allow` open them to every job. `--allow-lan` also lets jobs publish ports to your network.
+- `--allow-lan` turns the filter off for every job, and lets jobs publish ports to your network. `egress-allow` opens the addresses it lists, to every job.
 
 **Sessions and people**
 
@@ -139,7 +139,7 @@ Do not upgrade a compromised worker; make a new one.
 
 | Gap | Recommendation |
 |---|---|
-| No limit on `docker build`, disk or sessions | M8, resource limits |
+| No limit on `docker build`, `put`, disk or sessions | M8, resource limits |
 | Shared image names serve another session's image to `FROM` | M9: close |
 | Shared build cache | M9: close, or offer a build without the shared cache |
 | Volumes stay after `end` | M9: remove them with their container |
