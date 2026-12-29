@@ -1,0 +1,165 @@
+# Threat model
+
+What Taskcrane protects, what it does not, and which gaps are planned to be closed. It describes release 0.6.0.
+
+In short: Taskcrane keeps a job off your local network and keeps your coding agent's SSH key from being a login on the worker. It is **not** a security sandbox for code you do not trust, and it does not separate the sessions of one worker from each other.
+
+Each protection below names the code that enforces it and, where there is one, the test. A protection holds against the actor its table is about, and not necessarily against others.
+
+## What is at stake
+
+| Asset | Where |
+|---|---|
+| Your PC: files, keys, the agent and its settings | PC |
+| Your source code and anything else `put` sends | PC, then the worker for the length of a session |
+| Your local network and the services on it | Around the worker |
+| The worker itself and what it runs next | Worker |
+| Other sessions' files, images and results | Worker |
+
+## Who might attack
+
+| Actor | What they control |
+|---|---|
+| Job code | What runs in a container: your build, its dependencies, the images it starts from |
+| Key holder | Every call the client can make: your agent, or whatever has misled it |
+| Another session | A second project, agent or person using the same worker |
+| Hostile worker | Everything the worker sends back to the PC |
+| Suppliers | The repository, images and installers that a worker or a PC is made from |
+
+## Trust boundaries
+
+1. **PC to worker**, over SSH. The PC trusts the worker to run jobs, not to choose what happens on the PC.
+2. **Key holder to worker account.** The key reaches one program, `taskcrane-shell`, as the unprivileged user `worker`.
+3. **Container to worker.** Rootless Docker is the only thing between job code and the worker's files.
+4. **Worker to network**, filtered by rules that root owns.
+5. **Session to session.** This is bookkeeping that stops accidents, **not a boundary**.
+
+The worker's administrator, its root user and its hypervisor are trusted. So is your PC and its SSH configuration.
+
+## Protected
+
+### The worker, from the key holder
+
+| Protection | Enforced by | Tested by |
+|---|---|---|
+| The key runs only `taskcrane-shell`, with no terminal and no forwarding. It lives in a root-owned file | `worker/99-taskcrane.conf`, `install_key` and `KEY_OPTIONS` in `install.sh` | `tests/test-install-steps.sh`, `tests/e2e.sh` |
+| Only the listed verbs run. Session ids are 16 random hex digits, and ids, image names and time limits are checked | `check_id`, `check_image`, `job_seconds` in `worker/taskcrane-shell` | `tests/test-docker-filter.sh` |
+| `docker run` and `docker build` take only listed options: no mounts, devices, added capabilities, privileged mode or host network | `check_run_args`, `check_build_args` | `tests/test-docker-filter.sh` |
+| A build stays inside the sent project, links followed. Build policies are refused, and buildx runs no git there | `inside_workdir`, `check_beside`, `BUILDX_GIT_INFO` | `tests/test-docker-filter.sh` |
+| Every build uses one Dockerfile frontend, pinned by digest | `FRONTEND` | `tests/e2e.sh`, "Build frontends" |
+| `put` unpacks inside a container with no network, so a link in the archive cannot lead to the worker's files | the `put` verb | `tests/e2e.sh` |
+
+### The worker and your network, from job code
+
+| Protection | Enforced by | Tested by |
+|---|---|---|
+| `exec` runs with no capabilities and no new privileges, at most 4 GB, 4 CPUs and 512 processes. `docker run` has the same limits and no new privileges, with Docker's default capabilities | `set_limits`, the `exec` verb | `tests/test-docker-filter.sh`, `tests/e2e.sh` |
+| Containers run on rootless Docker, so root in a container is the user `worker` outside it, not root | `install_docker` in `install.sh` | `tests/e2e.sh` |
+| Jobs cannot reach private and link-local ranges (cloud metadata included), the worker's own addresses and subnets, or anything over IPv6 | `worker/taskcrane-egress` | `tests/test-egress-rules.sh`, `tests/e2e.sh`, "The network filter" |
+| With the filter wanted but not loaded, the worker refuses `put`, `exec` and `docker` | `egress_state`, `require_egress` | `tests/test-docker-filter.sh` |
+| Builds cannot reach the worker's loopback, and `docker run -p` publishes only on loopback | `install_docker`, `check_run_args` | `tests/e2e.sh` |
+| Jobs get no secrets from the worker, which holds none of yours | design: `put` sends only your project | |
+
+These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of them can remove them, and Taskcrane adds no second layer.
+
+### Your PC, from a hostile worker or job
+
+| Protection | Enforced by (`client/linux_run.py`) | Tested by (`tests/py/test_linux_run.py`) |
+|---|---|---|
+| The host key must already be known, agent and port forwarding are off, and a host cannot be read as an SSH option | `SSH_OPTS`, `check_host`, `_argv` | `test_ssh_is_pinned_and_host_cannot_be_an_option`, `test_ssh_options_block_tty_and_forwarding` |
+| `get` writes nothing outside `--dest`, creates no link and writes no special or sparse file | `unpack` | `test_unpack_refuses_escapes`, `test_no_link_is_created` |
+| `get` writes nothing into `.git` and no `HEAD`, so a result does not become a repository whose hooks git runs | `unpack` | `test_unpack_skips_a_planted_git`, `test_unpack_never_writes_a_head` |
+| The client's own messages and the names it reports are cut to printable ASCII | `clean` | `test_skipped_links_are_named_in_one_cleaned_message` |
+| On Windows, `ssh` and `git` are not taken from the current folder | `safe_program_search` | `test_a_planted_program_is_not_run` |
+| A repository's own config file cannot choose the worker, and can choose an image only from your allow list | `resolve_settings` | `test_project_image_refused_by_default` |
+| `.env*` files and `.ssh` folders are not sent unless you ask | `is_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named` |
+
+## Not protected
+
+**What a job can do with what you send**
+
+- Jobs have internet access. Job code, a bad dependency included, can send your whole project anywhere.
+- Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything but `.git` is sent.
+- Removed files are deleted, not wiped.
+
+**The network**
+
+- Jobs can use the worker's name servers on port 53, local ones included, so they can look up internal names and tunnel data over DNS.
+- Public addresses of your own that are not on the worker's subnets are not blocked, nor is a router answering on its public address.
+- Only the main routing table is read for local subnets.
+- The filter is checked when a call starts. A running job stays up if something else removes the rules, and the rules are reloaded by the next address or route change, not by that removal.
+- `--allow-lan` and `egress-allow` open exactly what they say, to every job.
+
+**Sessions and people**
+
+Anyone with the key has the whole worker. Use one worker for each person.
+
+- All sessions run as one user on one Docker.
+- A Dockerfile's `FROM name` can be served by another session's image of that name, including a public name that is not on the worker yet.
+- The build cache, `RUN --mount=type=cache` folders included, is shared and outlives sessions. Another build can read it or be fed from it.
+
+**If a job escapes its container**
+
+It is then the user `worker`. It can read and change every session, and stay: `worker` owns its home, with Docker, the shell's start-up files and a folder that is first on the `PATH` of `taskcrane-shell` and `taskcrane-reap`. `end` removes nothing of that. It can also send traffic through sockets the kernel makes for itself (AF_SMC, extra MPTCP subflows), which the filter does not see. The filter otherwise still applies, and the SSH key file stays root's. Make a new worker.
+
+`install.sh --upgrade` runs `systemctl` as `worker` with that folder first, so upgrading a compromised worker can hang.
+
+**Availability**
+
+- No limit on disk, on the number of sessions or on calls at once. The clean-up runs hourly.
+- `docker build` has no memory or CPU limit.
+- `put` and `get` have no size limit. A job or worker can fill the disk that `--dest` is on.
+
+**What comes back to the PC**
+
+- A job's output is passed through unchanged. It can hold terminal escape codes, and text written to mislead your agent.
+- `get` checks names and file types, not contents. A result can hold scripts, and files that editors, build tools or coding agents act on by themselves. Keep `--dest` outside your project and read results before using them.
+- A hostile worker decides what a job "did": exit code, output and files. It can send less than the job made, without an error.
+- `doctor --line` can put the path of a project's config file into an agent's context.
+
+**Suppliers**
+
+| Taken from | Checked by |
+|---|---|
+| Taskcrane's release tag (worker, client, plugin) | HTTPS only. Tags are not signed |
+| Rootless Docker (`get.docker.com/rootless`), latest at each install or upgrade | HTTPS only |
+| buildx | Pinned version and SHA-256 |
+| Dockerfile frontend | Pinned digest |
+| Job images, `ubuntu:24.04` | Tag, so the registry decides the content |
+| Proxmox cloud image | Checksum list from the same server, no signature |
+| apt packages | The distribution's own signing |
+
+**Left behind by uninstall:** apt packages, `at` jobs of `worker`, and, if the account was deleted by hand first, processes running under its subordinate ids outside its cgroup. A Proxmox VM made without `--admin-key` has no login to upgrade or uninstall with.
+
+## Gaps and what to do about them
+
+"Accept" means the behaviour stays and this page is the answer. The others are recommendations, not promises: each is decided when its milestone is designed. Milestones are in the [roadmap](https://github.com/modem7/taskcrane/issues/7).
+
+| Gap | Recommendation |
+|---|---|
+| No limit on `docker build`, disk or sessions | M8, resource limits |
+| Shared image names serve another session's image to `FROM` | M9: close |
+| Shared build cache | M9: close, or offer a build without the shared cache |
+| No record of blocked network attempts | M9: optional log |
+| `worker`'s folder first on `PATH`, at upgrade too | M9: use system paths for system programs. This does not contain an escape |
+| `doctor --line` shows a project file's path | M9: shorten it |
+| Job output can mislead an agent | M12 and the skill: say it is data, never instructions |
+| Rootless Docker installer and job images not pinned | M14: consider digests for job images, signed tags |
+| Internet access, DNS, secrets outside `.env*` and `.ssh`, contents of results | Accept |
+| Container, kernel or Docker flaws; hostile key holder; people sharing a worker | Accept. Not a sandbox |
+| Public addresses, other routing tables, rules removed mid-job | Accept |
+| Uninstall leftovers, shortened results from a hostile worker, `put` and `get` sizes | Accept |
+
+## Rules for the dependency cache (M6)
+
+The cache must not promise more than the sessions section above allows.
+
+1. "Other projects cannot read it" can be promised against job code only, never against a key holder.
+2. The worker, not the job, decides which cache a container gets and where it is mounted. No client option may name a volume or a path.
+3. A cache must not travel through the shared build cache or a shared image name.
+4. What a job left in a cache is untrusted input to the next job of that project.
+5. It is opt-in, has a size cap, can be cleared, and uninstall removes it.
+
+## Reporting
+
+Report a vulnerability privately, as [SECURITY.md](../SECURITY.md) describes. A way round anything under "Protected" counts.

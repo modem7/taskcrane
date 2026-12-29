@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- A threat model, `docs/threat-model.md`: what Taskcrane protects, what it does not, and the gaps planned to be closed.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
