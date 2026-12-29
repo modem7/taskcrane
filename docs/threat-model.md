@@ -96,6 +96,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 Anyone with the key has the whole worker. Use one worker for each person.
 
 - All sessions run as one user on one Docker.
+- All sessions' containers share Docker's default network, so a job can connect to a service that another session's job is running, such as a test database, on any port, published or not. It may be able to intercept traffic too, because `docker run` keeps the `NET_RAW` capability. This follows from Docker's defaults and has not been tried on a worker. `docker run --network none` keeps a container off that network, with no internet either.
 - A Dockerfile's `FROM name` can be served by another session's image of that name, including a public name that is not on the worker yet.
 - The build cache, `RUN --mount=type=cache` folders included, is shared and outlives sessions. Another build can read it or be fed from it.
 
@@ -142,6 +143,7 @@ Do not upgrade a compromised worker; make a new one.
 | No limit on `docker build`, `put`, disk or sessions | M8, resource limits |
 | Shared image names serve another session's image to `FROM` | M9: close |
 | Shared build cache | M9: close, or offer a build without the shared cache |
+| Shared network between sessions | M9: give each session its own network |
 | Volumes stay after `end` | M9: remove them with their container |
 | Protections with no test (see the tables above) | M9: add tests |
 | No record of blocked network attempts | M9: optional log |
