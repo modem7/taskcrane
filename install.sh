@@ -506,12 +506,24 @@ check_uninstall() {
     fi
 }
 
-remove_ssh_access() {
-    rm -f "$KEY_FILE" "$KEY_FILE.new" "$DROP_IN"
-    # Only if it is empty: it may hold other users' keys.
-    rmdir /etc/ssh/authorized_keys.d 2>/dev/null || true
+reload_sshd() {
     # No sshd: an install that stopped before its packages were there.
     [ ! -x /usr/sbin/sshd ] || systemctl try-reload-or-restart ssh.service
+}
+
+# The key file only. The drop-in stays while the account does: it is what keeps
+# sshd from reading a key that a job left in worker's own home.
+remove_ssh_access() {
+    rm -f "$KEY_FILE" "$KEY_FILE.new"
+    # Only if it is empty: it may hold other users' keys.
+    rmdir /etc/ssh/authorized_keys.d 2>/dev/null || true
+    reload_sshd
+}
+
+# After the account is gone.
+remove_sshd_dropin() {
+    rm -f "$DROP_IN"
+    reload_sshd
 }
 
 # Prints the processes of worker and of its subordinate uids, which containers
@@ -574,6 +586,8 @@ remove_account() {
     for file in /etc/subuid /etc/subgid; do
         [ ! -f "$file" ] || sed -i -E "/^(worker${uid:+|$uid}):/d" "$file"
     done
+    # userdel leaves it, and a later install would bring it back to life.
+    rm -f /var/spool/cron/crontabs/worker
     if [ -n "$uid" ]; then
         userdel -r worker
         if getent group worker >/dev/null; then groupdel worker; fi
@@ -613,6 +627,7 @@ uninstall() {
     say "removing the network filter, the account and the files"
     remove_egress
     remove_account
+    remove_sshd_dropin
     remove_files
     # Last: without the account, this is what tells the next run to go on.
     rm -rf -- "$STATE"

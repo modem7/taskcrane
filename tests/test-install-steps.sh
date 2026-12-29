@@ -145,7 +145,7 @@ swap "swap, the same image" new:2 $'new:2\nmine:1' new:2 mine:1
 
 R=$tmp/root
 box=$tmp/box.sh
-sed -E "s#(/etc/|/run/|/usr/local/|/var/lib/|/home/worker|/sys/kernel/)#$R\1#g" "$lib" >"$box"
+sed -E "s#(/etc/|/run/|/usr/local/|/var/lib/|/var/spool/|/home/worker|/sys/kernel/)#$R\1#g" "$lib" >"$box"
 
 # What a finished install leaves, and things of the owner's beside it.
 owner_files=(/etc/ssh/sshd_config.d/50-owner.conf /etc/systemd/system/owner.service
@@ -159,7 +159,7 @@ our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane
     /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer
     /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
     /etc/taskcrane/images /etc/taskcrane/egress /run/taskcrane-install.running
-    /var/lib/taskcrane/install-done)
+    /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker)
 installed() {
     local file
     rm -rf -- "$R"
@@ -304,7 +304,8 @@ done
 in_order "uninstall" "authorized_keys.d/worker" "systemctl try-reload-or-restart ssh.service" \
     "as_worker" "loginctl disable-linger worker" "systemctl stop user@1001.service" "kill -KILL" \
     "systemctl disable --now taskcrane-egress-watch.service" "systemctl disable --now taskcrane-egress.service" \
-    "delete table inet taskcrane" "userdel -r worker" "groupdel worker" "apparmor_parser -R" \
+    "delete table inet taskcrane" "userdel -r worker" "groupdel worker" "99-taskcrane.conf" \
+    "systemctl try-reload-or-restart ssh.service" "apparmor_parser -R" \
     "systemctl daemon-reload" "/var/lib/taskcrane"
 P='' G=
 : >"$tmp/calls"
