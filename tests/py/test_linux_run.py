@@ -1431,6 +1431,17 @@ def test_install_skill_ignores_a_broken_file(isolated_config, tmp_path, capfd):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX config folder")
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
+def test_end_works_when_the_current_folder_is_gone(session, tmp_path, monkeypatch, capfd):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    code, _, err = run(capfd, "end", SID)
+    assert code == 0, err
+    assert calls(session)[-1]["words"] == ["end", SID]
+
+
 def test_user_config_path_ignores_a_relative_xdg_folder(monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
     assert lr.user_config_path() == Path.home() / ".config" / "linux-run" / "config.ini"
@@ -1803,8 +1814,20 @@ def test_doctor_reports_a_refused_image(worker, pinned, isolated_config, capfd):
     code, out, _ = run(capfd, "doctor")
     assert code == 1 and f"FAIL  config           {refusal(path, 'evil:1')}\n" in out
     assert "image evil:1" not in out.replace(refusal(path, "evil:1"), "")
-    code, out, _ = run(capfd, "doctor", "--line")  # not hidden by the host warning
-    assert code == 1 and out == f"linux-run worker host-a: {refusal(path, 'evil:1')}\n"
+
+
+@pytest.mark.parametrize("form", [["--line"], ["--line", "--json"]])
+@pytest.mark.parametrize("image", ["evil.example/run-me:1", "-run-me"])
+def test_doctor_line_keeps_a_project_image_out(
+        worker, pinned, isolated_config, capfd, image, form):
+    project_file(isolated_config, f"image = {image}", "host = h")
+    code, out, err = run(capfd, "doctor", *form)
+    assert (code, err) == (1, "")
+    line = json.loads(out)["systemMessage"] if "--json" in form else out.rstrip("\n")
+    # Not hidden by the host warning, and nothing the project chose.
+    assert line == ("linux-run worker host-a: the project file asks for an image "
+                    "that is not allowed; run linux-run doctor")
+    assert "run-me" not in out and "project_images" not in out
 
 
 def test_doctor_line_silent_with_config_only(worker, pinned, monkeypatch, capfd):

@@ -95,7 +95,7 @@ linux-run exec $id -- cat hello.txt
 linux-run end $id
 ```
 
-`doctor` names the first check that fails. The image is one the installer has already pulled, with common build and test tools; without `LINUX_RUN_IMAGE` jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
+`doctor` names the first check that fails. The image is one the installer has already pulled, with common build and test tools; without `LINUX_RUN_IMAGE` (or `image` in a [config file](#config-file)) jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
 
 ```powershell
 [Environment]::SetEnvironmentVariable("LINUX_RUN_HOST", "taskcrane", "User")
@@ -176,6 +176,8 @@ linux-run install-skill
 
 ## Config file
 
+The config file is not in v0.3.0 and needs the next release; until then use the two variables.
+
 Instead of the two variables, you can keep the settings in a file:
 
 ```ini
@@ -200,7 +202,7 @@ nano ~/.config/linux-run/config.ini
 
 A project can have its own `.linux-run.ini`, with `image` and `timeout` only, found from the current folder up to the Git root. Its image is used only if `project_images` in your own file names it, for example `project_images = python:3.12 ghcr.io/your-name/*`. A `*` matches any ending, so end such a pattern in `/*`.
 
-An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command in that project, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
+An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command that reads it, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
 
 ## Other agents
 

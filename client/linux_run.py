@@ -256,13 +256,13 @@ class Setting(NamedTuple):
 
 
 def resolve_settings(args: argparse.Namespace,
-                     cwd: Path) -> tuple[dict[str, Setting], list[str]]:
+                     cwd: Path | None) -> tuple[dict[str, Setting], list[str]]:
     """host, image and timeout, each from the first place that has it: option,
     environment, project file, user file, default. Empty counts as unset.
     Sets `args.image_refusal` when the project file's image may not be used."""
     warnings: list[str] = []
     files: list[tuple[Path, dict[str, str]]] = []
-    project = find_project_config(cwd)
+    project = find_project_config(cwd) if cwd else None
     if project:
         values, found = read_config(project, PROJECT_KEYS)
         warnings += found
@@ -514,7 +514,12 @@ def run_doctor(args: argparse.Namespace,
             try:
                 need_image(args)
             except Failure as exc:
-                add("FAIL", "config", clean(str(exc), 1000))
+                why = str(exc)
+                # The hook line reaches an agent: nothing the project chose goes in it.
+                if line and args.image_refusal:
+                    why = ("the project file asks for an image that is not allowed; "
+                           "run linux-run doctor")
+                add("FAIL", "config", clean(why, 1000))
                 continue
         if key == "host":
             if not value:
@@ -1124,7 +1129,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.verb == "install-skill":  # reads no config
             return install_skill(args.dest, args.force)
         try:
-            args.settings, args.warnings = resolve_settings(args, Path.cwd())
+            cwd = Path.cwd()
+        except FileNotFoundError:  # a removed folder has no project file; `end` must work
+            cwd = None
+        try:
+            args.settings, args.warnings = resolve_settings(args, cwd)
             args.host, args.image, args.timeout = (
                 args.settings[key].value for key in ("host", "image", "timeout"))
             if args.timeout < 1:

@@ -9,6 +9,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Settings can come from a user config file (`~/.config/linux-run/config.ini`, on Windows `%APPDATA%\linux-run\config.ini`) and, for `image` and `timeout`, from a project's `.linux-run.ini`. A project's image must be listed in `project_images` in the user file.
 - `linux-run doctor` shows each setting and where it came from.
 
+### Changed
+
+- `linux-run doctor --line` reports a failure before a warning, `linux-run doctor` fails on a bad image name, and an empty `LINUX_RUN_*` variable counts as unset.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
