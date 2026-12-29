@@ -128,10 +128,23 @@ fi
 # build date): bring back any that are missing. Not fatal: a registry outage
 # must not fail the run. A pull goes through dockerd, so like a job it
 # waits for the network filter.
-if [ -f "$IMAGE_LIST" ] && egress_ok; then
-    while read -r img; do
-        [ -n "$img" ] || continue
-        docker image inspect "$img" >/dev/null 2>&1 ||
-            timeout 600 docker pull --quiet "$img" >/dev/null 2>&1 || true
-    done <"$IMAGE_LIST"
+pull_back() { # IMAGE
+    local try err rc
+    for try in 1 2 3; do
+        rc=0
+        err=$(timeout 600 docker pull --quiet "$1" 2>&1 >/dev/null </dev/null) || rc=$?
+        [ "$rc" -ne 0 ] || return 0
+        echo "taskcrane-reap: could not pull $1 (try $try of 3, exit $rc): $err" >&2
+        [ "$try" -eq 3 ] || sleep 10
+    done
+}
+if [ -f "$IMAGE_LIST" ]; then
+    if egress_ok; then
+        while read -r img; do
+            [ -n "$img" ] || continue
+            docker image inspect "$img" >/dev/null 2>&1 || pull_back "$img"
+        done <"$IMAGE_LIST"
+    else
+        echo "taskcrane-reap: the network filter is not loaded, not pulling images" >&2
+    fi
 fi

@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- The worker's hourly clean-up tries a failed image pull three times and reports why it failed, instead of dropping the error.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
