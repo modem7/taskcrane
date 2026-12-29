@@ -16,6 +16,7 @@
 
 - Set the version in `pyproject.toml`, `install.sh`, `client/linux_run.py` and `client/.claude-plugin/plugin.json`; a test checks that they agree.
 - Change the tags in `README.md` and give the version its section in `CHANGELOG.md`.
+- Check `docs/threat-model.md` against the release and change the release it names.
 - Push the tag after the merge. The plugin install line in the README works only once the tag exists.
 
 ## Code Style

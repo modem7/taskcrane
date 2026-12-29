@@ -400,6 +400,8 @@ This keeps sessions from getting in each other's way; it does not protect them f
 
 **Use one worker per person.** Share a worker only between people who trust each other.
 
+The [threat model](docs/threat-model.md) lists what is and is not protected.
+
 **Build frontends.** Every build uses one version of Docker's Dockerfile frontend, `docker/dockerfile`, pinned by digest in `worker/taskcrane-shell`. A `# syntax=` line is ignored and the `BUILDKIT_SYNTAX` build argument is refused, so a Dockerfile that needs a newer version or a labs one (`docker/dockerfile:1-labs`) may fail. Another frontend could leave out the label that says which session an image belongs to; a build also gets its tags only after that label has been checked. The worker pulls the frontend from Docker Hub for the first build, and again if the clean-up has removed it.
 
 **Build policies.** `docker build` refuses a project that has a buildx policy beside its Dockerfile (`Dockerfile.rego`, or the Dockerfile's own name with `.rego`): buildx reads that file outside any container. A `.dockerignore` may not be a link that leads out of the project.
