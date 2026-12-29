@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The client needs Python 3.12 or later (was 3.10): 3.10 has reached end of life. On a system whose own Python is older, such as Ubuntu 22.04 or Debian 12, `pipx` no longer installs it; `uv tool install` fetches a newer Python, but the agent skill runs the client with your own `python3`, which needs to be 3.12 or later too.
+
 ### Fixed
 
 - The worker's hourly clean-up tries a failed image pull up to three times, 10 seconds apart (not again after a timeout), and reports why it failed, instead of dropping the error. It also says when it pulls nothing because the network filter is not loaded.

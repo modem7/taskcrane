@@ -905,7 +905,7 @@ def unpack(stream, dest: Path) -> int:
     # Checked first: a local file is removed before its new content is written.
     if not hasattr(tarfile, "data_filter"):
         raise Failure("this Python cannot unpack safely (tarfile has no data filter); "
-                      "use 3.10.12, 3.11.4, 3.12 or later")
+                      "use 3.12 or later")
     dest.mkdir(parents=True, exist_ok=True)
     root = os.path.realpath(dest)
     count = 0

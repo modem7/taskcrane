@@ -21,40 +21,54 @@ jobs:
         run: shellcheck install.sh tests/*.sh .github/release-notes.sh worker/taskcrane-shell worker/taskcrane-reap worker/taskcrane-egress proxmox/create-worker.sh
 
   test:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-2025]
+        python: ['3.12', '3.15']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15'
+          python-version: ${{ matrix.python }}
       - name: pytest
         run: |
           python -m pip install pytest==9.2.0
           python -m pytest tests/py
       - name: packaged client
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: |
           python -m pip install .
           cd "$RUNNER_TEMP"
           linux-run install-skill --dest "$RUNNER_TEMP/skill"
           cmp "$RUNNER_TEMP/skill/SKILL.md" "$GITHUB_WORKSPACE/client/SKILL.md"
       - name: docker option filter
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-docker-filter.sh
       - name: disk clean-up
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-reap-disk.sh
       - name: job image pull
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-job-image.sh
       - name: installer arguments
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-install-args.sh
       - name: installer steps
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-install-steps.sh
       - name: network filter rules
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-egress-rules.sh
       - name: Proxmox script
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-create-worker.sh
       - name: release notes
+        if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-release-notes.sh
 
   e2e:
