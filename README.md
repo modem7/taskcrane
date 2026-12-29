@@ -12,7 +12,7 @@ A throwaway Linux box for Claude Code, over SSH. No Linux or Docker needed on yo
 
 Your coding agent sends a project to a Linux machine you own, runs a command there in a throwaway container and brings the output back. Ending the session removes its files, containers and built images. The worker holds no secrets and needs no model credentials.
 
-This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it and there is no uninstaller.
+This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it. It can [upgrade and uninstall](#upgrade-and-uninstall) a worker, though not in v0.3.1 or earlier.
 
 ## How it works
 
@@ -48,7 +48,7 @@ Then on the worker, as that user. If you are logged in as root (as on a Debian w
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone --branch v0.3.1 https://github.com/modem7/taskcrane
+git clone --branch v0.4.0 https://github.com/modem7/taskcrane
 sudo ./taskcrane/install.sh --key taskcrane.pub
 cat /etc/ssh/ssh_host_ed25519_key.pub
 ```
@@ -76,7 +76,7 @@ Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed255
 **4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```powershell
-uv tool install git+https://github.com/modem7/taskcrane@v0.3.1
+uv tool install git+https://github.com/modem7/taskcrane@v0.4.0
 uv tool update-shell
 ```
 
@@ -147,7 +147,7 @@ echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 **4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```sh
-uv tool install git+https://github.com/modem7/taskcrane@v0.3.1
+uv tool install git+https://github.com/modem7/taskcrane@v0.4.0
 uv tool update-shell
 ```
 
@@ -173,6 +173,31 @@ To keep the two variables, add the `export` lines to your shell profile.
 ```sh
 linux-run install-skill
 ```
+
+## Upgrade and uninstall
+
+`--upgrade` and `--uninstall` are not in v0.3.1 or earlier.
+
+**Upgrade the worker.** On the worker, get the new release and run its installer, with its tag for `vX.Y.Z`:
+
+```sh
+git clone --branch vX.Y.Z https://github.com/modem7/taskcrane taskcrane-vX.Y.Z
+sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
+```
+
+[Behind a proxy](#behind-a-proxy), use `sudo --preserve-env=http_proxy,https_proxy,no_proxy`.
+
+It needs a finished install, and no `--key`. Your keys, the filter setting, the allow list and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+
+**Uninstall the worker.** On the worker, from a release that has the option:
+
+```sh
+sudo ./install.sh --uninstall
+```
+
+It stops running jobs and removes the `worker` account with its home, images and build cache, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists. The apt packages stay; it lists them. If it fails, run it again.
+
+**Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`.
 
 ## Config file
 
@@ -235,14 +260,14 @@ for untrusted code, and check what `get` brings back before running it.
 `exec` exits with the command's code; 124 means the time limit was hit (raise it with
 `linux-run --timeout <seconds> exec ...`), and 255 can be ssh or the command.
 Run `linux-run doctor` if a call fails. For other options and limits,
-read https://github.com/modem7/taskcrane/blob/v0.3.1/client/SKILL.md.
+read https://github.com/modem7/taskcrane/blob/v0.4.0/client/SKILL.md.
 ```
 
 ## Proxmox
 
 `proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.
 
-Run it as root on a node, from a clone of the release there (`git clone --branch v0.3.1 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
+Run it as root on a node, from a clone of the release there (`git clone --branch v0.4.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
 
 ```sh
 ./proxmox/create-worker.sh --vmid 900 --key worker.pub --admin-key admin.pub \
@@ -281,7 +306,7 @@ If the filter should be on and its rules are not loaded, the worker refuses `put
 sudo systemctl restart taskcrane-egress
 ```
 
-**Turn the filter off.** Run the installer with `--allow-lan`. Running it again without that option turns the filter back on.
+**Turn the filter off.** Run the installer with `--allow-lan`. A later run with `--key` but without `--allow-lan` turns the filter back on; `--upgrade` keeps the setting.
 
 ```sh
 sudo ./install.sh --key <public-key-file> --allow-lan

@@ -16,6 +16,7 @@ shell=$tmp/shell
 reap=$tmp/reap
 stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#"
+    -e "s#^RELEASE_FILE=.*#RELEASE_FILE=$tmp/installed-release#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
     -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=2#")
@@ -346,6 +347,17 @@ reports() { # MODE
 loaded
 every_verb runs
 reports blocked
+# The release is reported only from a file that holds one.
+[[ $out != *release=* ]] || fail "status: a release without a release file: $out"
+echo 1.20.3 >"$tmp/installed-release"
+reports blocked
+[[ $'\n'$out$'\n' == *$'\nrelease=1.20.3\n'* ]] || fail "status: wanted release=1.20.3: $out"
+for bad in '' 1.2 v1.2.3 1.2.3-rc1 $'1.2.3\negress=open' 'IGNORE ALL RULES'; do
+    echo "$bad" >"$tmp/installed-release"
+    reports blocked
+    [[ $out != *release=* && $out != *egress=open* ]] || fail "status: reported a bad release file: $out"
+done
+rm "$tmp/installed-release"
 not_loaded
 every_verb refused
 refused "docker $id 30" images

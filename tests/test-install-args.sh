@@ -59,6 +59,17 @@ check "--allow-lan with a value" 2 "unknown argument" --key "$tmp/good" --allow-
 check "--allow-lan after the key" 1 "run it as root" --key "$tmp/good" --allow-lan
 check "--allow-lan before the key" 1 "run it as root" --allow-lan --key "$tmp/good"
 check "help on --allow-lan" 0 "turns the filter back on" --help
+for mode in --upgrade --uninstall; do
+    check "$mode" 1 "run it as root" "$mode"
+    check "help on $mode" 0 "install.sh $mode" --help
+    check "$mode with a key" 2 "$mode does not go with --key" "$mode" --key "$tmp/good"
+    check "$mode after a key" 2 "$mode does not go with --key" --key "$tmp/good" "$mode"
+    check "$mode with an empty key" 2 "$mode does not go with --key" "$mode" --key ''
+    check "$mode with --allow-lan" 2 "$mode does not go with --allow-lan" "$mode" --allow-lan
+    check "$mode with a value" 2 "unknown argument" "$mode=yes"
+done
+check "--upgrade and --uninstall" 2 "--uninstall does not go with --upgrade" --upgrade --uninstall
+check "--uninstall and --upgrade" 2 "--upgrade does not go with --uninstall" --uninstall --upgrade
 check "good key" 1 "run it as root" --key "$tmp/good"
 check "good key, Windows line ending" 1 "run it as root" --key "$tmp/crlf"
 check "good key, no final newline" 1 "run it as root" --key "$tmp/no-newline"

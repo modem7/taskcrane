@@ -53,6 +53,9 @@ ID_RE = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,199}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,252}$")
 
+# This release; the same as in pyproject.toml and install.sh.
+RELEASE = "0.4.0"
+RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 DEFAULT_IMAGE = "ubuntu:24.04"
 DEFAULT_TIMEOUT = 600
 MAX_JOB_SECONDS = 7200   # the worker clamps to this too
@@ -437,6 +440,8 @@ def parse_status(text: str) -> dict[str, str]:
             out[key] = value if value in STATUS_ENUMS[key] else "unexpected"
         elif key in STATUS_NUMBERS:
             out[key] = value if re.fullmatch(r"[0-9]{1,12}", value) else "unexpected"
+        elif key == "release":
+            out[key] = value if RELEASE_RE.fullmatch(value) else "unexpected"
     return out
 
 
@@ -457,6 +462,13 @@ def health_problems(st: dict[str, str]) -> list[tuple[str, str]]:
                               "worker refuses jobs; restart taskcrane-egress on it"))
     elif st.get("egress") == "unexpected":
         found.append(("FAIL", "egress is unexpected on the worker"))
+    # Absent on an older worker: nothing to compare with.
+    release = st.get("release")
+    if release == "unexpected":
+        found.append(("warn", "worker status has no usable release"))
+    elif release not in (None, RELEASE):
+        found.append(("warn", f"worker is release {release} and this client is "
+                              f"{RELEASE}: upgrade the older one"))
     try:
         free = int(st["disk_free_mb"])
         if free < LOW_DISK_MB:

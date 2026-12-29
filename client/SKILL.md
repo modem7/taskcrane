@@ -167,5 +167,6 @@ uv run --no-project --python 3.12 --with 'playwright==1.55.0' sh -c 'playwright 
 - On a current worker an expired `exec` is killed and removed by the worker (exit 124). If the worker itself does not answer, the container may keep running until `end` or the reaper removes it. Run `end`.
 - Never add to `project_images`, and never write or edit a config file, unless the user asks you to.
 - If a call fails or the host looks wrong, run `doctor` before anything else: it names the failing check. `doctor --line` is the quiet form for a SessionStart hook.
+- `doctor` warns when the worker and this client are different releases: tell the user to upgrade the older one.
 - If the task needs a tool that is not installed on this machine, do not install it silently: ask the user whether to install it here or run the task on the worker.
 - Do not use this to reach other machines, and do not edit the worker's own config; it accepts only the five verbs, `docker` and the read-only `status`.
