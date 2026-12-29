@@ -549,6 +549,8 @@ stop_jobs() {
         warn "could not stop Docker the normal way; its processes are killed instead"
     loginctl disable-linger worker
     systemctl stop "user@$uid.service"
+    # Before the kill, or cron could start something after it, with the filter gone.
+    rm -f /var/spool/cron/crontabs/worker
     for _ in $(seq 1 10); do
         found=$(worker_pids)
         [ -n "$found" ] || return 0

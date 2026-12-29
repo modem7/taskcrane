@@ -302,7 +302,7 @@ for file in /etc/subuid /etc/subgid; do
     [ "$(cat "$R$file")" = $'alice:100000:65536\n10011:400000:10' ] || fail "uninstall: $file: $(cat "$R$file")"
 done
 in_order "uninstall" "authorized_keys.d/worker" "systemctl try-reload-or-restart ssh.service" \
-    "as_worker" "loginctl disable-linger worker" "systemctl stop user@1001.service" "kill -KILL" \
+    "as_worker" "loginctl disable-linger worker" "systemctl stop user@1001.service" "cron/crontabs/worker" "kill -KILL" \
     "systemctl disable --now taskcrane-egress-watch.service" "systemctl disable --now taskcrane-egress.service" \
     "delete table inet taskcrane" "userdel -r worker" "groupdel worker" "99-taskcrane.conf" \
     "systemctl try-reload-or-restart ssh.service" "apparmor_parser -R" \
