@@ -2457,6 +2457,35 @@ def test_a_skipped_member_without_its_data_stops_get(tmp_path, name, selection, 
     assert list((tmp_path / "out").iterdir()) == []
 
 
+def sparse_member(form: str, name: str, size: int) -> bytes:
+    """A sparse member that claims `size` bytes and holds none."""
+    info = tarfile.TarInfo(name)
+    if form == "pax":
+        info.pax_headers = {"GNU.sparse.map": "0,0", "GNU.sparse.size": str(size)}
+        return info.tobuf(tarfile.PAX_FORMAT)
+    info.type = tarfile.GNUTYPE_SPARSE
+    head = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    head[483:495] = tarfile.itn(size, 12, tarfile.GNU_FORMAT)
+    head[148:156] = b"%06o\0 " % tarfile.calc_chksums(bytes(head))[0]
+    return bytes(head)
+
+
+@pytest.mark.parametrize("form", ["gnu", "pax"])
+@pytest.mark.parametrize("selection", [lr.Selection(), lr.Selection(baseline={})])
+def test_a_sparse_member_is_skipped_and_reported(tmp_path, capfd, form, selection):
+    """A few bytes of archive can claim any size, so none is written."""
+    dest = tmp_path / "out"
+    put_on_disk(dest, "big")
+    kept = (dest / "big").read_bytes()
+    # The plain member after it shows that reading carries on.
+    sent = sparse_member(form, "big", 2**20) + make_tar(("f", "x")).getvalue()
+    report = lr.Report()
+    assert lr.unpack(io.BytesIO(sent), dest, selection, report) == 1
+    assert (dest / "big").read_bytes() == kept
+    assert report.skipped == {"sparse": ["big"]} and report.fetched == ["f"]
+    assert "skipped 1 sparse" in capfd.readouterr().err
+
+
 def test_a_sparse_member_is_changed_without_being_hashed(tmp_path, monkeypatch):
     """Its claimed size is free, so hashing could go on for ever. Never extract this one."""
     info = tarfile.TarInfo("s")

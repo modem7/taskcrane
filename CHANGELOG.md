@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - `get` stops with an error on an archive that claims more than it holds, instead of running without end.
+- `get` skips sparse members of the archive and reports them, instead of writing a file of whatever size they claim. The worker's `tar` sends none.
 
 ## [0.5.0] - 2026-12-29
 

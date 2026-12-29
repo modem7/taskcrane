@@ -1015,7 +1015,9 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
            report: Report | None = None) -> int:
     """Extract a seekable tar stream under dest with the `data` filter: no absolute
     paths, no escapes, no special files. No symlink or hard link is ever made,
-    and none removes what is at its name. Nothing goes into a `.git`, and no `HEAD` is written nor anything beside one: without it
+    and none removes what is at its name. No sparse member is written: it may
+    claim any size without holding the bytes. Nothing goes into a `.git`, and
+    no `HEAD` is written nor anything beside one: without it
     git takes no folder for a repository, so no hook or config a job sends is
     ever run here. A member that is refused is skipped with a warning and
     changes nothing; a disk error or a broken stream stops with an error.
@@ -1040,6 +1042,7 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
     heads: list[str] = []
     held: list[str] = []
     links: list[str] = []
+    sparse: list[str] = []
     refused: list[str] = []
     clashing: list[str] = []
 
@@ -1061,6 +1064,9 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
                     matched = matched or not member.isdir()
                 if member.issym() or member.islnk():
                     links.append(member.name)
+                    continue
+                if member.issparse():
+                    sparse.append(member.name)
                     continue
                 if is_unsafe_name(member):
                     unsafe.append(member.name)
@@ -1115,7 +1121,7 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
         raise tarfile.ReadError(f"broken archive ({type(exc).__name__})") from None
     finally:
         reasons = {"unsafe": unsafe, "git": git, "head": heads, "beside_head": held,
-                   "link": links, "refused": refused, "clash": clashing}
+                   "link": links, "sparse": sparse, "refused": refused, "clash": clashing}
         report.skipped = {reason: [clean(n, 4096) for n in names]
                           for reason, names in reasons.items() if names}
         warn_skipped(unsafe, "skipped {} entries with an unsafe name")
@@ -1124,6 +1130,8 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
         warn_skipped(held, "skipped {} entries in or below a folder of --dest beside a HEAD")
         warn_skipped(links, "skipped {} links, which get never copies back (in the job, "
                             "tar them into a file or copy with cp -L)")
+        warn_skipped(sparse, "skipped {} sparse files, which get does not write (in the "
+                             "job, tar them into a file without --sparse)")
         warn_skipped(refused, "skipped {} entries that the data filter refuses (special "
                               "files, or names leading outside --dest)")
         warn_skipped(clashing, "skipped {} entries that clash with a file or folder "
