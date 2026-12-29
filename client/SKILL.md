@@ -57,7 +57,7 @@ For more than one job in a session, take the steps one by one:
 ID=$(python3 "$S" begin)                     # prints a session id
 python3 "$S" put "$ID" --src .               # tracked and untracked-not-ignored files, no secrets
 python3 "$S" exec "$ID" -- make test         # runs in `docker run --rm`, output streams back
-python3 "$S" get "$ID" --dest ./linux-out    # fetch the workdir (build output, logs)
+python3 "$S" get "$ID" --dest ../linux-out   # fetch the workdir (build output, logs)
 python3 "$S" end "$ID"                       # always: removes containers and workdir
 ```
 
@@ -71,7 +71,7 @@ python3 "$S" end "$ID"                       # always: removes containers and wo
 | Field | Value |
 |---|---|
 | `exit_code` | The call's exit code |
-| `stage` | `done` when that is 0, else the step that gave it: `config`, `begin`, `put`, `exec` (`docker` for that verb) or `get` |
+| `stage` | `done` when that is 0, else the step that gave it: `config`, `begin`, `put`, `exec` (`docker` for that verb) or `get`. For `docker`, a failed `end` can give exit 1: see `end_error` |
 | `error` | The client's own message, or null. At `exec` and `docker` a null does not say whether the command or the worker gave the code: read stderr |
 | `session` | The session id, or null |
 | `seconds` | How long the call took |

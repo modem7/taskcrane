@@ -275,7 +275,7 @@ Jobs have internet access but no local network access unless the worker's owner 
 If a job needs a local host, ask; do not work around the block. The worker is not a sandbox
 for untrusted code, and check what `get` brings back before running it.
 
-`exec` and `run` exit with the command's code; 124 means the time limit was hit (raise it with
+`exec` and `run` exit with the command's code (`run` gives `get`'s if only the fetch failed); 124 means the time limit was hit (raise it with
 `linux-run --timeout <seconds> exec ...`), and 255 can be ssh or the command.
 Run `linux-run doctor` if a call fails. For other options and limits,
 read https://github.com/modem7/taskcrane/blob/v0.5.0/client/SKILL.md.
