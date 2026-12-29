@@ -784,19 +784,17 @@ def install_skill(dest: str | None, force: bool) -> int:
     target = Path(dest) if dest else Path.home() / ".claude" / "skills" / "linux-run"
     here = Path(__file__).resolve().parent
     files = {name: (here / name).read_bytes() for name in ("linux_run.py", "SKILL.md")}
-    changed = [n for n, data in files.items()
-               if os.path.lexists(target / n)
-               and not ((target / n).is_file() and (target / n).read_bytes() == data)]
+    stale = [n for n, data in files.items()
+             if not ((target / n).is_file() and (target / n).read_bytes() == data)]
+    changed = [n for n in stale if os.path.lexists(target / n)]
     if changed and not force:
         raise Failure(f"{', '.join(changed)} in {target} differ from this version; "
                       "run again with --force to replace them")
     target.mkdir(parents=True, exist_ok=True)
-    for name, data in files.items():
+    for name in stale:
         path = target / name
-        if path.is_file() and path.read_bytes() == data:
-            continue
         path.unlink(missing_ok=True)  # replace a link, never write through it
-        path.write_bytes(data)
+        path.write_bytes(files[name])
     print(f"skill installed in {target}", file=sys.stderr)
     return 0
 

@@ -1191,6 +1191,20 @@ def test_install_skill_keeps_changed_files_without_force(tmp_path, capfd):
     assert (tmp_path / "SKILL.md").read_bytes() == (SCRIPT.parent / "SKILL.md").read_bytes()
 
 
+def test_install_skill_replaces_a_link_and_keeps_its_target(tmp_path, capfd):
+    mine = tmp_path / "mine.md"
+    mine.write_text("mine")
+    dest = tmp_path / "skill"
+    dest.mkdir()
+    try:
+        (dest / "SKILL.md").symlink_to(mine)
+    except OSError:
+        pytest.skip("no right to create links here")
+    assert run(capfd, "install-skill", "--dest", str(dest), "--force")[0] == 0
+    assert not (dest / "SKILL.md").is_symlink()
+    assert mine.read_text() == "mine"
+
+
 def test_install_skill_default_folder(tmp_path, monkeypatch, capfd):
     monkeypatch.setattr(lr.Path, "home", classmethod(lambda cls: tmp_path))
     assert run(capfd, "install-skill")[0] == 0

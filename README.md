@@ -16,7 +16,7 @@ This is an early release. Install it only on a machine or VM used for nothing el
 
 ## How it works
 
-On your PC, your agent runs `client/linux_run.py`, which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
+On your PC, your agent runs the client (`client/linux_run.py`), which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
 
 ![Architecture. On your PC, a coding agent runs linux_run.py, which holds the SSH key and calls taskcrane-shell on the worker. The shell manages one work folder per session and drives rootless Docker, which starts throwaway job containers that mount that folder. Their traffic passes the taskcrane-egress filter: the internet is allowed, the local network is dropped unless you allow it. The worker holds no secrets and no model credentials.](docs/architecture.svg)
 
@@ -25,7 +25,7 @@ On your PC, your agent runs `client/linux_run.py`, which talks to the worker ove
 ## What you need
 
 - **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image and all build cache). On Proxmox, [a script makes the VM](#proxmox).
-- **A PC:** Python 3 (3.10.12, 3.11.4, 3.12 or later, so that results can be copied back), [uv](https://docs.astral.sh/uv/getting-started/installation/) or [pipx](https://pipx.pypa.io/) to install the client, Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git astral-sh.uv` installs Git and uv; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
+- **A PC:** Python 3 (3.10.12, 3.11.4, 3.12 or later, so that results can be copied back), [uv](https://docs.astral.sh/uv/getting-started/installation/) or [pipx](https://pipx.pypa.io/) to install the client, Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git astral-sh.uv Python.Python.3.13` installs all three; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
 
 ## Quick start (Windows)
 
@@ -73,7 +73,7 @@ Host taskcrane
 Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed25519 AAAA..."
 ```
 
-**4. Install the client and run a job.** With pipx, use `pipx install` with the same address.
+**4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```powershell
 uv tool install git+https://github.com/modem7/taskcrane@v0.3.0
@@ -110,7 +110,7 @@ linux-run install-skill
 
 [`client/SKILL.md`](client/SKILL.md) lists every command and option. For other agents, see [Other agents](#other-agents).
 
-After you upgrade the client (`uv tool install --force` with the new tag), run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
+After you upgrade the client (`uv tool install --force` or `pipx install --force`, with the new tag), run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
 
 ## Quick start (Linux)
 
@@ -144,7 +144,7 @@ EOT
 echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 ```
 
-**4. Install the client and run a job.** With pipx, use `pipx install` with the same address.
+**4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```sh
 uv tool install git+https://github.com/modem7/taskcrane@v0.3.0
@@ -243,7 +243,7 @@ If other parts of your network use public IPv4 addresses and sit behind a router
 
 The filter is controlled on the worker, as root. A client or a job cannot change it.
 
-If the filter should be on and its rules are not loaded, the worker refuses `put`, `exec` and `docker`. `linux_run.py doctor` shows the state: `egress=blocked` (on), `egress=open` (turned off) or `egress=down` (refusing).
+If the filter should be on and its rules are not loaded, the worker refuses `put`, `exec` and `docker`. `linux-run doctor` shows the state: `egress=blocked` (on), `egress=open` (turned off) or `egress=down` (refusing).
 
 **Allow single addresses.** Add them to `/etc/taskcrane/egress-allow`, one IP address or CIDR range per line (`#` starts a comment). A line that is not valid is ignored, with a message in the journal. Then load the list:
 
