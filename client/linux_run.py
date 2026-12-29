@@ -1049,7 +1049,8 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
             for member in tar:
                 # A negative size leads back; Python before the fix for
                 # CVE-2025-8194 would then read the same members for ever.
-                if member.offset <= offset:
+                # One that leads into earlier data would pass for the end.
+                if member.offset <= offset or member.size < 0:
                     raise tarfile.ReadError("the archive leads back into itself")
                 offset = member.offset
                 if member.name in (".", "./"):
@@ -1109,6 +1110,9 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
                 count += 1
                 if not member.isdir():
                     report.fetched.append(written_name(parts))
+    except (MemoryError, OverflowError, IndexError, RecursionError) as exc:
+        # tarfile lets these out of a header that lies about itself.
+        raise tarfile.ReadError(f"broken archive ({type(exc).__name__})") from None
     finally:
         reasons = {"unsafe": unsafe, "git": git, "head": heads, "beside_head": held,
                    "link": links, "refused": refused, "clash": clashing}

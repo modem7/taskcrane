@@ -2865,3 +2865,22 @@ def test_docker_second_ctrl_c_during_end_warns(worker, monkeypatch, tmp_path, ca
             lr.main(argv)
         err = capfd.readouterr().err
     assert f"linux-run: end failed: KeyboardInterrupt; run `end {SID}` by hand" in err
+
+
+def tar_header(name: str, size: int, kind: bytes = tarfile.REGTYPE) -> bytes:
+    info = tarfile.TarInfo(name)
+    info.size, info.type = size, kind
+    return info.tobuf(format=tarfile.GNU_FORMAT)
+
+
+@pytest.mark.parametrize("data", [
+    tar_header("long", 2**62, tarfile.GNUTYPE_LONGNAME),
+    tar_header("long", 2**70, tarfile.GNUTYPE_LONGNAME),
+    tar_header("long", 0, tarfile.GNUTYPE_LONGNAME) * 1500,
+    tar_header("ok", 0) + tar_header("HEAD", -1024) + tar_header("later", 0),
+], ids=["huge header", "beyond huge header", "chained headers", "negative size"])
+def test_a_header_that_lies_is_a_read_error(tmp_path, data):
+    # A real file: only there does reading a huge size fail as it does in `get`.
+    (tmp_path / "sent.tar").write_bytes(data + bytes(1024))
+    with (tmp_path / "sent.tar").open("rb") as stream, pytest.raises(tarfile.ReadError):
+        lr.unpack(stream, tmp_path / "out")
