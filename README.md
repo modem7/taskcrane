@@ -106,13 +106,13 @@ linux-run end $id
 
 **5. Give it to Claude Code.** Install it as a plugin or with `install-skill`, not both: with both, Claude Code lists the skill twice.
 
-The plugin carries the skill and its own copy of the client, and needs Claude Code 2.1.275 or later:
+The plugin carries the skill and its own copy of the client, so Claude Code does not need the `linux-run` command from step 4, only Python 3.12 or later. Installing it this way needs Claude Code 2.1.292 or later:
 
 ```powershell
 claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.6.0"
 ```
 
-The skill is `taskcrane:linux-run`. If you ran `install-skill` before, delete `~/.claude/skills/linux-run`. To upgrade, remove the marketplace (this uninstalls the plugin too), then install with the new tag:
+The skill is `taskcrane:linux-run`. If you ran `install-skill` before, delete `~/.claude/skills/linux-run`. To upgrade, remove the marketplace (this uninstalls the plugin too), then install with the new tag. If you also have the `linux-run` command, upgrade it too:
 
 ```powershell
 claude plugin marketplace remove taskcrane
