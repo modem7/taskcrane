@@ -138,7 +138,7 @@ timeout = 1800
 - A session sees its own work: `docker ps` and `docker images` list only its containers and the images it built, `docker logs` reads only its containers, and it cannot run another live session's image or build over its name. This is not secrecy between sessions.
 - While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit 124; `put` waits at most 2 minutes). `exec` and `put` can overlap, and `docker ps`, `images` and `logs` never wait. Exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work.
 - `put` and `exec` pull an image with no tag or `:latest` each time, and use the worker's copy if the pull fails. Other tags and digests are pulled only when missing.
-- The client needs Python 3.12 or later on this machine.
+- The client needs Python 3.12 or later: the `python3` that runs this script too, whichever way the client was installed.
 
 ## Browser tests
 
