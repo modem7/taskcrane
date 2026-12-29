@@ -10,7 +10,8 @@ worker keeps no state:
   put ID [--src DIR]         send a directory in (tar over ssh); .env* files and
                              .ssh folders only with --include-secrets
   [--image I] exec ID ...    run a script or command in a throwaway container
-  get ID --dest DIR          bring the session's workdir back
+  get ID --dest DIR          bring the session's workdir back; --only PATTERN and
+                             --changed pick files (also in run and docker)
   end ID                     remove the session's containers, images and workdir
   run [--src D] [--dest D] [-f FILE] [-- CMD]
                              begin, put, exec, get (with --dest), end
@@ -36,6 +37,8 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fnmatch
+import hashlib
 import io
 import json
 import ntpath
@@ -44,6 +47,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -337,6 +341,13 @@ def safe_program_search() -> None:
         d for d in folders if ntpath.splitdrive(d)[0] and ntpath.isabs(d))
 
 
+class Selection(NamedTuple):
+    """Which files `get` writes: all of them by default."""
+    only: tuple[str, ...] = ()  # patterns
+    # What `--changed` compares with: the SHA-256 of each file sent, by name, or a folder.
+    baseline: dict[str, bytes] | Path | None = None
+
+
 class StaticVm:
     """One long-lived worker VM reached through an ssh alias."""
 
@@ -360,8 +371,8 @@ class StaticVm:
         return sid
 
     def put(self, sid: str, image: str, src: Path, timeout: int,
-            include_secrets: bool = False) -> int:
-        data = pack(src, include_secrets)
+            include_secrets: bool = False, hashes: dict[str, bytes] | None = None) -> int:
+        data = pack(src, include_secrets, hashes)
         proc = subprocess.run(self._argv("put", sid, image), input=data,
                               capture_output=True, timeout=timeout)
         if proc.returncode != 0:
@@ -396,14 +407,15 @@ class StaticVm:
                 f"run `end {sid}` to remove what it left", 124)
         return proc.returncode
 
-    def get(self, sid: str, dest: Path, timeout: int) -> int:
+    def get(self, sid: str, dest: Path, timeout: int,
+            selection: Selection = Selection()) -> int:
         with tempfile.TemporaryFile() as spool:
             proc = subprocess.run(self._argv("get", sid), stdout=spool,
                                   stderr=subprocess.PIPE, timeout=timeout)
             if proc.returncode != 0:
                 raise Failure(f"get failed: {worker_error(proc.stderr)}", proc.returncode)
             spool.seek(0)
-            return unpack(spool, dest)
+            return unpack(spool, dest, selection)
 
     def end(self, sid: str) -> None:
         proc = subprocess.run(self._argv("end", sid), capture_output=True,
@@ -757,9 +769,29 @@ def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
     return [p for p in files if p not in skip]
 
 
-def pack(src: Path, include_secrets: bool = False) -> bytes:
+def check_src(src: Path) -> Path:
     if not src.is_dir():
         raise Failure(f"--src {src} is not a directory")
+    return src
+
+
+class HashingReader:
+    """A file that hashes what is read from it."""
+
+    def __init__(self, handle):
+        self.handle = handle
+        self.hash = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.handle.read(size)
+        self.hash.update(data)
+        return data
+
+
+def pack(src: Path, include_secrets: bool = False,
+         hashes: dict[str, bytes] | None = None) -> bytes:
+    """A tar of the files to send; `hashes` receives the SHA-256 of each."""
+    check_src(src)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for path in project_files(src, include_secrets):
@@ -770,7 +802,11 @@ def pack(src: Path, include_secrets: bool = False) -> bytes:
                     info.mode = 0o755 if head.read(2) == b"#!" else 0o644
             info.uname = info.gname = ""
             with path.open("rb") as handle:
-                tar.addfile(info, handle)
+                reader = HashingReader(handle)
+                tar.addfile(info, reader)
+            if hashes is not None:  # a hard link carries no bytes of its own
+                hashes[info.name] = (hashes[info.linkname] if info.islnk()
+                                     else reader.hash.digest())
     return buf.getvalue()
 
 
@@ -898,19 +934,56 @@ def warn_skipped(names: list[str], what: str) -> None:
               file=sys.stderr)
 
 
-def unpack(stream, dest: Path) -> int:
+def matches_only(parts: list[str], patterns: tuple[str, ...]) -> bool:
+    """Does a pattern match the path or a folder above it?"""
+    # A deeper name is refused anyway; the limit keeps a hostile one cheap.
+    paths = ["/".join(parts)] + ["/".join(parts[:i])
+                                 for i in range(1, min(len(parts), MAX_DEPTH))]
+    return any(fnmatch.fnmatchcase(path, p.removeprefix("./").removesuffix("/"))
+               for p in patterns for path in paths)
+
+
+def is_unchanged(tar: tarfile.TarFile, member: tarfile.TarInfo,
+                 baseline: dict[str, bytes] | Path) -> bool:
+    """Has this regular member the bytes that baseline has for its name?"""
+    parts = path_parts(member.name)
+    if isinstance(baseline, Path):
+        path = baseline.joinpath(*parts)
+        try:
+            there = os.lstat(path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(there.st_mode) or there.st_size != member.size:
+            return False
+        with path.open("rb") as f:
+            want = hashlib.file_digest(f, "sha256").digest()
+    else:
+        want = baseline.get("/".join(parts))
+        if want is None:
+            return False
+    with tar.extractfile(member) as f:
+        return hashlib.file_digest(f, "sha256").digest() == want
+
+
+def unpack(stream, dest: Path, selection: Selection = Selection()) -> int:
     """Extract a tar stream under dest with the `data` filter: no absolute
     paths, no escapes, no special files. No symlink or hard link is ever made,
     and none removes what is at its name. Nothing goes into a `.git`, and no `HEAD` is written nor anything beside one: without it
     git takes no folder for a repository, so no hook or config a job sends is
     ever run here. A member that is refused is skipped with a warning and
-    changes nothing; a disk error or a broken stream stops with an error."""
+    changes nothing; a disk error or a broken stream stops with an error.
+    A selection only leaves more out: `--only` before the checks here, `--changed`
+    after them, so that no local file is read for a member they refuse. With
+    either, folders arrive only as parents of files."""
     # Checked first: a local file is removed before its new content is written.
     if not hasattr(tarfile, "data_filter"):
         raise Failure("this Python cannot unpack safely (tarfile has no data filter); "
                       "use 3.12 or later")
     dest.mkdir(parents=True, exist_ok=True)
     root = os.path.realpath(dest)
+    only, baseline = selection
+    matched = False
+    offset = -1
     count = 0
     unsafe: list[str] = []
     git: list[str] = []
@@ -921,10 +994,20 @@ def unpack(stream, dest: Path) -> int:
     clashing: list[str] = []
 
     try:
-        with tarfile.open(fileobj=stream, mode="r|") as tar:
+        # Comparing reads a member twice, so it needs a stream that can seek.
+        with tarfile.open(fileobj=stream, mode="r|" if baseline is None else "r:") as tar:
             for member in tar:
+                # A negative size leads back; Python before the fix for
+                # CVE-2025-8194 would then read the same members for ever.
+                if member.offset <= offset:
+                    raise tarfile.ReadError("the archive leads back into itself")
+                offset = member.offset
                 if member.name in (".", "./"):
                     continue
+                if only:
+                    if not matches_only(path_parts(member.name), only):
+                        continue
+                    matched = matched or not member.isdir()
                 if member.issym() or member.islnk():
                     links.append(member.name)
                     continue
@@ -951,8 +1034,17 @@ def unpack(stream, dest: Path) -> int:
                 if beside_head(path, root):
                     held.append(member.name)
                     continue
+                inside = any(folders_up(os.path.dirname(path), root))
+                if (only or baseline is not None) and member.isdir():
+                    continue
+                if baseline is not None and member.isreg():
+                    if not inside:  # the data filter would refuse it, but only below
+                        refused.append(member.name)
+                        continue
+                    if is_unchanged(tar, member, baseline):
+                        continue
                 # Never write through a link or a shared file at the name.
-                if replaces and any(folders_up(os.path.dirname(path), root)):
+                if replaces and inside:
                     os.unlink(path)
                 try:
                     tar.extract(member, path=dest, filter="data")
@@ -971,10 +1063,14 @@ def unpack(stream, dest: Path) -> int:
                               "files, or names leading outside --dest)")
         warn_skipped(clashing, "skipped {} entries that clash with a file or folder "
                                "already in --dest")
+    if only and not matched:
+        print("linux-run: warning: --only matched no file", file=sys.stderr)
     return count
 
 
 def read_script(args: argparse.Namespace) -> bytes:
+    if args.file and args.command:
+        raise Failure("give a command after `--` or -f FILE, not both")
     if args.file:
         body = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
         return body.replace(b"\r\n", b"\n")  # CRLF would break sh on the worker
@@ -1042,6 +1138,23 @@ def check_docker_args(argv: list[str]) -> list[str]:
     return argv
 
 
+def selection_from(args: argparse.Namespace) -> Selection:
+    """What `run`, `get` or `docker` is to write, or why the options cannot be
+    used. For a throwaway session the baseline is empty: `put` fills it."""
+    only = tuple(args.only or ())
+    if (only or args.changed) and args.verb != "get" and not args.dest:
+        raise Failure("--only and --changed need --dest")
+    if getattr(args, "id", None) is None:
+        return Selection(only, {} if args.changed else None)
+    if not args.changed:
+        if args.src is not None:
+            raise Failure("--src needs --changed")
+        return Selection(only)
+    if not args.src:
+        raise Failure("--changed needs --src here: the folder to compare with")
+    return Selection(only, check_src(Path(args.src)))
+
+
 def run_docker(backend, args: argparse.Namespace) -> int:
     """begin, put, docker, optional get, end: one throwaway docker run.
 
@@ -1051,22 +1164,24 @@ def run_docker(backend, args: argparse.Namespace) -> int:
     argv = check_docker_args(args.command)
     if args.id is not None:
         sid = check_id(args.id)
-        if args.src is not None:
+        if args.src is not None and not args.changed:
             raise Failure("--src cannot be used with --id; send files with `put`")
         if args.include_secrets:
             raise Failure("--include-secrets cannot be used with --id; give it to `put`")
+        selection = selection_from(args)
         code = backend.docker(sid, argv, args.timeout)
         if args.dest:
-            backend.get(sid, Path(args.dest), args.timeout)
+            backend.get(sid, Path(args.dest), args.timeout, selection)
         return code
+    selection = selection_from(args)
     image = need_image(args)
     sid = backend.begin()
     try:
         backend.put(sid, image, Path(args.src or "."),
-                    args.timeout, args.include_secrets)
+                    args.timeout, args.include_secrets, selection.baseline)
         code = backend.docker(sid, argv, args.timeout)
         if args.dest:
-            backend.get(sid, Path(args.dest), args.timeout)
+            backend.get(sid, Path(args.dest), args.timeout, selection)
         return code
     finally:
         try:
@@ -1092,17 +1207,18 @@ def run_job(backend, args: argparse.Namespace) -> int:
 
 def run_steps(backend, args: argparse.Namespace) -> int:
     """begin, put, exec, optional get, end: one throwaway session."""
-    if args.file and args.command:
-        raise Failure("give a command after `--` or -f FILE, not both")
+    selection = selection_from(args)
+    src = check_src(Path(args.src))
     image = need_image(args)
     script = read_script(args)
     sid = backend.begin()
     try:
-        backend.put(sid, image, Path(args.src), args.timeout, args.include_secrets)
+        backend.put(sid, image, src, args.timeout, args.include_secrets,
+                    selection.baseline)
         code = backend.exec(sid, image, script, args.timeout)
         if args.dest:
             try:
-                backend.get(sid, Path(args.dest), args.timeout)
+                backend.get(sid, Path(args.dest), args.timeout, selection)
             except Failure as exc:
                 print(f"linux-run: {exc}", file=sys.stderr)
                 return code or exc.code
@@ -1115,6 +1231,8 @@ def run_steps(backend, args: argparse.Namespace) -> int:
             backend.end(sid)
         except BaseException as exc:  # a second Ctrl-C too: the exit code stands
             why = exc if isinstance(exc, Failure) else f"end failed: {type(exc).__name__}"
+            if isinstance(exc, OSError):  # a timeout's text would hold the ssh command
+                why = f"{why}: {exc}"
             print(f"linux-run: {why}; run `end {sid}` by hand", file=sys.stderr)
 
 
@@ -1147,6 +1265,15 @@ def install_skill(dest: str | None, force: bool) -> int:
     return 0
 
 
+def add_selection(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--only", action="append", metavar="PATTERN",
+                   help="write only files whose path, or a folder above them, matches "
+                        "(repeatable; `*` also matches `/`)")
+    s.add_argument("--changed", action="store_true",
+                   help="write only files that are new or differ from those sent, or, in an "
+                        "open session, from those under --src")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="linux-run", description=__doc__.split("\n\n")[0],
@@ -1176,18 +1303,23 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("get", help="fetch the session workdir")
     s.add_argument("id")
     s.add_argument("--dest", required=True, help="local directory to extract into")
+    s.add_argument("--src", help="with --changed: the directory to compare with")
+    add_selection(s)
     s = sub.add_parser("end", help="remove the session, its containers and images")
     s.add_argument("id")
     s = sub.add_parser("run", help="begin, put, exec, get and end in one call")
     s.add_argument("--src", default=".", help="directory to send (default .)")
     s.add_argument("--dest", help="fetch the workdir here afterwards")
+    add_selection(s)
     s.add_argument("--include-secrets", action="store_true", help=secrets_help)
     s.add_argument("-f", "--file", help="shell script to run (`-` for stdin)")
     s = sub.add_parser("docker", help="run `docker ARGS` on the worker")
     s.add_argument("--id", help="use this session and leave it open (default: a throwaway one)")
-    s.add_argument("--src", help="directory to send (default .; not with --id)")
+    s.add_argument("--src", help="directory to send (default .); with --id, only "
+                                "the one that --changed compares with")
     s.add_argument("--include-secrets", action="store_true", help=secrets_help)
     s.add_argument("--dest", help="fetch the workdir here afterwards")
+    add_selection(s)
     s = sub.add_parser("doctor", help="check the setup and the worker's health")
     s.add_argument("--line", action="store_true",
                    help="silent when healthy, else one line; 5 s budget")
@@ -1247,12 +1379,10 @@ def main(argv: list[str] | None = None) -> int:
                                args.include_secrets)
             print(f"sent {size} bytes", file=sys.stderr)
         elif args.verb == "exec":
-            if args.file and args.command:
-                raise Failure("give a command after `--` or -f FILE, not both")
             return backend.exec(sid, need_image(args),
                                 read_script(args), args.timeout)
         elif args.verb == "get":
-            count = backend.get(sid, Path(args.dest), args.timeout)
+            count = backend.get(sid, Path(args.dest), args.timeout, selection_from(args))
             print(f"extracted {count} entries to {args.dest}", file=sys.stderr)
         elif args.verb == "end":
             backend.end(sid)

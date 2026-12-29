@@ -9,6 +9,7 @@ Runs on Windows and Linux: no shell, docker or real ssh is used. The fake
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import io
 import json
 import os
@@ -2047,6 +2048,7 @@ def test_run_reports_a_local_get_error(worker, monkeypatch, tmp_path, capfd, rc,
     ([], ["-f", "job.sh", "--", "true"], "not both"),
     (["--image", "Bad Image"], ["--", "true"], "bad image name"),
     ([], ["-f", "missing.sh"], "missing.sh"),
+    ([], ["--src", "missing", "--", "true"], "--src missing is not a directory"),
 ])
 def test_run_refuses_before_begin(worker, capfd, opts, argv, msg):
     code, _, err = run(capfd, *opts, "run", *argv)
@@ -2115,3 +2117,309 @@ def test_run_second_ctrl_c_during_end_warns(worker, monkeypatch, tmp_path, capfd
     monkeypatch.setattr(lr.StaticVm, "end", raising(KeyboardInterrupt()))
     code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
     assert code == 130 and f"run `end {SID}` by hand" in err and "linux-run: interrupted" in err
+
+
+@pytest.mark.parametrize("error,shown", [
+    (OSError("gone"), "end failed: OSError: gone;"),
+    (subprocess.TimeoutExpired(["ssh", "secret-host"], 120), "end failed: TimeoutExpired;"),
+])
+def test_run_says_why_end_failed(worker, monkeypatch, tmp_path, capfd, error, shown):
+    monkeypatch.setattr(lr.StaticVm, "end", raising(error))
+    err = run(capfd, "run", "--src", str(tmp_path), "--", "true")[2]
+    assert shown in err and "secret-host" not in err
+
+
+# --- --only and --changed ---------------------------------------------------------
+
+def sha(text: str) -> bytes:
+    return hashlib.sha256(text.encode()).digest()
+
+
+@pytest.mark.parametrize("patterns,taken", [
+    (["dist"], ["dist/app.bin", "dist/sub/x.log"]),
+    (["./dist"], ["dist/app.bin", "dist/sub/x.log"]),
+    (["dist/"], ["dist/app.bin", "dist/sub/x.log"]),
+    (["*.log"], ["a.log", "dist/sub/x.log"]),
+    (["dist/*.log"], ["dist/sub/x.log"]),
+    (["d?st/sub"], ["dist/sub/x.log"]),
+    (["DIST"], []),
+    (["app.bin"], []),
+    (["a.log", "Dist2"], ["Dist2/y", "a.log"]),
+])
+def test_only_takes_what_matches(tmp_path, capfd, patterns, taken):
+    names = ["a.log", "dist/app.bin", "dist/sub/x.log", "Dist2/y"]
+    dest = tmp_path / "out"
+    sent = make_tar(*[("./" + n, "x") for n in names])
+    assert lr.unpack(sent, dest, lr.Selection(only=tuple(patterns))) == len(taken)
+    assert files_in(dest) == sorted(taken)
+    assert ("--only matched no file" in capfd.readouterr().err) == (not taken)
+
+
+def test_only_matching_just_a_folder_warns_and_makes_none(tmp_path, capfd):
+    dest = tmp_path / "out"
+    assert lr.unpack(typed_tar(("empty", D), ("f", F)), dest, lr.Selection(only=("empty",))) == 0
+    assert list(dest.iterdir()) == []
+    assert "--only matched no file" in capfd.readouterr().err
+
+
+def test_warnings_cover_only_matched_names(tmp_path, capfd):
+    sent = make_tar(("HEAD", "x"), (".git/config", "x"), ("l", ("sym", "f")), ("C:x", "x"),
+                    ("dist/HEAD", "x"), ("dist/f", "x"))
+    assert lr.unpack(sent, tmp_path / "out", lr.Selection(only=("dist",))) == 1
+    err = capfd.readouterr().err
+    assert err.count("warning") == 1 and "skipped 1 entries named HEAD" in err
+
+
+def test_a_name_with_very_many_parts_is_matched_quickly(tmp_path):
+    began = time.monotonic()
+    assert lr.unpack(make_tar(("d/" * 100_000 + "f", "x")), tmp_path / "out",
+                     lr.Selection(only=("nothing",))) == 0
+    assert time.monotonic() - began < 5
+
+
+@pytest.fixture(params=["sent", "src"])
+def baseline(request, tmp_path):
+    """The same three files as hashes of what was sent, and as a folder."""
+    files = {"same": "s", "sub/same": "t", "edited": "old", "resized": "old"}
+    if request.param == "sent":
+        return {name: sha(text) for name, text in files.items()}
+    src = tmp_path / "src"
+    for name, text in files.items():
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text(text)
+    return src
+
+
+def test_changed_takes_new_and_different_files(tmp_path, baseline):
+    dest = tmp_path / "out"
+    put_on_disk(dest, "same", "edited")
+    sent = make_tar(("./same", "s"), ("sub/same", "t"), ("edited", "new"), ("resized", "longer"),
+                    ("fresh", "f"))
+    assert lr.unpack(sent, dest, lr.Selection(baseline=baseline)) == 3
+    assert files_in(dest) == ["edited", "fresh", "resized", "same"]
+    assert (dest / "same").read_text() == "mine"  # not selected: neither removed nor written
+    assert (dest / "edited").read_text() == "new"
+
+
+def test_changed_ignores_a_change_of_mode_and_folders(tmp_path, baseline):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("same")
+        info.mode, info.size = 0o755, 1
+        tar.addfile(info, io.BytesIO(b"s"))
+        info = tarfile.TarInfo("folder")
+        info.type = D
+        tar.addfile(info)
+    buf.seek(0)
+    dest = tmp_path / "out"
+    assert lr.unpack(buf, dest, lr.Selection(baseline=baseline)) == 0
+    assert list(dest.iterdir()) == []
+
+
+def test_only_and_changed_must_both_pass(tmp_path, baseline):
+    dest = tmp_path / "out"
+    sent = make_tar(("same", "s"), ("sub/same", "t"), ("sub/new", "n"), ("fresh", "f"))
+    assert lr.unpack(sent, dest, lr.Selection(("sub",), baseline)) == 1
+    assert files_in(dest) == ["sub/new"]
+
+
+@pytest.mark.parametrize("there", ["folder", "link", "file as parent"])
+def test_what_is_no_regular_file_under_src_is_different(tmp_path, there):
+    src = tmp_path / "src"
+    put_on_disk(src, "real")
+    name = "a"
+    if there == "folder":
+        (src / "a").mkdir()
+    elif there == "link":
+        (src / "a").symlink_to("real")
+    else:
+        name = "real/a"
+    dest = tmp_path / "out"
+    assert lr.unpack(make_tar((name, "mine")), dest, lr.Selection(baseline=src)) == 1
+    assert (dest / name).read_text() == "mine"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no FIFO on Windows")
+def test_a_fifo_under_src_is_different_and_never_opened(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    os.mkfifo(src / "a")
+    assert lr.unpack(make_tar(("a", "")), tmp_path / "out", lr.Selection(baseline=src)) == 1
+
+
+def test_changed_into_src_itself_writes_only_what_differs(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    put_on_disk(src, "same", "edited", "sub/same", "not/in/archive")
+    removed, unlink = [], os.unlink
+    monkeypatch.setattr(lr.os, "unlink", lambda p, *a, **k: (removed.append(p), unlink(p, *a, **k)))
+    before = (src / "same").stat().st_mtime_ns
+    sent = make_tar(("same", "mine"), ("edited", "new!"), ("sub/same", "mine"), ("fresh", "f"))
+    assert lr.unpack(sent, src, lr.Selection(baseline=src)) == 2
+    assert [Path(p).name for p in removed] == ["edited"]
+    assert files_in(src) == ["edited", "fresh", "not/in/archive", "same", "sub/same"]
+    assert (src / "edited").read_text() == "new!"
+    assert (src / "same").stat().st_mtime_ns == before
+
+
+def test_pack_hashes_what_it_sends_hard_links_too(tmp_path):
+    src = tmp_path / "proj"
+    put_on_disk(src, "a", "sub/c")
+    os.link(src / "a", src / "b")
+    hashes: dict[str, bytes] = {}
+    data = lr.pack(src, hashes=hashes)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        assert [m.name for m in tar if m.islnk()] == ["b"]
+    assert hashes == dict.fromkeys(["a", "b", "sub/c"], sha("mine"))
+    # The worker may send either name as the file.
+    assert lr.unpack(make_tar(("b", "mine"), ("a", ("hard", "b"))), tmp_path / "out",
+                     lr.Selection(baseline=hashes)) == 0
+
+
+@pytest.mark.parametrize("name", ["same", "other"])
+def test_changed_on_a_truncated_archive_raises(tmp_path, name):
+    text = "x" * 100_000
+    data = make_tar((name, text)).getvalue()[:50_000]
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "same").write_text(text)
+    for base in ({"same": sha(text)}, src):
+        with pytest.raises(tarfile.TarError):
+            lr.unpack(io.BytesIO(data), tmp_path / "out", lr.Selection(baseline=base))
+
+
+def test_an_archive_that_leads_back_into_itself_stops(tmp_path, monkeypatch):
+    """A negative size: an older Python reads the same header for ever (CVE-2025-8194)."""
+    monkeypatch.setattr(tarfile.TarInfo, "_block", lambda self, n: -(-n // 512) * 512)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        tar.addfile(tarfile.TarInfo("a"))
+        info = tarfile.TarInfo("loop")
+        info.type, info.size = D, 0
+        tar.addfile(info)
+        info.type, info.size = F, -512
+        buf.write(info.tobuf(tarfile.GNU_FORMAT))
+        buf.write(b"\0" * 10240)
+    buf.seek(0)
+    began = time.monotonic()
+
+    class Bounded(dict):
+        def get(self, *args):
+            assert time.monotonic() - began < 5, "looping"
+            return sha("")
+
+    with pytest.raises(tarfile.TarError):
+        lr.unpack(buf, tmp_path / "out", lr.Selection(baseline=Bounded()))
+
+
+REFUSED = [
+    ("HEAD", "named HEAD"), ("sub/head", "named HEAD"), (".git/config", "into .git"),
+    ("../up", "unsafe name"), ("C:x", "unsafe name"), ("p/f", "data filter refuses"),
+    ("p/new", "data filter refuses"), ("bare/config", "beside a HEAD"), ("full", "clash"),
+]
+
+
+@pytest.mark.parametrize("option", ["only", "sent", "src", "only and src"])
+@pytest.mark.parametrize("name,why", REFUSED)
+def test_selection_refuses_the_same_and_opens_nothing(
+        tmp_path, monkeypatch, capfd, option, name, why):
+    dest, src = tmp_path / "out", tmp_path / "src"
+    put_on_disk(tmp_path / "elsewhere", "f")
+    put_on_disk(dest, "bare/HEAD", "full/f")
+    (dest / "p").symlink_to(os.path.join("..", "elsewhere"), target_is_directory=True)
+    put_on_disk(src, "ok")
+    if name != "C:x" or os.name != "nt":
+        put_on_disk(src, name)  # the same bytes: "unchanged" must not hide the refusal
+    selection = {"only": lr.Selection(("*",)), "sent": lr.Selection((), {name: sha("mine")}),
+                 "src": lr.Selection((), src), "only and src": lr.Selection(("*",), src)}[option]
+    opened, real = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name),
+                                                            real(self, *a, **k))[1])
+    before = files_in(dest)
+    lr.unpack(make_tar((name, "mine"), ("ok", "mine")), dest, selection)
+    monkeypatch.undo()
+    assert files_in(dest) == sorted(before + (["ok"] if option in ("only", "sent") else []))
+    assert files_in(tmp_path / "elsewhere") == ["f"]
+    assert opened == (["ok"] if "src" in option else [])
+    err = capfd.readouterr().err
+    assert err.count("warning: skipped 1 ") == 1 and why in err
+
+
+@pytest.mark.parametrize("option", ["only", "sent", "src"])
+@pytest.mark.parametrize("kind", ["sym", "hard", "fifo"])
+def test_selection_refuses_links_and_special_files(tmp_path, capfd, option, kind):
+    dest, src = tmp_path / "out", tmp_path / "src"
+    put_on_disk(dest, "l")
+    put_on_disk(src, "l")
+    selection = {"only": lr.Selection(("l",)), "sent": lr.Selection((), {}),
+                 "src": lr.Selection((), src)}[option]
+    sent = (typed_tar(("l", tarfile.FIFOTYPE)) if kind == "fifo"
+            else make_tar(("l", (kind, "x"))))
+    assert lr.unpack(sent, dest, selection) == 0
+    assert (dest / "l").read_text() == "mine" and not (dest / "l").is_symlink()
+    err = capfd.readouterr().err
+    assert "skipped 1 " in err and "matched no file" not in err
+
+
+def test_changed_still_replaces_a_link_that_leads_out(tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    (tmp_path / "victim").write_text("mine")
+    (dest / "a").symlink_to(os.path.join("..", "victim"))
+    assert lr.unpack(make_tar(("a", "new")), dest, lr.Selection(baseline={})) == 1
+    assert not (dest / "a").is_symlink() and (dest / "a").read_text() == "new"
+    assert (tmp_path / "victim").read_text() == "mine"
+
+
+@pytest.mark.parametrize("argv,msg", [
+    (["run", "--only", "x", "--", "true"], "need --dest"),
+    (["run", "--changed", "--", "true"], "need --dest"),
+    (["docker", "--only", "x", "--", "images"], "need --dest"),
+    (["docker", "--changed", "--", "images"], "need --dest"),
+    (["docker", "--id", SID, "--only", "x", "--", "images"], "need --dest"),
+    (["get", SID, "--dest", "o", "--changed"], "--changed needs --src"),
+    (["get", SID, "--dest", "o", "--changed", "--src", ""], "--changed needs --src"),
+    (["get", SID, "--dest", "o", "--src", "."], "--src needs --changed"),
+    (["get", SID, "--dest", "o", "--changed", "--src", "missing"], "is not a directory"),
+    (["docker", "--id", SID, "--dest", "o", "--changed", "--", "images"], "--changed needs --src"),
+    (["docker", "--id", SID, "--dest", "o", "--changed", "--src", "missing", "--", "images"],
+     "is not a directory"),
+    (["docker", "--id", SID, "--dest", "o", "--only", "x", "--src", ".", "--", "images"],
+     "--src cannot be used with --id"),
+])
+def test_bad_selection_never_reaches_ssh(worker, isolated_config, capfd, argv, msg):
+    code, _, err = run(capfd, *argv)
+    assert code == 2 and msg in err
+    assert calls(worker) == [] and list(isolated_config.iterdir()) == []
+
+
+@pytest.mark.parametrize("verb,command", [("run", "true"), ("docker", "images")])
+def test_changed_fetches_only_what_the_job_wrote(
+        worker, monkeypatch, tmp_path, capfd, verb, command):
+    src, dest = tmp_path / "proj", tmp_path / "out"
+    put_on_disk(src, "same", "sub/edited")
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "sub/edited dist/app.bin notes.log")
+    base = [verb, "--src", str(src), "--dest", str(dest), "--changed"]
+    assert run(capfd, *base, "--only", "dist", "--only", "sub", "--", command)[0] == 0
+    assert files_in(dest) == ["dist/app.bin", "sub/edited"]
+    assert run(capfd, *base, "--", command)[0] == 0
+    assert files_in(dest) == ["dist/app.bin", "notes.log", "sub/edited"]
+
+
+def test_run_only_with_no_match_keeps_the_exit_code(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    code, _, err = run(capfd, "run", "--dest", str(tmp_path / "out"), "--only", "x", "--", "true")
+    assert code == 3 and "--only matched no file" in err
+
+
+def test_changed_in_an_open_session_compares_with_src(worker, monkeypatch, tmp_path, capfd):
+    src = tmp_path / "proj"
+    put_on_disk(src, "same", "edited")
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "new")
+    run(capfd, "begin")
+    run(capfd, "put", SID, "--src", str(src))
+    (src / "edited").write_text("since put")
+    opts = ["--src", str(src), "--changed"]
+    assert run(capfd, "docker", "--id", SID, "--dest", str(tmp_path / "a"), *opts, "--", "images")[0] == 0
+    assert run(capfd, "get", SID, "--dest", str(tmp_path / "b"), *opts)[0] == 0
+    assert files_in(tmp_path / "a") == files_in(tmp_path / "b") == ["edited", "new"]
+    assert verbs(worker) == ["begin", "put", "docker", "get", "get"]
