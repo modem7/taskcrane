@@ -2423,3 +2423,67 @@ def test_changed_in_an_open_session_compares_with_src(worker, monkeypatch, tmp_p
     assert run(capfd, "get", SID, "--dest", str(tmp_path / "b"), *opts)[0] == 0
     assert files_in(tmp_path / "a") == files_in(tmp_path / "b") == ["edited", "new"]
     assert verbs(worker) == ["begin", "put", "docker", "get", "get"]
+
+
+# --- archives that claim more than they hold ----------------------------------------
+
+class Watched:
+    """A stream whose reader fails, instead of hanging the tests, when it goes on too long."""
+
+    def __init__(self, handle):
+        self.handle, self.end = handle, time.monotonic() + 5
+
+    def read(self, *args):
+        assert time.monotonic() < self.end, "still reading"
+        return self.handle.read(*args)
+
+    def __getattr__(self, name):
+        return getattr(self.handle, name)
+
+
+@pytest.mark.parametrize("name,selection", [
+    ("f", lr.Selection(only=("zz",))),
+    ("f", lr.Selection(only=("zz",), baseline={})),
+    ("HEAD", lr.Selection()),
+])
+@pytest.mark.parametrize("size", [2**20, 2**62, 2**70])
+def test_a_skipped_member_without_its_data_stops_get(tmp_path, name, selection, size):
+    info = tarfile.TarInfo(name)
+    info.size = size
+    (tmp_path / "a.tar").write_bytes(info.tobuf(tarfile.GNU_FORMAT))
+    with (tmp_path / "a.tar").open("rb") as stream:  # as the real one: a file
+        with pytest.raises((tarfile.TarError, OSError, ValueError)):  # what `main` reports
+            lr.unpack(Watched(stream), tmp_path / "out", selection)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_sparse_member_is_changed_without_being_hashed(tmp_path, monkeypatch):
+    """Its claimed size is free, so hashing could go on for ever. Never extract this one."""
+    info = tarfile.TarInfo("s")
+    info.type = tarfile.GNUTYPE_SPARSE
+    head = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    head[483:495] = tarfile.itn(2**62, 12, tarfile.GNU_FORMAT)
+    head[148:156] = b"%06o\0 " % tarfile.calc_chksums(bytes(head))[0]
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", raising(AssertionError("read")))
+    put_on_disk(tmp_path / "src", "s")
+    with tarfile.open(fileobj=io.BytesIO(bytes(head) + b"\0" * 1024), mode="r:") as tar:
+        member = tar.next()
+        assert member.isreg() and member.size == 2**62
+        assert not lr.is_unchanged(tar, member, {"s": sha("")})
+        member.size = 4  # as the file under --src
+        assert not lr.is_unchanged(tar, member, tmp_path / "src")
+
+
+@pytest.mark.parametrize("leads", ["out", "inside"])
+def test_a_linked_folder_under_src_is_followed_only_inside_it(tmp_path, monkeypatch, leads):
+    src = tmp_path / "src"
+    target = src / "real" if leads == "inside" else tmp_path / "src-other"
+    src.mkdir()
+    put_on_disk(target, "f")
+    folder_link(src / "d", target)
+    opened, real = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name),
+                                                            real(self, *a, **k))[1])
+    taken = lr.unpack(make_tar(("d/f", "mine")), tmp_path / "out", lr.Selection(baseline=src))
+    monkeypatch.undo()
+    assert (taken, opened) == ((1, []) if leads == "out" else (0, ["f"]))

@@ -946,6 +946,8 @@ def matches_only(parts: list[str], patterns: tuple[str, ...]) -> bool:
 def is_unchanged(tar: tarfile.TarFile, member: tarfile.TarInfo,
                  baseline: dict[str, bytes] | Path) -> bool:
     """Has this regular member the bytes that baseline has for its name?"""
+    if member.issparse():  # it may claim any size without holding the bytes
+        return False
     parts = path_parts(member.name)
     if isinstance(baseline, Path):
         path = baseline.joinpath(*parts)
@@ -954,6 +956,10 @@ def is_unchanged(tar: tarfile.TarFile, member: tarfile.TarInfo,
         except OSError:
             return False
         if not stat.S_ISREG(there.st_mode) or there.st_size != member.size:
+            return False
+        # A linked folder may lead out of --src: nothing there is read.
+        folder, root = os.path.dirname(path), os.path.realpath(baseline)
+        if on_other_drive(folder, root) or not any(folders_up(folder, root)):
             return False
         with path.open("rb") as f:
             want = hashlib.file_digest(f, "sha256").digest()
@@ -966,15 +972,16 @@ def is_unchanged(tar: tarfile.TarFile, member: tarfile.TarInfo,
 
 
 def unpack(stream, dest: Path, selection: Selection = Selection()) -> int:
-    """Extract a tar stream under dest with the `data` filter: no absolute
+    """Extract a seekable tar stream under dest with the `data` filter: no absolute
     paths, no escapes, no special files. No symlink or hard link is ever made,
     and none removes what is at its name. Nothing goes into a `.git`, and no `HEAD` is written nor anything beside one: without it
     git takes no folder for a repository, so no hook or config a job sends is
     ever run here. A member that is refused is skipped with a warning and
     changes nothing; a disk error or a broken stream stops with an error.
-    A selection only leaves more out: `--only` before the checks here, `--changed`
-    after them, so that no local file is read for a member they refuse. With
-    either, folders arrive only as parents of files."""
+    A selection never gets a member past a check: the result is that of the same
+    archive without the members it leaves out. `--only` comes before the checks,
+    `--changed` after them, so that no local file is read for a member they refuse.
+    With either, folders arrive only as parents of files."""
     # Checked first: a local file is removed before its new content is written.
     if not hasattr(tarfile, "data_filter"):
         raise Failure("this Python cannot unpack safely (tarfile has no data filter); "
@@ -994,8 +1001,8 @@ def unpack(stream, dest: Path, selection: Selection = Selection()) -> int:
     clashing: list[str] = []
 
     try:
-        # Comparing reads a member twice, so it needs a stream that can seek.
-        with tarfile.open(fileobj=stream, mode="r|" if baseline is None else "r:") as tar:
+        # Not "r|": it reads on for ever to skip a size that the archive does not hold.
+        with tarfile.open(fileobj=stream, mode="r:") as tar:
             for member in tar:
                 # A negative size leads back; Python before the fix for
                 # CVE-2025-8194 would then read the same members for ever.
