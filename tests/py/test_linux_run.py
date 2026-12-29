@@ -503,7 +503,9 @@ def test_the_plugin_holds_the_skill_and_the_client():
     (entry,) = market["plugins"]
     plugin = root / entry["source"]
     manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["name"] == entry["name"]
+    # The README's install command and the skill's name are built from these.
+    assert market["name"] == entry["name"] == manifest["name"] == "taskcrane"
+    assert "\nname: linux-run\n" in (plugin / "SKILL.md").read_text(encoding="utf-8")
     # The plugin is the folder install-skill copies from, so there is one copy of each file.
     assert (plugin / "SKILL.md").is_file() and (plugin / "linux_run.py").samefile(SCRIPT)
     assert not (plugin / "skills").exists()  # a skills/ folder would replace the root SKILL.md
