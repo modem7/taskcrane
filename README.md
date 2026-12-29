@@ -14,6 +14,8 @@ Your coding agent sends a project to a Linux machine you own, runs a command the
 
 This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it. It can [upgrade and uninstall](#upgrade-and-uninstall) a worker, though not in v0.3.1 or earlier.
 
+**To install it,** follow the quick start for [Windows](#quick-start-windows) or [Linux](#quick-start-linux). If you prefer a step-by-step page, [gitmanual.com has one](https://gitmanual.com/modem7/taskcrane). It is a third-party site that uses AI to write its pages from this README, so it can be out of date: where the two differ, follow this README.
+
 ## How it works
 
 On your PC, your agent runs the client (`client/linux_run.py`), which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
