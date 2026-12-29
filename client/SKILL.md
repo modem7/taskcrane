@@ -1,6 +1,6 @@
 ---
 name: linux-run
-description: Use when a task needs Linux-only software (a Linux build, a package or tool that is not on this machine, a Docker image, a test suite that needs Linux) and this machine has no Linux of its own. Sends the project to a stateless worker over ssh, runs the command in a throwaway container and brings the output back. Also use when the user asks what linux-run can do or what its options are. Needs LINUX_RUN_HOST set.
+description: Use when a task needs Linux-only software (a Linux build, a package or tool that is not on this machine, a Docker image, a test suite that needs Linux) and this machine has no Linux of its own. Sends the project to a stateless worker over ssh, runs the command in a throwaway container and brings the output back. Also use when the user asks what linux-run can do or what its options are. Needs a worker, named by LINUX_RUN_HOST or in linux-run's config file.
 ---
 
 # linux-run
@@ -12,7 +12,7 @@ Run Linux-only work on a disposable worker. The agent, its memory and its settin
 - The command needs Linux (a package, a toolchain, a service, a Docker image) and the local OS cannot run it.
 - Not for work that runs locally, and never for anything that needs secrets: the worker has none and gets none. Never put a token or password in a script or file you send.
 
-If `LINUX_RUN_HOST` is not set, say so and stop; do not guess a host. If the user names another Linux host to test on, use that instead.
+If no worker is configured (`--host`, `LINUX_RUN_HOST` or `host` in the user's [config file](#config-file)), say so and stop; do not guess a host. If the user names another Linux host to test on, use that instead.
 
 ## When the user asks what you can do
 
@@ -71,9 +71,9 @@ On Windows use `py -3` in place of `python3`.
 
 | Option | Default | Effect |
 |---|---|---|
-| `--host` | `$LINUX_RUN_HOST` | Worker ssh alias |
-| `--image` | `$LINUX_RUN_IMAGE`, else `ubuntu:24.04` | Image for `put` and `exec`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
-| `--timeout` | `$LINUX_RUN_TIMEOUT`, else 600 | Seconds for `put`, `exec`, `docker` and `get`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
+| `--host` | `$LINUX_RUN_HOST`, else the user file | Worker ssh alias |
+| `--image` | `$LINUX_RUN_IMAGE`, else a config file, else `ubuntu:24.04` | Image for `put` and `exec`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
+| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for `put`, `exec`, `docker` and `get`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
 | `--include-secrets` | off | Option of `put` and `docker`, given after the verb: also send `.env*` files and `.ssh` folders. Not with `docker --id` |
 | `docker --src DIR --dest DIR --id ID` | `.`, none, none | Options of the `docker` verb, given after it. `--id` uses a session you `put` to and does not end it; not with `--src`. `--image` only picks the image that unpacks the project (needs `tar`) |
 | `--backend` | `$LINUX_RUN_BACKEND`, else `static-vm` | Only `static-vm` exists |
@@ -101,6 +101,36 @@ No link is created, and a link in the job removes nothing in `--dest`. To bring 
 A file replaces a file, or a link to a file, already at its name instead of writing through it. A link to a folder is not replaced: `get` skips that file and warns.
 
 `exec` exits with the command's exit code; ssh's own failure is also 255, so a 255 can be either. `get` has no size limit and `put` holds the archive in memory: keep projects and outputs small. Outside a git tree `put` sends every file except `.git` (and the files above) and warns. In a git tree that `git` cannot list (no `git`, or a broken or untrusted repository) it sends nothing and says why. The workdir is `/work` in the container and is the only thing it can see.
+
+## Config file
+
+Optional INI files, so that the variables need not be set. Each value comes from the first place that has it: command-line option, environment variable, project file, user file, built-in default. An empty value counts as unset. `doctor` shows each value and where it came from.
+
+| File | Where | Keys |
+|---|---|---|
+| User | `~/.config/linux-run/config.ini` (`$XDG_CONFIG_HOME` is honoured); on Windows `%APPDATA%\linux-run\config.ini` | `host`, `image`, `timeout`, `project_images` |
+| Project | `.linux-run.ini`, searched from the current folder up to the Git root (outside Git, the current folder only) | `image`, `timeout` |
+
+```ini
+# user file
+[linux-run]
+host = taskcrane
+image = ghcr.io/modem7/tooling-linux-worker:0.3.0
+project_images = python:3.12 ghcr.io/your-name/*
+```
+
+```ini
+# .linux-run.ini in a project
+[linux-run]
+image = python:3.12
+timeout = 1800
+```
+
+- A project file's `image` is used only if `project_images` in the user file names it; the list is empty by default. Otherwise `put`, `exec` and `docker` without `--id` stop and say what to add. Nothing falls back to another image.
+- `project_images` takes exact names, or a prefix ending in `*`, separated by commas or spaces (indented lines may continue it). The `*` is a plain prefix match, so end a pattern in `/*`: `ghcr.io/me*` also allows `ghcr.io/me-evil/a`, and `python:*` also allows the registry `python:5000`. A bare `*` allows every image and must be the only entry.
+- `host` and `project_images` in a project file are ignored with a warning. A project `timeout` over 7200 is lowered to 7200.
+- Put comments on their own lines, starting with `#` or `;`. A comment after a value becomes part of it, and `#` or `;` in `project_images` is an error.
+- A broken file (not valid INI or UTF-8, no `[linux-run]` header, a bad `timeout`, a line over 1024 characters, over 64 KiB) stops every command that reads it, `end` included, and names the file. Fix or remove a broken project file, or run `end` from outside the project.
 
 ## Limits and sessions
 
@@ -135,6 +165,7 @@ uv run --no-project --python 3.12 --with 'playwright==1.55.0' sh -c 'playwright 
 - Each `exec` is a fresh container and runs with no capabilities, so `apt-get install` does not work (downloads succeed, then `dpkg` fails on packages that need `chown`). Do not try to install system packages in a job: use an image that already has the tools, and add a missing one to that image. A tool with a plain binary or user-space installer (for example `uv` or `pip` into a venv) can still be installed in the same script. The workdir carries over between calls.
 - A job has internet access. By default the worker blocks it from the local network and from the worker's own addresses, and `docker run -p` may publish only on loopback (`-p 127.0.0.1:8080:80`). Only the worker's owner can change this, on the worker; nothing you send can. If a job needs a LAN host, say so and ask; do not work around it. `doctor` shows `egress=blocked` or `egress=open` (filter off, so jobs reach the local network). `egress=down` means the filter should be loaded and is not: `put`, `exec` and `docker` refuse until the owner restarts `taskcrane-egress`. An older worker reports no `egress` and may not filter at all. The worker has no secrets. Treat the worker as untrusted for output you bring back: read `get` results before running anything from them.
 - On a current worker an expired `exec` is killed and removed by the worker (exit 124). If the worker itself does not answer, the container may keep running until `end` or the reaper removes it. Run `end`.
-- If a call fails or `LINUX_RUN_HOST` looks wrong, run `doctor` before anything else: it names the failing check. `doctor --line` is the quiet form for a SessionStart hook.
+- Never add to `project_images`, and never write or edit a config file, unless the user asks you to.
+- If a call fails or the host looks wrong, run `doctor` before anything else: it names the failing check. `doctor --line` is the quiet form for a SessionStart hook.
 - If the task needs a tool that is not installed on this machine, do not install it silently: ask the user whether to install it here or run the task on the worker.
 - Do not use this to reach other machines, and do not edit the worker's own config; it accepts only the five verbs, `docker` and the read-only `status`.

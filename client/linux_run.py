@@ -21,8 +21,9 @@ keeps no state:
   install-skill [--dest D]   copy this client and SKILL.md into a skill folder;
                              --force replaces files that differ
 
-The worker is an ssh alias (`--host` or LINUX_RUN_HOST) whose key is bound to a
-forced command that accepts only these verbs: `begin`, `put ID IMAGE`,
+The worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's config
+file) whose key is bound to a forced command that accepts only these verbs: `begin`,
+`put ID IMAGE`,
 `exec ID IMAGE [SECONDS]`, `docker ID SECONDS`, `get ID`, `end ID`, and the
 read-only `status`. Only the `static-vm` backend exists.
 
@@ -132,9 +133,14 @@ def need_image(args: argparse.Namespace) -> str:
     return check_image(args.image, args.image_file)
 
 
+def user_config_name() -> str:
+    return show_path(user_config_path() or "your user config file")
+
+
 def check_host(value: str | None, file: str | None = None) -> str:
     if not value:
-        raise Failure("no worker: pass --host or set LINUX_RUN_HOST")
+        raise Failure("no worker: pass --host, set LINUX_RUN_HOST or set host in "
+                      + user_config_name())
     if not HOST_RE.match(value):
         raise Failure(bad_in_file("host", file) if file else f"bad host {value!r}")
     return value
@@ -300,7 +306,7 @@ def resolve_settings(args: argparse.Namespace,
             args.image_refusal = (
                 f"project file {show_path(project)} asks for image {clean(image, 200)}, which is "
                 f"not allowed; if you trust it, add it to project_images under "
-                f"[{CONFIG_SECTION}] in {show_path(user or 'your user config file')}, or pass --image")
+                f"[{CONFIG_SECTION}] in {user_config_name()}, or pass --image")
         if args.image_refusal:
             settings["image"] = Setting(None, source)
     value, source = settings["timeout"]
@@ -502,8 +508,27 @@ def run_doctor(args: argparse.Namespace,
     def add(state: str, name: str, detail: str = "") -> None:
         rows.append((state, name, detail))
 
+    # Paths and values are cleaned: a console may not be able to print them.
+    for key, (value, source) in args.settings.items():
+        if key == "image":
+            try:
+                need_image(args)
+            except Failure as exc:
+                add("FAIL", "config", clean(str(exc), 1000))
+                continue
+        if key == "host":
+            if not value:
+                add("ok", "config", "host (not set)")
+                continue
+            if not HOST_RE.match(value):
+                value = "(invalid)"  # it may be file contents; the host row says why
+        add("ok", "config", clean(f"{key} {value} ({show_path(source)})", 1000))
+    for warning in args.warnings:
+        add("warn", "config", clean(warning, 1000))
+
     if not host:
-        add("FAIL", "host", "LINUX_RUN_HOST is not set (pass --host)")
+        add("FAIL", "host", clean(f"LINUX_RUN_HOST is not set and {user_config_name()} "
+                                  "names no host (pass --host)", 1000))
         return rows
     if not HOST_RE.match(host):
         add("FAIL", "host",
@@ -597,9 +622,28 @@ def run_doctor(args: argparse.Namespace,
     return rows
 
 
+def print_row(state: str, name: str, detail: str) -> None:
+    print(f"{state:<4}  {name:<16} {detail}".rstrip())
+
+
+def print_line(args: argparse.Namespace, text: str) -> None:
+    print(hook_json(text) if args.json else text)
+
+
+def doctor_without_config(args: argparse.Namespace, why: str) -> int:
+    """`doctor` when the settings cannot be read, so nothing else can be checked."""
+    why = clean(why, 1000)
+    if args.line:
+        print_line(args, f"linux-run config: {why}")
+    else:
+        print_row("FAIL", "config", why)
+    return 1
+
+
 def doctor(args: argparse.Namespace) -> int:
     rows = run_doctor(args, LINE_BUDGET if args.line else None)
-    bad = [r for r in rows if r[0] != "ok"]
+    # Failures first, so that a warning cannot hide one from `--line`.
+    bad = sorted((r for r in rows if r[0] != "ok"), key=lambda r: r[0] != "FAIL")
     if args.line:
         if bad:
             state, name, detail = bad[0]
@@ -607,12 +651,12 @@ def doctor(args: argparse.Namespace) -> int:
             if args.host_file and not HOST_RE.match(host):
                 host = "(from config)"
             # A config path may be long; the other messages keep the usual limit.
-            limit = 1000 if args.host_file or args.image_file else 120
-            text = f"linux-run worker {clean(host, 60)}: {clean(detail, limit)}"
-            print(hook_json(text) if args.json else text)
+            long = name == "config" or not args.host or args.host_file or args.image_file
+            limit = 1000 if long else 120
+            print_line(args, f"linux-run worker {clean(host, 60)}: {clean(detail, limit)}")
         return 0 if not any(r[0] == "FAIL" for r in rows) else 1
-    for state, name, detail in rows:
-        print(f"{state:<4}  {name:<16} {detail}".rstrip())
+    for row in rows:
+        print_row(*row)
     return 1 if any(r[0] == "FAIL" for r in rows) else 0
 
 
@@ -1022,16 +1066,21 @@ def install_skill(dest: str | None, force: bool) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="linux-run", description=__doc__.split("\n\n")[0])
+    p = argparse.ArgumentParser(
+        prog="linux-run", description=__doc__.split("\n\n")[0],
+        epilog="Config files: ~/.config/linux-run/config.ini (%APPDATA%\\linux-run\\config.ini "
+               "on Windows) for you, .linux-run.ini for a project (image and timeout only).")
     # No defaults here: resolve_settings fills what is not given.
     p.add_argument("--host",
-                   help="worker ssh alias (default: $LINUX_RUN_HOST)")
+                   help="worker ssh alias (default: $LINUX_RUN_HOST, else the user config file)")
     p.add_argument("--backend", default=os.environ.get("LINUX_RUN_BACKEND", "static-vm"),
                    help="backend name (default: static-vm)")
     p.add_argument("--image",
-                   help=f"container image (default: $LINUX_RUN_IMAGE or {DEFAULT_IMAGE})")
+                   help="container image (default: $LINUX_RUN_IMAGE, else a config file, "
+                        f"else {DEFAULT_IMAGE})")
     p.add_argument("--timeout", type=_seconds,
-                   help=f"seconds for put, exec, docker and get (default {DEFAULT_TIMEOUT})")
+                   help="seconds for put, exec, docker and get (default: $LINUX_RUN_TIMEOUT, "
+                        f"else a config file, else {DEFAULT_TIMEOUT})")
     sub = p.add_subparsers(dest="verb", required=True)
     sub.add_parser("begin", help="allocate a session and print its id")
     s = sub.add_parser("put", help="send a directory into the session")
@@ -1074,19 +1123,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.verb == "install-skill":  # reads no config
             return install_skill(args.dest, args.force)
-        settings, warnings = resolve_settings(args, Path.cwd())
-        for warning in warnings:
-            print(f"linux-run: warning: {warning}", file=sys.stderr)
-        args.host, args.image, args.timeout = (
-            settings[key].value for key in ("host", "image", "timeout"))
+        try:
+            args.settings, args.warnings = resolve_settings(args, Path.cwd())
+            args.host, args.image, args.timeout = (
+                args.settings[key].value for key in ("host", "image", "timeout"))
+            if args.timeout < 1:
+                raise Failure("--timeout must be at least 1")
+        except Failure as exc:
+            if args.verb != "doctor":
+                raise
+            return doctor_without_config(args, str(exc))
         # The config file a value came from, so that it is never echoed.
         args.host_file, args.image_file = (
             None if src in ("option", "default") or src.startswith("$") else src
-            for src in (settings["host"].source, settings["image"].source))
-        if args.timeout < 1:
-            raise Failure("--timeout must be at least 1")
+            for src in (args.settings["host"].source, args.settings["image"].source))
         if args.verb == "doctor":
-            return doctor(args)
+            return doctor(args)  # it shows the warnings as rows
+        for warning in args.warnings:
+            print(f"linux-run: warning: {warning}", file=sys.stderr)
         backend = make_backend(args.backend, args.host, args.host_file)
         if args.verb == "docker":
             return run_docker(backend, args)

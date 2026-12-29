@@ -55,7 +55,7 @@ cat /etc/ssh/ssh_host_ed25519_key.pub
 
 The last command prints the worker's host key. You need it in the next step.
 
-**3. Tell your PC about the worker.** Put your worker's address and the host key from step 2 into these two commands, then run them. They add to your SSH config and `known_hosts`:
+**3. Tell your PC about the worker.** Put your worker's address and the host key from step 2 into these two commands, then run them. They add to your SSH config and `known_hosts`. If your SSH config already has a `Host *` block, its settings override these, so move the new `Host taskcrane` block above it.
 
 ```powershell
 Add-Content -Encoding ascii "$HOME\.ssh\config" @'
@@ -129,7 +129,7 @@ scp ~/.ssh/taskcrane.pub <user>@<worker-address>:
 
 Then run the `sh` commands of [step 2 above](#quick-start-windows) on the worker, and keep the host key they print.
 
-**3. Tell your PC about the worker.** Put in your worker's address and host key:
+**3. Tell your PC about the worker.** Put in your worker's address and host key. If your SSH config already has a `Host *` block, its settings override these, so move the new `Host taskcrane` block above it.
 
 ```sh
 cat >>~/.ssh/config <<'EOT'
@@ -173,6 +173,34 @@ To keep the two variables, add the `export` lines to your shell profile.
 ```sh
 linux-run install-skill
 ```
+
+## Config file
+
+Instead of the two variables, you can keep the settings in a file:
+
+```ini
+[linux-run]
+host = taskcrane
+image = ghcr.io/modem7/tooling-linux-worker:0.3.0
+```
+
+On Windows it is `%APPDATA%\linux-run\config.ini`:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\linux-run"
+notepad "$env:APPDATA\linux-run\config.ini"
+```
+
+On Linux it is `~/.config/linux-run/config.ini` (`$XDG_CONFIG_HOME` is honoured):
+
+```sh
+mkdir -p ~/.config/linux-run
+nano ~/.config/linux-run/config.ini
+```
+
+A project can have its own `.linux-run.ini`, with `image` and `timeout` only, found from the current folder up to the Git root. Its image is used only if `project_images` in your own file names it, for example `project_images = python:3.12 ghcr.io/your-name/*`. A `*` matches any ending, so end such a pattern in `/*`.
+
+An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command in that project, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
 
 ## Other agents
 

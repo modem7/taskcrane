@@ -385,7 +385,7 @@ def test_doctor_healthy(worker, pinned, capfd):
     code, out, _ = run(capfd, "doctor")
     assert code == 0
     states = [ln.split()[0] for ln in out.splitlines()]
-    assert states == ["ok"] * 5
+    assert states == ["ok"] * 8  # three of them are the config rows
     assert "firstboot=done" in out and "worker@host-a" in out
     assert [c["words"][0] for c in calls(worker)] == ["status"]  # no session made
 
@@ -503,8 +503,11 @@ def test_doctor_no_host(worker, monkeypatch, capfd):
     monkeypatch.delenv("LINUX_RUN_HOST")
     code, out, _ = run(capfd, "doctor")
     assert code == 1 and "LINUX_RUN_HOST is not set" in out and calls(worker) == []
+    assert str(lr.user_config_path()) in out
     code, out, _ = run(capfd, "doctor", "--line")
-    assert code == 1 and "LINUX_RUN_HOST" in out
+    assert code == 1 and "LINUX_RUN_HOST" in out and str(lr.user_config_path()) in out
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and "LINUX_RUN_HOST" in err and str(lr.user_config_path()) in err
 
 
 def test_doctor_unpinned_host_key_stops_before_connecting(worker, monkeypatch, capfd):
@@ -1739,3 +1742,81 @@ def test_doctor_prints_a_path_the_console_cannot_encode(
     out = raw.getvalue().decode("cp1252")
     assert code == 1 and "??" in out
     assert ("or pass --image" if bad == "image" else "bad value for host in ") in out
+
+
+def test_doctor_shows_each_value_and_its_source(
+        worker, pinned, isolated_config, monkeypatch, capfd):
+    def config_rows(*argv):
+        code, out, err = run(capfd, *argv, "doctor")
+        assert (code, err) == (0, ""), out
+        return out.splitlines()[:3]
+
+    row = "ok    config           ".__add__
+    assert config_rows() == [row("host host-a ($LINUX_RUN_HOST)"),
+                             row("image ubuntu:24.04 (default)"),
+                             row("timeout 600 (default)")]
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user = user_file("host = host-b", "image = debian:12")
+    project = project_file(isolated_config.resolve(), "timeout = 33")
+    assert config_rows() == [row(f"host host-b ({user})"),
+                             row(f"image debian:12 ({user})"),
+                             row(f"timeout 33 ({project})")]
+    assert config_rows("--image", "img:1")[1] == row("image img:1 (option)")
+
+
+def test_doctor_shows_config_warnings_as_rows(worker, pinned, isolated_config, capfd):
+    path = project_file(isolated_config.resolve(), "host = s3cret")
+    warning = f"{path}: host cannot be set in a project file; ignored"
+    code, out, err = run(capfd, "doctor")
+    assert (code, err) == (0, "") and f"warn  config           {warning}\n" in out
+    code, out, err = run(capfd, "doctor", "--line")
+    assert (code, err) == (0, "") and out == f"linux-run worker host-a: {warning}\n"
+
+
+def test_doctor_line_names_a_failure_before_a_warning(
+        worker, pinned, isolated_config, monkeypatch, capfd):
+    project_file(isolated_config, "host = h")
+    monkeypatch.setenv("FAKE_STATUS", "firstboot=done\ndocker=down\ndisk_free_mb=9000\n")
+    code, out, _ = run(capfd, "doctor", "--line")
+    assert code == 1 and "docker is down" in out
+
+
+@pytest.mark.parametrize("form", [[], ["--line"], ["--line", "--json"]])
+@pytest.mark.parametrize("where", ["user", "project"])
+def test_doctor_reports_a_broken_file(worker, isolated_config, capfd, where, form):
+    path = (user_file("timeout = s3cret") if where == "user"
+            else project_file(isolated_config.resolve(), "timeout = s3cret"))
+    message = f"broken config file {path}: timeout must be a whole number of at least 1"
+    code, out, err = run(capfd, "doctor", *form)
+    assert (code, err) == (1, "") and out.count("\n") == 1 and "s3cret" not in out
+    if not form:
+        assert out == f"FAIL  config           {message}\n"
+    elif form == ["--line"]:
+        assert out == f"linux-run config: {message}\n"
+    else:
+        assert json.loads(out)["systemMessage"] == f"linux-run config: {message}"
+    assert calls(worker) == []
+
+
+def test_doctor_reports_a_refused_image(worker, pinned, isolated_config, capfd):
+    path = project_file(isolated_config.resolve(), "image = evil:1", "host = h")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 1 and f"FAIL  config           {refusal(path, 'evil:1')}\n" in out
+    assert "image evil:1" not in out.replace(refusal(path, "evil:1"), "")
+    code, out, _ = run(capfd, "doctor", "--line")  # not hidden by the host warning
+    assert code == 1 and out == f"linux-run worker host-a: {refusal(path, 'evil:1')}\n"
+
+
+def test_doctor_line_silent_with_config_only(worker, pinned, monkeypatch, capfd):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user_file("host = host-b", "image = debian:12", "timeout = 90")
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+def test_help_names_the_config_files(capsys):
+    with pytest.raises(SystemExit):
+        lr.build_parser().parse_args(["--help"])
+    out = capsys.readouterr().out
+    for name in ("~/.config/linux-run/config.ini", "%APPDATA%\\linux-run\\config.ini",
+                 ".linux-run.ini"):
+        assert name in out
