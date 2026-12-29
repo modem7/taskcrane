@@ -21,6 +21,8 @@ worker keeps no state:
                              `docker ARGS` in a session you already `put` to;
                              nothing is ended, so a built image stays until `end`
   doctor [--line [--json]]   check the setup and the worker's health
+  --json                     on run, get and docker: one JSON object on stdout,
+                             the job's output on stderr
   install-skill [--dest D]   copy this client and SKILL.md into a skill folder;
                              --force replaces files that differ
 
@@ -348,6 +350,33 @@ class Selection(NamedTuple):
     baseline: dict[str, bytes] | Path | None = None
 
 
+class Report:
+    """What `--json` prints; filled as the steps go, so a failure keeps what came
+    before it."""
+
+    def __init__(self):
+        self.stage = "config"  # the step that is running
+        self.session: str | None = None
+        self.error: str | None = None  # the client's own message
+        self.end_error: str | None = None
+        self.fetched: list[str] = []
+        self.skipped: dict[str, list[str]] = {}
+
+    def line(self, code: int, seconds: float) -> str:
+        if os.name != "nt":
+            code &= 255  # as the process exits: a killed ssh gives a negative code
+        return json.dumps({
+            "exit_code": code,
+            "stage": self.stage if code else "done",
+            "error": None if self.error is None else clean(self.error, 1000),
+            "session": self.session,
+            "seconds": round(seconds, 1),
+            "fetched": self.fetched,
+            "skipped": self.skipped,
+            "end_error": None if self.end_error is None else clean(self.end_error, 1000),
+        }, separators=(",", ":"))
+
+
 class StaticVm:
     """One long-lived worker VM reached through an ssh alias."""
 
@@ -379,14 +408,15 @@ class StaticVm:
             raise Failure(f"put failed: {worker_error(proc.stderr)}", proc.returncode)
         return len(data)
 
-    def exec(self, sid: str, image: str, script: bytes, timeout: int) -> int:
+    def exec(self, sid: str, image: str, script: bytes, timeout: int,
+             stdout: int | None = None) -> int:
         try:
             # The worker enforces SECONDS itself (exit 124, container removed);
             # the local wait is longer so that answer arrives first. An old
             # worker ignores the extra word and only the local wait applies.
             proc = subprocess.run(
                 self._argv("exec", sid, image, str(min(timeout, MAX_JOB_SECONDS))),
-                input=script, timeout=timeout + EXEC_GRACE)
+                input=script, stdout=stdout, timeout=timeout + EXEC_GRACE)
         except subprocess.TimeoutExpired:
             raise Failure(
                 f"exec timed out after {timeout}s and the worker did not answer; "
@@ -394,13 +424,14 @@ class StaticVm:
                 f"removes it", 124)
         return proc.returncode
 
-    def docker(self, sid: str, argv: list[str], timeout: int) -> int:
+    def docker(self, sid: str, argv: list[str], timeout: int,
+               stdout: int | None = None) -> int:
         # The arguments go on stdin, NUL-terminated, so no shell ever sees them.
         data = b"".join(a.encode() + b"\0" for a in argv)
         try:
             proc = subprocess.run(
                 self._argv("docker", sid, str(min(timeout, MAX_JOB_SECONDS))),
-                input=data, timeout=timeout + EXEC_GRACE)
+                input=data, stdout=stdout, timeout=timeout + EXEC_GRACE)
         except subprocess.TimeoutExpired:
             raise Failure(
                 f"docker timed out after {timeout}s and the worker did not answer; "
@@ -408,14 +439,14 @@ class StaticVm:
         return proc.returncode
 
     def get(self, sid: str, dest: Path, timeout: int,
-            selection: Selection = Selection()) -> int:
+            selection: Selection = Selection(), report: Report | None = None) -> int:
         with tempfile.TemporaryFile() as spool:
             proc = subprocess.run(self._argv("get", sid), stdout=spool,
                                   stderr=subprocess.PIPE, timeout=timeout)
             if proc.returncode != 0:
                 raise Failure(f"get failed: {worker_error(proc.stderr)}", proc.returncode)
             spool.seek(0)
-            return unpack(spool, dest, selection)
+            return unpack(spool, dest, selection, report)
 
     def end(self, sid: str) -> None:
         proc = subprocess.run(self._argv("end", sid), capture_output=True,
@@ -971,7 +1002,8 @@ def is_unchanged(tar: tarfile.TarFile, member: tarfile.TarInfo,
         return hashlib.file_digest(f, "sha256").digest() == want
 
 
-def unpack(stream, dest: Path, selection: Selection = Selection()) -> int:
+def unpack(stream, dest: Path, selection: Selection = Selection(),
+           report: Report | None = None) -> int:
     """Extract a seekable tar stream under dest with the `data` filter: no absolute
     paths, no escapes, no special files. No symlink or hard link is ever made,
     and none removes what is at its name. Nothing goes into a `.git`, and no `HEAD` is written nor anything beside one: without it
@@ -981,11 +1013,13 @@ def unpack(stream, dest: Path, selection: Selection = Selection()) -> int:
     A selection never gets a member past a check: the result is that of the same
     archive without the members it leaves out. `--only` comes before the checks,
     `--changed` after them, so that no local file is read for a member they refuse.
-    With either, folders arrive only as parents of files."""
+    With either, folders arrive only as parents of files.
+    `report` is told each file as it is written and every name skipped."""
     # Checked first: a local file is removed before its new content is written.
     if not hasattr(tarfile, "data_filter"):
         raise Failure("this Python cannot unpack safely (tarfile has no data filter); "
                       "use 3.12 or later")
+    report = report or Report()
     dest.mkdir(parents=True, exist_ok=True)
     root = os.path.realpath(dest)
     only, baseline = selection
@@ -1059,7 +1093,13 @@ def unpack(stream, dest: Path, selection: Selection = Selection()) -> int:
                     refused.append(member.name)
                     continue
                 count += 1
+                if not member.isdir():
+                    report.fetched.append("/".join(parts))
     finally:
+        reasons = {"unsafe": unsafe, "git": git, "head": heads, "beside_head": held,
+                   "link": links, "refused": refused, "clash": clashing}
+        report.skipped = {reason: [clean(n, 4096) for n in names]
+                          for reason, names in reasons.items() if names}
         warn_skipped(unsafe, "skipped {} entries with an unsafe name")
         warn_skipped(git, "skipped {} entries that reach into .git")
         warn_skipped(heads, "skipped {} entries named HEAD, which would make a git folder")
@@ -1169,32 +1209,58 @@ def run_docker(backend, args: argparse.Namespace) -> int:
     get run, so what a build leaves is there for the next call.
     """
     argv = check_docker_args(args.command)
+    report = args.report
     if args.id is not None:
-        sid = check_id(args.id)
+        sid = report.session = check_id(args.id)
         if args.src is not None and not args.changed:
             raise Failure("--src cannot be used with --id; send files with `put`")
         if args.include_secrets:
             raise Failure("--include-secrets cannot be used with --id; give it to `put`")
-        selection = selection_from(args)
-        code = backend.docker(sid, argv, args.timeout)
-        if args.dest:
-            backend.get(sid, Path(args.dest), args.timeout, selection)
+        code = docker_steps(backend, args, sid, argv, selection_from(args))
+        if code:
+            report.stage = "docker"
         return code
     selection = selection_from(args)
     image = need_image(args)
-    sid = backend.begin()
+    report.stage = "begin"
+    sid = report.session = backend.begin()
     try:
+        report.stage = "put"
         backend.put(sid, image, Path(args.src or "."),
                     args.timeout, args.include_secrets, selection.baseline)
-        code = backend.docker(sid, argv, args.timeout)
-        if args.dest:
-            backend.get(sid, Path(args.dest), args.timeout, selection)
-        return code
+        code = docker_steps(backend, args, sid, argv, selection)
     finally:
         try:
             backend.end(sid)
         except Failure as exc:
+            report.end_error = str(exc)
             print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
+        except BaseException as exc:
+            report.end_error = end_failure(exc)
+            raise
+    if code:  # it is the command's, though `get` ran since
+        report.stage = "docker"
+    return code
+
+
+def docker_steps(backend, args: argparse.Namespace, sid: str, argv: list[str],
+                 selection: Selection) -> int:
+    """docker and the optional get, in an open session."""
+    args.report.stage = "docker"
+    code = backend.docker(sid, argv, args.timeout, stdout=2 if args.json else None)
+    if args.dest:
+        args.report.stage = "get"
+        backend.get(sid, Path(args.dest), args.timeout, selection, args.report)
+    return code
+
+
+def end_failure(exc: BaseException) -> str:
+    """Why `end` failed, for a message."""
+    if isinstance(exc, Failure):
+        return str(exc)
+    why = f"end failed: {type(exc).__name__}"
+    # A timeout's text would hold the ssh command.
+    return f"{why}: {exc}" if isinstance(exc, OSError) else why
 
 
 def run_job(backend, args: argparse.Namespace) -> int:
@@ -1206,6 +1272,7 @@ def run_job(backend, args: argparse.Namespace) -> int:
         return run_steps(backend, args)
     except KeyboardInterrupt:
         print("linux-run: interrupted", file=sys.stderr)
+        args.report.error = "interrupted"
         return 130
     finally:
         if old is not None:
@@ -1218,28 +1285,39 @@ def run_steps(backend, args: argparse.Namespace) -> int:
     src = check_src(Path(args.src))
     image = need_image(args)
     script = read_script(args)
-    sid = backend.begin()
+    report = args.report
+    report.stage = "begin"
+    sid = report.session = backend.begin()
     try:
+        report.stage = "put"
         backend.put(sid, image, src, args.timeout, args.include_secrets,
                     selection.baseline)
-        code = backend.exec(sid, image, script, args.timeout)
+        report.stage = "exec"
+        code = backend.exec(sid, image, script, args.timeout,
+                            stdout=2 if args.json else None)
         if args.dest:
+            report.stage = "get"
             try:
-                backend.get(sid, Path(args.dest), args.timeout, selection)
+                backend.get(sid, Path(args.dest), args.timeout, selection, report)
             except Failure as exc:
-                print(f"linux-run: {exc}", file=sys.stderr)
-                return code or exc.code
+                why, get_code = str(exc), exc.code
             except (tarfile.TarError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                print(f"linux-run: {type(exc).__name__}: {exc}", file=sys.stderr)
-                return code or 1
+                why, get_code = f"{type(exc).__name__}: {exc}", 1
+            else:
+                why, get_code = None, 0
+            if why is not None:
+                print(f"linux-run: {why}", file=sys.stderr)
+                if not code:
+                    report.error = why
+                    return get_code
+        if code:  # it is the command's, though `get` ran since
+            report.stage = "exec"
         return code
     finally:
         try:
             backend.end(sid)
         except BaseException as exc:  # a second Ctrl-C too: the exit code stands
-            why = exc if isinstance(exc, Failure) else f"end failed: {type(exc).__name__}"
-            if isinstance(exc, OSError):  # a timeout's text would hold the ssh command
-                why = f"{why}: {exc}"
+            why = report.end_error = end_failure(exc)
             print(f"linux-run: {why}; run `end {sid}` by hand", file=sys.stderr)
 
 
@@ -1270,6 +1348,11 @@ def install_skill(dest: str | None, force: bool) -> int:
         path.write_bytes(files[name])
     print(f"skill installed in {target}", file=sys.stderr)
     return 0
+
+
+def add_json(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--json", action="store_true",
+                   help="print one JSON object on stdout; the job's output goes to stderr")
 
 
 def add_selection(s: argparse.ArgumentParser) -> None:
@@ -1312,6 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dest", required=True, help="local directory to extract into")
     s.add_argument("--src", help="with --changed: the directory to compare with")
     add_selection(s)
+    add_json(s)
     s = sub.add_parser("end", help="remove the session, its containers and images")
     s.add_argument("id")
     s = sub.add_parser("run", help="begin, put, exec, get and end in one call")
@@ -1320,6 +1404,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_selection(s)
     s.add_argument("--include-secrets", action="store_true", help=secrets_help)
     s.add_argument("-f", "--file", help="shell script to run (`-` for stdin)")
+    add_json(s)
     s = sub.add_parser("docker", help="run `docker ARGS` on the worker")
     s.add_argument("--id", help="use this session and leave it open (default: a throwaway one)")
     s.add_argument("--src", help="directory to send (default .); with --id, only "
@@ -1327,6 +1412,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--include-secrets", action="store_true", help=secrets_help)
     s.add_argument("--dest", help="fetch the workdir here afterwards")
     add_selection(s)
+    add_json(s)
     s = sub.add_parser("doctor", help="check the setup and the worker's health")
     s.add_argument("--line", action="store_true",
                    help="silent when healthy, else one line; 5 s budget")
@@ -1347,6 +1433,32 @@ def main(argv: list[str] | None = None) -> int:
         argv, command = argv[:cut], argv[cut + 1:]
     args = build_parser().parse_args(argv)
     args.command = command
+    args.report = Report()
+    if args.verb != "doctor" and getattr(args, "json", False):
+        return run_reported(args)
+    return dispatch(args)
+
+
+def run_reported(args: argparse.Namespace) -> int:
+    """dispatch, then the report on stdout, whatever the outcome."""
+    began = time.monotonic()
+    code = 1
+    try:
+        code = dispatch(args)
+    except KeyboardInterrupt:
+        print("linux-run: interrupted", file=sys.stderr)
+        args.report.error = "interrupted"
+        code = 130
+    except BaseException as exc:
+        args.report.error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        print(args.report.line(code, time.monotonic() - began), flush=True)
+    return code
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    """Do what the parsed arguments ask; the exit code."""
     try:
         if args.verb == "install-skill":  # reads no config
             return install_skill(args.dest, args.force)
@@ -1381,6 +1493,7 @@ def main(argv: list[str] | None = None) -> int:
             print(backend.begin())
             return 0
         sid = check_id(args.id)
+        args.report.session = sid
         if args.verb == "put":
             size = backend.put(sid, need_image(args), Path(args.src), args.timeout,
                                args.include_secrets)
@@ -1389,16 +1502,20 @@ def main(argv: list[str] | None = None) -> int:
             return backend.exec(sid, need_image(args),
                                 read_script(args), args.timeout)
         elif args.verb == "get":
-            count = backend.get(sid, Path(args.dest), args.timeout, selection_from(args))
+            selection = selection_from(args)
+            args.report.stage = "get"
+            count = backend.get(sid, Path(args.dest), args.timeout, selection, args.report)
             print(f"extracted {count} entries to {args.dest}", file=sys.stderr)
         elif args.verb == "end":
             backend.end(sid)
         return 0
     except Failure as exc:
+        args.report.error = str(exc)
         print(f"linux-run: {exc}", file=sys.stderr)
         return exc.code
     except (tarfile.TarError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(f"linux-run: {type(exc).__name__}: {exc}", file=sys.stderr)
+        args.report.error = f"{type(exc).__name__}: {exc}"
+        print(f"linux-run: {args.report.error}", file=sys.stderr)
         return 1
 
 

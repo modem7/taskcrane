@@ -2487,3 +2487,309 @@ def test_a_linked_folder_under_src_is_followed_only_inside_it(tmp_path, monkeypa
     taken = lr.unpack(make_tar(("d/f", "mine")), tmp_path / "out", lr.Selection(baseline=src))
     monkeypatch.undo()
     assert (taken, opened) == ((1, []) if leads == "out" else (0, ["f"]))
+
+
+# --- --json -----------------------------------------------------------------------
+
+KEYS = ["exit_code", "stage", "error", "session", "seconds", "fetched", "skipped", "end_error"]
+
+
+def report(capfd, *argv: str):
+    """Run with stdout checked to be one ASCII JSON line; return it and stderr."""
+    code, out, err = run(capfd, *argv)
+    assert out.isascii() and out.endswith("\n") and out.count("\n") == 1, out
+    got = json.loads(out)
+    assert list(got) == KEYS
+    assert got["exit_code"] == code
+    assert (got["stage"] == "done") == (code == 0)
+    assert isinstance(got["seconds"], float) and got["seconds"] >= 0
+    return got, err
+
+
+def brief(got: dict) -> tuple:
+    return got["exit_code"], got["stage"], got["error"], got["session"], got["end_error"]
+
+
+def job_argv(verb: str, tmp_path: Path, *opts: str) -> list[str]:
+    command = ["true"] if verb == "run" else ["images"]
+    (tmp_path / "proj").mkdir(exist_ok=True)  # empty: tmp_path holds the fake worker
+    return [verb, "--json", "--src", str(tmp_path / "proj"), "--dest", str(tmp_path / "out"), *opts,
+            "--", *command]
+
+
+STEP = {"run": "exec", "docker": "docker"}
+
+
+@pytest.mark.parametrize("verb,said", [("run", "ran: ubuntu:24.04"), ("docker", "docker ran in")])
+def test_json_reports_success_with_the_jobs_output_on_stderr(
+        worker, monkeypatch, tmp_path, capfd, verb, said):
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "dist/app.bin")
+    got, err = report(capfd, *job_argv(verb, tmp_path, "--only", "dist"))
+    assert brief(got) == (0, "done", None, SID, None)
+    assert got["fetched"] == ["dist/app.bin"] and got["skipped"] == {}
+    assert said in err
+
+
+def test_json_without_dest_fetches_nothing(worker, tmp_path, capfd):
+    got, err = report(capfd, "run", "--json", "--src", str(tmp_path), "--", "true")
+    assert brief(got) == (0, "done", None, SID, None) and got["fetched"] == []
+    assert "ran:" in err
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_of_a_failed_job_has_no_error(worker, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (3, STEP[verb], None, SID, None)
+    assert got["fetched"] == []
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+@pytest.mark.parametrize("fail,stage,error", [
+    ("begin", "begin", "begin failed: fake boom"),
+    ("put", "put", "put failed: fake boom"),
+    ("job", "job", None),
+    ("get", "get", "get failed: fake boom"),
+])
+def test_json_names_the_step_that_failed(
+        worker, monkeypatch, tmp_path, capfd, verb, fail, stage, error):
+    monkeypatch.setenv("FAKE_FAIL", STEP[verb] if fail == "job" else fail)
+    monkeypatch.setenv("FAKE_STDERR", "boom" if fail == "job" else "fake boom")
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (2, STEP[verb] if stage == "job" else stage, error,
+                          None if fail == "begin" else SID, None)
+
+
+@pytest.mark.parametrize("verb,stage,error,code", [
+    ("run", "exec", None, 3),  # the command's code stands
+    ("docker", "get", "get failed: fake boom", 2),  # get's code, as without --json
+])
+def test_json_of_a_failed_get_after_a_failed_job(
+        worker, monkeypatch, tmp_path, capfd, verb, stage, error, code):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    monkeypatch.setenv("FAKE_FAIL", "get")
+    monkeypatch.setenv("FAKE_STDERR", "fake boom")
+    got, err = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (code, stage, error, SID, None)
+    assert "get failed: fake boom" in err
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_has_the_clients_message_when_the_job_does_not_answer(
+        worker, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setattr(lr.StaticVm, STEP[verb], raising(lr.Failure("no answer\x1b\u00e9", 124)))
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (124, STEP[verb], "no answer??", SID, None)
+
+
+@pytest.mark.parametrize("rc,code,stage,error", [
+    ("0", 1, "get", "OSError: disk full"), ("3", 3, "exec", None),
+])
+def test_json_of_a_local_get_error_in_run(
+        worker, monkeypatch, tmp_path, capfd, rc, code, stage, error):
+    monkeypatch.setenv("FAKE_EXEC_RC", rc)
+    monkeypatch.setattr(lr.StaticVm, "get", raising(OSError("disk full")))
+    got, _ = report(capfd, *job_argv("run", tmp_path))
+    assert brief(got) == (code, stage, error, SID, None)
+
+
+def test_json_reports_the_get_verb(worker, monkeypatch, tmp_path, capfd):
+    run(capfd, "begin")
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "new")
+    run(capfd, "docker", "--id", SID, "--", "images")
+    argv = ["get", SID, "--json", "--dest", str(tmp_path / "out")]
+    got, err = report(capfd, *argv)
+    assert brief(got) == (0, "done", None, SID, None) and got["fetched"] == ["new"]
+    assert "extracted" in err
+    monkeypatch.setenv("FAKE_FAIL", "get")
+    monkeypatch.setenv("FAKE_STDERR", "fake boom")
+    got, _ = report(capfd, *argv)
+    assert brief(got) == (2, "get", "get failed: fake boom", SID, None)
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+def test_json_reports_docker_in_an_open_session(worker, monkeypatch, tmp_path, capfd, rc):
+    run(capfd, "begin")
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    got, err = report(capfd, "docker", "--id", SID, "--json", "--dest", str(tmp_path / "out"),
+                      "--", "images")
+    assert brief(got) == (rc, "docker" if rc else "done", None, SID, None)
+    assert "docker ran in" in err
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "--json", "--", "true"],
+    ["docker", "--json", "--", "images"],
+    ["docker", "--json", "--id", SID, "--", "images"],
+    ["get", SID, "--json", "--dest", "o"],
+])
+def test_json_of_a_config_failure(worker, monkeypatch, capfd, argv):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    got, err = report(capfd, *argv)
+    assert (got["exit_code"], got["stage"], got["session"]) == (2, "config", None)
+    assert got["error"].startswith("no worker") and got["error"] in err
+
+
+@pytest.mark.parametrize("argv,msg", [
+    (["run", "--json"], "run needs a command"),
+    (["run", "--json", "--only", "x", "--", "true"], "need --dest"),
+    (["docker", "--json", "--", "push"], "not allowed"),
+    (["get", "nope", "--json", "--dest", "o"], "bad session id"),
+])
+def test_json_of_a_refusal_before_ssh(worker, capfd, argv, msg):
+    got, _ = report(capfd, *argv)
+    assert (got["exit_code"], got["stage"], got["session"]) == (2, "config", None)
+    assert msg in got["error"] and calls(worker) == []
+
+
+def test_json_of_a_broken_config_file(worker, isolated_config, capfd):
+    project_file(isolated_config, "timeout = soon")
+    got, _ = report(capfd, "run", "--json", "--", "true")
+    assert got["stage"] == "config" and "broken config file" in got["error"]
+
+
+@pytest.mark.parametrize("verb,step", [
+    ("run", "begin"), ("run", "put"), ("run", "exec"), ("run", "get"),
+    ("docker", "begin"), ("docker", "put"), ("docker", "docker"), ("docker", "get"),
+])
+def test_json_after_ctrl_c(worker, monkeypatch, tmp_path, capfd, verb, step):
+    monkeypatch.setattr(lr.StaticVm, step, raising(KeyboardInterrupt()))
+    got, err = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (130, step, "interrupted", None if step == "begin" else SID, None)
+    assert "linux-run: interrupted" in err
+    if step != "begin":
+        assert verbs(worker)[-1] == "end"
+
+
+def test_json_of_ctrl_c_in_get_after_a_failed_job(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    monkeypatch.setattr(lr.StaticVm, "get", raising(KeyboardInterrupt()))
+    got, _ = report(capfd, *job_argv("run", tmp_path))
+    assert brief(got) == (130, "get", "interrupted", SID, None)
+
+
+def test_json_of_ctrl_c_in_the_get_verb(worker, monkeypatch, capfd):
+    monkeypatch.setattr(lr.StaticVm, "get", raising(KeyboardInterrupt()))
+    got, _ = report(capfd, "get", SID, "--json", "--dest", "o")
+    assert brief(got) == (130, "get", "interrupted", SID, None)
+
+
+def test_json_is_printed_for_an_unexpected_error(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", raising(RuntimeError("odd")))
+    with pytest.raises(RuntimeError):
+        lr.main(job_argv("run", tmp_path))
+    got = json.loads(capfd.readouterr().out)
+    assert brief(got) == (1, "exec", "RuntimeError: odd", SID, None)
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_says_why_end_failed(worker, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setattr(lr.StaticVm, "end", raising(lr.Failure("end failed: \x1b" + "x" * 2000)))
+    got, err = report(capfd, *job_argv(verb, tmp_path))
+    assert (got["exit_code"], got["stage"], got["error"]) == (0, "done", None)
+    assert got["end_error"] == ("end failed: ?" + "x" * 2000)[:1000]
+    assert f"run `end {SID}` by hand" in err
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+def test_json_of_an_end_timeout_in_run_keeps_the_code(worker, monkeypatch, tmp_path, capfd, rc):
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(subprocess.TimeoutExpired("ssh", 120)))
+    got, _ = report(capfd, *job_argv("run", tmp_path))
+    assert brief(got) == (rc, "exec" if rc else "done", None, SID, "end failed: TimeoutExpired")
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+@pytest.mark.parametrize("dest", [False, True])
+def test_json_of_an_end_timeout_in_docker(worker, monkeypatch, tmp_path, capfd, rc, dest):
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(subprocess.TimeoutExpired("ssh", 120)))
+    opts = ["--dest", str(tmp_path / "out")] if dest else []
+    got, _ = report(capfd, "docker", "--json", "--src", str(tmp_path), *opts, "--", "images")
+    assert (got["exit_code"], got["stage"]) == (1, "get" if dest else "docker")
+    assert got["error"].startswith("TimeoutExpired: ")
+    assert got["end_error"] == "end failed: TimeoutExpired"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no negative exit codes")
+def test_json_exit_code_is_the_processes(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", lambda *a, **k: -9)  # ssh killed by a signal
+    assert lr.main(job_argv("run", tmp_path)) == -9
+    assert json.loads(capfd.readouterr().out)["exit_code"] == 247
+
+
+def test_json_lists_every_skipped_name_by_reason(worker, monkeypatch, tmp_path, capfd):
+    dest = tmp_path / "out"
+    put_on_disk(dest, "bare/HEAD", *(f"full{i}" for i in range(6)))
+    names = {"unsafe": "../up{}", "git": ".git/c{}", "head": "d{}/HEAD", "beside_head": "bare/c{}",
+             "link": "l{}", "refused": "pipe{}", "clash": "full{}/f"}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for reason, form in names.items():
+            for i in range(6):
+                info = tarfile.TarInfo(form.format(i))
+                if reason == "link":
+                    info.type, info.linkname = tarfile.SYMTYPE, "x"
+                elif reason == "refused":
+                    info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+        tar.addfile(tarfile.TarInfo("../\x1b\n\u00e9" + "n" * 5000))
+    (tmp_path / "sent.tar").write_bytes(buf.getvalue())
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    got, err = report(capfd, "get", SID, "--json", "--dest", str(dest))
+    expected = {reason: [form.format(i) for i in range(6)] for reason, form in names.items()}
+    expected["unsafe"].append(("../???" + "n" * 5000)[:4096])
+    assert got["skipped"] == expected and got["fetched"] == []
+    assert "and 1 more" in err
+
+
+def test_json_names_only_the_reasons_that_happened(worker, monkeypatch, tmp_path, capfd):
+    (tmp_path / "sent.tar").write_bytes(make_tar(("l", ("sym", "x")), ("f", "x")).getvalue())
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    got, _ = report(capfd, "get", SID, "--json", "--dest", str(tmp_path / "out"))
+    assert got["skipped"] == {"link": ["l"]} and got["fetched"] == ["f"]
+
+
+def test_json_fetched_names_are_as_written(worker, monkeypatch, tmp_path, capfd):
+    """Not cleaned: JSON escapes keep the line ASCII."""
+    names = ["\u00e9\u2028\x7f.txt", "sub/\u2603"]
+    if os.name != "nt":
+        names.append("a\nb\x1b")
+    sent = make_tar(*[("./" + n, "x") for n in names])
+    (tmp_path / "sent.tar").write_bytes(sent.getvalue())
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    dest = tmp_path / "out"
+    got, _ = report(capfd, "get", SID, "--json", "--dest", str(dest))
+    assert got["fetched"] == names
+    assert all((dest / n).is_file() for n in names)
+
+
+def test_json_leaves_folders_out_of_fetched(tmp_path):
+    seen = lr.Report()
+    assert lr.unpack(typed_tar(("d", D), ("d/f", F)), tmp_path / "out", report=seen) == 2
+    assert seen.fetched == ["d/f"]
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_lists_what_was_written_before_the_stream_broke(
+        worker, monkeypatch, tmp_path, capfd, verb):
+    sent = make_tar(("first", "x"), ("l", ("sym", "x")), ("second", "y" * 100_000)).getvalue()
+    (tmp_path / "sent.tar").write_bytes(sent[:50_000])
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert (got["exit_code"], got["stage"]) == (1, "get")
+    assert got["fetched"] == ["first"] and got["skipped"] == {"link": ["l"]}
+    assert got["error"].startswith("ReadError: ")
+
+
+def test_json_does_not_change_an_argparse_error(worker, capfd):
+    with pytest.raises(SystemExit) as stop:
+        lr.main(["run", "--json", "--nope"])
+    assert stop.value.code == 2 and capfd.readouterr().out == ""
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_without_json_the_jobs_output_stays_on_stdout(worker, tmp_path, capfd, verb):
+    command = ["true"] if verb == "run" else ["images"]
+    code, out, err = run(capfd, verb, "--src", str(tmp_path), "--", *command)
+    assert code == 0 and "ran" in out and "exit_code" not in out and "ran" not in err
