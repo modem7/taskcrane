@@ -3,7 +3,8 @@
 # Copyright (c) 2026 Alex Lane (modem7)
 """linux-run: send Linux-only work to a stateless worker over ssh.
 
-Five work verbs, one per call, plus `docker` and `doctor`; the worker keeps no state:
+Five work verbs, one per call, plus `docker`, `doctor` and `install-skill`; the worker
+keeps no state:
 
   begin                      allocate a session, print its id
   put ID [--src DIR]         send a directory in (tar over ssh); .env* files and
@@ -17,6 +18,8 @@ Five work verbs, one per call, plus `docker` and `doctor`; the worker keeps no s
                              `docker ARGS` in a session you already `put` to;
                              nothing is ended, so a built image stays until `end`
   doctor [--line [--json]]   check the setup and the worker's health
+  install-skill [--dest D]   copy this client and SKILL.md into a skill folder;
+                             --force replaces files that differ
 
 The worker is an ssh alias (`--host` or LINUX_RUN_HOST) whose key is bound to a
 forced command that accepts only these verbs: `begin`, `put ID IMAGE`,
@@ -776,6 +779,28 @@ def _seconds(value) -> int:
         raise argparse.ArgumentTypeError(f"not a number of seconds: {value!r}")
 
 
+def install_skill(dest: str | None, force: bool) -> int:
+    """Copy this file and SKILL.md beside it into a skill folder. Contacts no worker."""
+    target = Path(dest) if dest else Path.home() / ".claude" / "skills" / "linux-run"
+    here = Path(__file__).resolve().parent
+    files = {name: (here / name).read_bytes() for name in ("linux_run.py", "SKILL.md")}
+    changed = [n for n, data in files.items()
+               if os.path.lexists(target / n)
+               and not ((target / n).is_file() and (target / n).read_bytes() == data)]
+    if changed and not force:
+        raise Failure(f"{', '.join(changed)} in {target} differ from this version; "
+                      "run again with --force to replace them")
+    target.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        path = target / name
+        if path.is_file() and path.read_bytes() == data:
+            continue
+        path.unlink(missing_ok=True)  # replace a link, never write through it
+        path.write_bytes(data)
+    print(f"skill installed in {target}", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="linux-run", description=__doc__.split("\n\n")[0])
     p.add_argument("--host", default=os.environ.get("LINUX_RUN_HOST"),
@@ -812,6 +837,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="silent when healthy, else one line; 5 s budget")
     s.add_argument("--json", action="store_true",
                    help="with --line: print the line as a SessionStart hook object")
+    s = sub.add_parser("install-skill", help="copy the client and SKILL.md into a skill folder")
+    s.add_argument("--dest", help="skill folder (default ~/.claude/skills/linux-run)")
+    s.add_argument("--force", action="store_true", help="replace files that differ")
     return p
 
 
@@ -828,6 +856,8 @@ def main(argv: list[str] | None = None) -> int:
             raise Failure("--timeout must be at least 1")
         if args.verb == "doctor":
             return doctor(args)
+        if args.verb == "install-skill":
+            return install_skill(args.dest, args.force)
         backend = make_backend(args.backend, args.host)
         if args.verb == "docker":
             return run_docker(backend, args)

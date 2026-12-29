@@ -1,5 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "taskcrane"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.10"
 dependencies = []
+
+[project.scripts]
+linux-run = "taskcrane.linux_run:main"
+
+# client/ is installed as the `taskcrane` package; its path stays for people who copy the files.
+[tool.setuptools]
+packages = ["taskcrane"]
+package-dir = { taskcrane = "client" }
+package-data = { taskcrane = ["SKILL.md"] }
