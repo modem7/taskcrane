@@ -515,7 +515,8 @@ def run_doctor(args: argparse.Namespace,
                 need_image(args)
             except Failure as exc:
                 why = str(exc)
-                # The hook line reaches an agent: nothing the project chose goes in it.
+                # The hook line reaches an agent: no image name the project chose, and
+                # no advice on allowing it.
                 if line and args.image_refusal:
                     why = ("the project file asks for an image that is not allowed; "
                            "run linux-run doctor")

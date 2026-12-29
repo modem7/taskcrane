@@ -176,7 +176,7 @@ linux-run install-skill
 
 ## Config file
 
-The config file is not in v0.3.0 and needs the next release; until then use the two variables.
+The config file is not in v0.3.1 or earlier; until then use the two variables.
 
 Instead of the two variables, you can keep the settings in a file:
 

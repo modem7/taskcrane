@@ -1430,7 +1430,6 @@ def test_install_skill_ignores_a_broken_file(isolated_config, tmp_path, capfd):
     assert code == 0 and "linux-run.ini" not in err and "config.ini" not in err
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX config folder")
 @pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
 def test_end_works_when_the_current_folder_is_gone(session, tmp_path, monkeypatch, capfd):
     gone = tmp_path / "gone"
@@ -1442,6 +1441,7 @@ def test_end_works_when_the_current_folder_is_gone(session, tmp_path, monkeypatc
     assert calls(session)[-1]["words"] == ["end", SID]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX config folder")
 def test_user_config_path_ignores_a_relative_xdg_folder(monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
     assert lr.user_config_path() == Path.home() / ".config" / "linux-run" / "config.ini"
