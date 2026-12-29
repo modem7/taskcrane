@@ -21,8 +21,9 @@ keeps no state:
   install-skill [--dest D]   copy this client and SKILL.md into a skill folder;
                              --force replaces files that differ
 
-The worker is an ssh alias (`--host` or LINUX_RUN_HOST) whose key is bound to a
-forced command that accepts only these verbs: `begin`, `put ID IMAGE`,
+The worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's config
+file) whose key is bound to a forced command that accepts only these verbs: `begin`,
+`put ID IMAGE`,
 `exec ID IMAGE [SECONDS]`, `docker ID SECONDS`, `get ID`, `end ID`, and the
 read-only `status`. Only the `static-vm` backend exists.
 
@@ -32,6 +33,7 @@ Standard library only. Nothing in this file names a real host.
 from __future__ import annotations
 
 import argparse
+import configparser
 import io
 import json
 import ntpath
@@ -45,6 +47,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,199}$")
@@ -58,6 +61,12 @@ LINE_BUDGET = 5.0        # `doctor --line` total seconds
 LOW_DISK_MB = 2048
 BACKENDS = ("static-vm",)
 MAX_DEPTH = 64  # path parts in a name `get` accepts
+CONFIG_SECTION = "linux-run"
+PROJECT_FILE = ".linux-run.ini"
+USER_KEYS = ("host", "image", "timeout", "project_images")
+PROJECT_KEYS = ("image", "timeout")
+MAX_CONFIG_BYTES = 64 * 1024
+MAX_CONFIG_LINE = 1024  # configparser takes seconds on a very long line
 
 # The ssh command; tests replace it. LINUX_RUN_SSH may name another binary.
 SSH_CMD = [os.environ.get("LINUX_RUN_SSH") or "ssh"]
@@ -89,18 +98,223 @@ def check_id(value: str) -> str:
     return value
 
 
-def check_image(value: str) -> str:
+def show_path(path: Path | str) -> str:
+    """A config file's path for a message: a cloned folder's name may hold
+    control characters, which must not reach the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(path))
+
+
+def bad_in_file(key: str, path: str) -> str:
+    return f"bad value for {key} in {show_path(path)}"  # never the value: it is file contents
+
+
+def check_image(value: str, file: str | None = None) -> str:
+    """`file` is the config file the value came from, if it came from one."""
     if not IMAGE_RE.match(value):
-        raise Failure(f"bad image name {value!r}")
+        raise Failure(bad_in_file("image", file) if file else f"bad image name {value!r}")
     return value
 
 
-def check_host(value: str | None) -> str:
+def image_patterns(patterns: str) -> list[str]:
+    return [p for p in re.split(r"[,\s]+", patterns) if p]
+
+
+def image_allowed(image: str, patterns: str) -> bool:
+    """Whether `project_images` names the image: exact names, or a prefix
+    ending in `*`, separated by commas or whitespace."""
+    return any(image.startswith(p[:-1]) if p.endswith("*") else image == p
+               for p in image_patterns(patterns))
+
+
+def need_image(args: argparse.Namespace) -> str:
+    """The image for a call that uses one, or the reason it may not be used."""
+    if args.image_refusal:
+        raise Failure(args.image_refusal)
+    return check_image(args.image, args.image_file)
+
+
+def user_config_name() -> str:
+    return show_path(user_config_path() or "your user config file")
+
+
+def check_host(value: str | None, file: str | None = None) -> str:
     if not value:
-        raise Failure("no worker: pass --host or set LINUX_RUN_HOST")
+        raise Failure("no worker: pass --host, set LINUX_RUN_HOST or set host in "
+                      + user_config_name())
     if not HOST_RE.match(value):
-        raise Failure(f"bad host {value!r}")
+        raise Failure(bad_in_file("host", file) if file else f"bad host {value!r}")
     return value
+
+
+def user_config_path() -> Path | None:
+    """Where the user's config file lives; None when there is no such place."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        return Path(base) / "linux-run" / "config.ini" if base else None
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(base):
+        try:
+            base = Path.home() / ".config"
+        except RuntimeError:  # no home folder
+            return None
+    return Path(base) / "linux-run" / "config.ini"
+
+
+def find_project_config(start: Path) -> Path | None:
+    """The nearest project file from `start` up to the Git root; outside a Git
+    tree only `start` is looked at."""
+    start = start.resolve()
+    folders = [start, *start.parents]
+    root = next((i for i, d in enumerate(folders) if os.path.lexists(d / ".git")), 0)
+    for folder in folders[:root + 1]:
+        if config_exists(folder / PROJECT_FILE):
+            return folder / PROJECT_FILE
+    return None
+
+
+def config_exists(path: Path) -> bool:
+    """False only when there is certainly no such file."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        raise Failure(f"broken config file {show_path(path)}: cannot be examined") from None
+    return True
+
+
+def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list[str]]:
+    """The non-empty values of `keys` in one config file, and warnings. No
+    message quotes the file: it may hold, or link to, anything."""
+    def broken(why: str) -> Failure:
+        return Failure(f"broken config file {show_path(path)}: {why}")
+
+    try:
+        if not path.is_file():  # also keeps a FIFO from blocking the open
+            raise broken("not a regular file")
+        with path.open("rb") as f:
+            data = f.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        raise broken("cannot be read") from None
+    if len(data) > MAX_CONFIG_BYTES:
+        raise broken("over 64 KiB")
+    # "" can never be a header, so [DEFAULT] is just another unknown section.
+    parser = configparser.ConfigParser(interpolation=None, default_section="")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise broken("not UTF-8") from None
+    # Split as configparser does, on "\n" only.
+    if any(len(line.removesuffix("\r")) > MAX_CONFIG_LINE for line in text.split("\n")):
+        raise broken(f"a line is over {MAX_CONFIG_LINE} characters")
+    try:
+        parser.read_string(text)
+    except configparser.MissingSectionHeaderError:
+        raise broken(f"no [{CONFIG_SECTION}] header") from None
+    except configparser.Error:  # its message quotes the line
+        raise broken("not a valid INI file") from None
+
+    values: dict[str, str] = {}
+    warnings: list[str] = []
+    others = [n for n in parser.sections() if n != CONFIG_SECTION]
+    unknown = bool(others)
+    if not parser.has_section(CONFIG_SECTION):
+        if any(parser.options(n) for n in others):
+            raise broken(f"no [{CONFIG_SECTION}] header")
+    else:
+        for key, value in parser.items(CONFIG_SECTION):
+            if key in keys:
+                if value:
+                    values[key] = value
+            elif key in USER_KEYS:
+                warnings.append(
+                    f"{show_path(path)}: {key} cannot be set in a project file; ignored")
+            else:
+                unknown = True
+    if unknown:
+        warnings.append(f"{show_path(path)}: unknown key or section ignored")
+    if "timeout" in values:
+        try:
+            ok = re.fullmatch(r"[0-9]+", values["timeout"]) and int(values["timeout"]) >= 1
+        except ValueError:  # too many digits for int()
+            ok = False
+        if not ok:
+            raise broken("timeout must be a whole number of at least 1")
+    allowed = values.get("project_images", "")
+    # `a ; was *` or `ghcr.io/me/ *` would allow every image by accident.
+    if "#" in allowed or ";" in allowed:
+        raise broken("project_images has a # or ;: put a comment on its own line")
+    entries = image_patterns(allowed)
+    if "*" in entries and len(entries) > 1:
+        raise broken("project_images has a * beside other entries: it must be the only one")
+    return values, warnings
+
+
+class Setting(NamedTuple):
+    value: str | int | None
+    source: str  # "option", "$LINUX_RUN_X", "default" or the file's path
+
+
+def resolve_settings(args: argparse.Namespace,
+                     cwd: Path | None) -> tuple[dict[str, Setting], list[str]]:
+    """host, image and timeout, each from the first place that has it: option,
+    environment, project file, user file, default. Empty counts as unset.
+    Sets `args.image_refusal` when the project file's image may not be used."""
+    warnings: list[str] = []
+    files: list[tuple[Path, dict[str, str]]] = []
+    project = find_project_config(cwd) if cwd else None
+    if project:
+        values, found = read_config(project, PROJECT_KEYS)
+        warnings += found
+        if int(values.get("timeout", 0)) > MAX_JOB_SECONDS:
+            values["timeout"] = str(MAX_JOB_SECONDS)
+            warnings.append(
+                f"{show_path(project)}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
+        files.append((project, values))
+    user = user_config_path()
+    allowed = ""  # only the user's own file can allow an image
+    if user and config_exists(user):
+        values, found = read_config(user, USER_KEYS)
+        warnings += found
+        allowed = values.get("project_images", "")
+        files.append((user, values))
+
+    def pick(key: str, default: str | int | None) -> Setting:
+        option = getattr(args, key)
+        if option not in (None, ""):
+            return Setting(option, "option")
+        var = f"LINUX_RUN_{key.upper()}"
+        if os.environ.get(var):
+            return Setting(os.environ[var], f"${var}")
+        for path, values in files:
+            if key in values:
+                return Setting(values[key], str(path))
+        return Setting(default, "default")
+
+    settings = {"host": pick("host", None),
+                "image": pick("image", DEFAULT_IMAGE),
+                "timeout": pick("timeout", DEFAULT_TIMEOUT)}
+    # A repository must not choose the image its files are run in. A refusal
+    # stops the calls that need an image; it never falls back to another one.
+    args.image_refusal = None
+    image, source = settings["image"]
+    if project and source == str(project):
+        # A `..` part could step out of the prefix that a pattern allows.
+        if not IMAGE_RE.match(image) or ".." in re.split(r"[/:@]", image):
+            args.image_refusal = bad_in_file("image", source)
+        elif not image_allowed(image, allowed):
+            args.image_refusal = (
+                f"project file {show_path(project)} asks for image {clean(image, 200)}, which is "
+                f"not allowed; if you trust it, add it to project_images under "
+                f"[{CONFIG_SECTION}] in {user_config_name()}, or pass --image")
+        if args.image_refusal:
+            settings["image"] = Setting(None, source)
+    value, source = settings["timeout"]
+    try:
+        settings["timeout"] = Setting(int(value), source)
+    except ValueError:  # only the environment variable is still unchecked
+        raise Failure(f"{source}: not a number of seconds: {value!r}") from None
+    return settings, warnings
 
 
 def safe_program_search() -> None:
@@ -298,10 +512,11 @@ def host_pinned(name: str, files: list[str], left) -> bool | None:
     return False
 
 
-def run_doctor(host: str | None, line: bool, image: str,
+def run_doctor(args: argparse.Namespace,
                budget: float | None = None) -> list[tuple[str, str, str]]:
     """Run the checks in order, stopping at the first one that fails.
     Returns (state, name, detail) rows; state is ok, warn or FAIL."""
+    host, line, host_file = args.host, args.line, args.host_file
     rows: list[tuple[str, str, str]] = []
     end = time.monotonic() + (budget if budget is not None else 120.0)
 
@@ -311,11 +526,37 @@ def run_doctor(host: str | None, line: bool, image: str,
     def add(state: str, name: str, detail: str = "") -> None:
         rows.append((state, name, detail))
 
+    # Paths and values are cleaned: a console may not be able to print them.
+    for key, (value, source) in args.settings.items():
+        if key == "image":
+            try:
+                need_image(args)
+            except Failure as exc:
+                why = str(exc)
+                # The hook line reaches an agent: no image name the project chose, and
+                # no advice on allowing it.
+                if line and args.image_refusal:
+                    why = ("the project file asks for an image that is not allowed; "
+                           "run linux-run doctor")
+                add("FAIL", "config", clean(why, 1000))
+                continue
+        if key == "host":
+            if not value:
+                add("ok", "config", "host (not set)")
+                continue
+            if not HOST_RE.match(value):
+                value = "(invalid)"  # it may be file contents; the host row says why
+        add("ok", "config", clean(f"{key} {value} ({show_path(source)})", 1000))
+    for warning in args.warnings:
+        add("warn", "config", clean(warning, 1000))
+
     if not host:
-        add("FAIL", "host", "LINUX_RUN_HOST is not set (pass --host)")
+        add("FAIL", "host", clean(f"LINUX_RUN_HOST is not set and {user_config_name()} "
+                                  "names no host (pass --host)", 1000))
         return rows
     if not HOST_RE.match(host):
-        add("FAIL", "host", f"bad host {host!r}")
+        add("FAIL", "host",
+            clean(bad_in_file("host", host_file), 1000) if host_file else f"bad host {host!r}")
         return rows
     add("ok", "host", host)
     try:
@@ -384,6 +625,11 @@ def run_doctor(host: str | None, line: bool, image: str,
         return rows
     add("warn", "health", "old worker without a status verb: probing with a "
         "throwaway session; re-run install.sh on it to get status")
+    try:
+        image = need_image(args)
+    except Failure as exc:
+        add("FAIL", "probe", clean(str(exc), 1000))  # it names two paths
+        return rows
     sid = None
     try:
         sid = backend.begin()
@@ -400,18 +646,41 @@ def run_doctor(host: str | None, line: bool, image: str,
     return rows
 
 
+def print_row(state: str, name: str, detail: str) -> None:
+    print(f"{state:<4}  {name:<16} {detail}".rstrip())
+
+
+def print_line(args: argparse.Namespace, text: str) -> None:
+    print(hook_json(text) if args.json else text)
+
+
+def doctor_without_config(args: argparse.Namespace, why: str) -> int:
+    """`doctor` when the settings cannot be read, so nothing else can be checked."""
+    why = clean(why, 1000)
+    if args.line:
+        print_line(args, f"linux-run config: {why}")
+    else:
+        print_row("FAIL", "config", why)
+    return 1
+
+
 def doctor(args: argparse.Namespace) -> int:
-    rows = run_doctor(args.host, args.line, args.image,
-                      LINE_BUDGET if args.line else None)
-    bad = [r for r in rows if r[0] != "ok"]
+    rows = run_doctor(args, LINE_BUDGET if args.line else None)
+    # Failures first, so that a warning cannot hide one from `--line`.
+    bad = sorted((r for r in rows if r[0] != "ok"), key=lambda r: r[0] != "FAIL")
     if args.line:
         if bad:
             state, name, detail = bad[0]
-            text = f"linux-run worker {clean(args.host or '(unset)', 60)}: {clean(detail)}"
-            print(hook_json(text) if args.json else text)
+            host = args.host or "(unset)"
+            if args.host_file and not HOST_RE.match(host):
+                host = "(from config)"
+            # A config path may be long; the other messages keep the usual limit.
+            long = name == "config" or not args.host or args.host_file or args.image_file
+            limit = 1000 if long else 120
+            print_line(args, f"linux-run worker {clean(host, 60)}: {clean(detail, limit)}")
         return 0 if not any(r[0] == "FAIL" for r in rows) else 1
-    for state, name, detail in rows:
-        print(f"{state:<4}  {name:<16} {detail}".rstrip())
+    for row in rows:
+        print_row(*row)
     return 1 if any(r[0] == "FAIL" for r in rows) else 0
 
 
@@ -424,10 +693,10 @@ def hook_json(line: str) -> str:
     })
 
 
-def make_backend(name: str, host: str) -> StaticVm:
+def make_backend(name: str, host: str, host_file: str | None = None) -> StaticVm:
     if name not in BACKENDS:
         raise Failure(f"unknown backend {name!r}; available: {', '.join(BACKENDS)}")
-    return StaticVm(check_host(host))
+    return StaticVm(check_host(host, host_file))
 
 
 def is_secret(parts: tuple[str, ...]) -> bool:
@@ -775,9 +1044,10 @@ def run_docker(backend, args: argparse.Namespace) -> int:
         if args.dest:
             backend.get(sid, Path(args.dest), args.timeout)
         return code
+    image = need_image(args)
     sid = backend.begin()
     try:
-        backend.put(sid, check_image(args.image), Path(args.src or "."),
+        backend.put(sid, image, Path(args.src or "."),
                     args.timeout, args.include_secrets)
         code = backend.docker(sid, argv, args.timeout)
         if args.dest:
@@ -790,7 +1060,9 @@ def run_docker(backend, args: argparse.Namespace) -> int:
             print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
 
 
-def _seconds(value) -> int:
+def _seconds(value) -> int | None:
+    if value == "":
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -818,16 +1090,21 @@ def install_skill(dest: str | None, force: bool) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="linux-run", description=__doc__.split("\n\n")[0])
-    p.add_argument("--host", default=os.environ.get("LINUX_RUN_HOST"),
-                   help="worker ssh alias (default: $LINUX_RUN_HOST)")
+    p = argparse.ArgumentParser(
+        prog="linux-run", description=__doc__.split("\n\n")[0],
+        epilog="Config files: ~/.config/linux-run/config.ini (%APPDATA%\\linux-run\\config.ini "
+               "on Windows) for you, .linux-run.ini for a project (image and timeout only).")
+    # No defaults here: resolve_settings fills what is not given.
+    p.add_argument("--host",
+                   help="worker ssh alias (default: $LINUX_RUN_HOST, else the user config file)")
     p.add_argument("--backend", default=os.environ.get("LINUX_RUN_BACKEND", "static-vm"),
                    help="backend name (default: static-vm)")
-    p.add_argument("--image", default=os.environ.get("LINUX_RUN_IMAGE", DEFAULT_IMAGE),
-                   help=f"container image (default: $LINUX_RUN_IMAGE or {DEFAULT_IMAGE})")
+    p.add_argument("--image",
+                   help="container image (default: $LINUX_RUN_IMAGE, else a config file, "
+                        f"else {DEFAULT_IMAGE})")
     p.add_argument("--timeout", type=_seconds,
-                   default=os.environ.get("LINUX_RUN_TIMEOUT", DEFAULT_TIMEOUT),
-                   help=f"seconds for put, exec, docker and get (default {DEFAULT_TIMEOUT})")
+                   help="seconds for put, exec, docker and get (default: $LINUX_RUN_TIMEOUT, "
+                        f"else a config file, else {DEFAULT_TIMEOUT})")
     sub = p.add_subparsers(dest="verb", required=True)
     sub.add_parser("begin", help="allocate a session and print its id")
     s = sub.add_parser("put", help="send a directory into the session")
@@ -869,13 +1146,31 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.command = command
     try:
-        if args.timeout < 1:
-            raise Failure("--timeout must be at least 1")
-        if args.verb == "doctor":
-            return doctor(args)
-        if args.verb == "install-skill":
+        if args.verb == "install-skill":  # reads no config
             return install_skill(args.dest, args.force)
-        backend = make_backend(args.backend, args.host)
+        try:
+            cwd = Path.cwd()
+        except FileNotFoundError:  # a removed folder has no project file; `end` must work
+            cwd = None
+        try:
+            args.settings, args.warnings = resolve_settings(args, cwd)
+            args.host, args.image, args.timeout = (
+                args.settings[key].value for key in ("host", "image", "timeout"))
+            if args.timeout < 1:
+                raise Failure("--timeout must be at least 1")
+        except Failure as exc:
+            if args.verb != "doctor":
+                raise
+            return doctor_without_config(args, str(exc))
+        # The config file a value came from, so that it is never echoed.
+        args.host_file, args.image_file = (
+            None if src in ("option", "default") or src.startswith("$") else src
+            for src in (args.settings["host"].source, args.settings["image"].source))
+        if args.verb == "doctor":
+            return doctor(args)  # it shows the warnings as rows
+        for warning in args.warnings:
+            print(f"linux-run: warning: {warning}", file=sys.stderr)
+        backend = make_backend(args.backend, args.host, args.host_file)
         if args.verb == "docker":
             return run_docker(backend, args)
         if args.verb == "begin":
@@ -883,14 +1178,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         sid = check_id(args.id)
         if args.verb == "put":
-            size = backend.put(sid, check_image(args.image),
-                               Path(args.src), args.timeout,
+            size = backend.put(sid, need_image(args), Path(args.src), args.timeout,
                                args.include_secrets)
             print(f"sent {size} bytes", file=sys.stderr)
         elif args.verb == "exec":
             if args.file and args.command:
                 raise Failure("give a command after `--` or -f FILE, not both")
-            return backend.exec(sid, check_image(args.image),
+            return backend.exec(sid, need_image(args),
                                 read_script(args), args.timeout)
         elif args.verb == "get":
             count = backend.get(sid, Path(args.dest), args.timeout)

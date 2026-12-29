@@ -37,6 +37,18 @@ def _load():
 lr = _load()
 
 
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path_factory, monkeypatch):
+    """No test sees this machine's config files, variables or current folder."""
+    for var in ("XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.setenv(var, str(tmp_path_factory.mktemp(var.lower())))
+    for var in ("HOST", "IMAGE", "TIMEOUT", "BACKEND"):
+        monkeypatch.delenv(f"LINUX_RUN_{var}", raising=False)
+    cwd = tmp_path_factory.mktemp("cwd")
+    monkeypatch.chdir(cwd)
+    return cwd
+
+
 @pytest.fixture
 def worker(tmp_path, monkeypatch):
     root = tmp_path / "worker"
@@ -265,10 +277,9 @@ def test_cli_runs_as_script(worker, tmp_path):
 
 def test_bad_timeout_env_is_a_clean_error(worker, monkeypatch, capfd):
     monkeypatch.setenv("LINUX_RUN_TIMEOUT", "soon")
-    with pytest.raises(SystemExit) as exc:
-        lr.main(["begin"])
-    assert exc.value.code == 2
-    assert "not a number of seconds" in capfd.readouterr().err
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and "not a number of seconds" in err
+    assert calls(worker) == []
 
 
 def test_ssh_options_block_tty_and_forwarding(worker, capfd):
@@ -374,7 +385,7 @@ def test_doctor_healthy(worker, pinned, capfd):
     code, out, _ = run(capfd, "doctor")
     assert code == 0
     states = [ln.split()[0] for ln in out.splitlines()]
-    assert states == ["ok"] * 5
+    assert states == ["ok"] * 8  # three of them are the config rows
     assert "firstboot=done" in out and "worker@host-a" in out
     assert [c["words"][0] for c in calls(worker)] == ["status"]  # no session made
 
@@ -492,8 +503,11 @@ def test_doctor_no_host(worker, monkeypatch, capfd):
     monkeypatch.delenv("LINUX_RUN_HOST")
     code, out, _ = run(capfd, "doctor")
     assert code == 1 and "LINUX_RUN_HOST is not set" in out and calls(worker) == []
+    assert str(lr.user_config_path()) in out
     code, out, _ = run(capfd, "doctor", "--line")
-    assert code == 1 and "LINUX_RUN_HOST" in out
+    assert code == 1 and "LINUX_RUN_HOST" in out and str(lr.user_config_path()) in out
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and "LINUX_RUN_HOST" in err and str(lr.user_config_path()) in err
 
 
 def test_doctor_unpinned_host_key_stops_before_connecting(worker, monkeypatch, capfd):
@@ -1211,6 +1225,626 @@ def test_install_skill_default_folder(tmp_path, monkeypatch, capfd):
     assert (tmp_path / ".claude" / "skills" / "linux-run" / "linux_run.py").is_file()
 
 
+# --- config files ------------------------------------------------------------
+
+def write_config(path: Path, *lines: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(("[linux-run]", *lines, "")), encoding="utf-8")
+    return path
+
+
+def user_file(*lines: str) -> Path:
+    return write_config(lr.user_config_path(), *lines)
+
+
+def project_file(folder: Path, *lines: str) -> Path:
+    return write_config(folder / ".linux-run.ini", *lines)
+
+
+def exec_words(capfd, root: Path, *opts: str) -> list[str]:
+    """The words the worker got for one `exec`: verb, id, image, seconds."""
+    code, _, err = run(capfd, *opts, "exec", SID, "--", "true")
+    assert code == 0, err
+    return calls(root)[-1]["words"]
+
+
+@pytest.fixture
+def session(worker, capfd):
+    run(capfd, "begin")
+    return worker
+
+
+def test_user_file_replaces_environment(session, monkeypatch, capfd):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user_file("host = host-b", "image = debian:12", "timeout = 90")
+    assert exec_words(capfd, session) == ["exec", SID, "debian:12", "90"]
+    assert calls(session)[-1]["host"] == "host-b"
+
+
+@pytest.mark.parametrize("key,index,values,default", [
+    ("image", 2, ["img:option", "img:env", "img:project", "img:user"], "ubuntu:24.04"),
+    ("timeout", 3, ["11", "22", "33", "44"], "600"),
+])
+def test_precedence_option_env_project_user_default(
+        session, isolated_config, monkeypatch, capfd, key, index, values, default):
+    var = f"LINUX_RUN_{key.upper()}"
+    monkeypatch.setenv(var, values[1])
+    project = project_file(isolated_config, f"{key} = {values[2]}")
+    user = user_file(f"{key} = {values[3]}", "project_images = img:project")
+    assert exec_words(capfd, session, f"--{key}", values[0])[index] == values[0]
+    assert exec_words(capfd, session)[index] == values[1]
+    monkeypatch.delenv(var)
+    assert exec_words(capfd, session)[index] == values[2]
+    project.unlink()
+    assert exec_words(capfd, session)[index] == values[3]
+    user.unlink()
+    assert exec_words(capfd, session)[index] == default
+
+
+def test_settings_name_their_source(isolated_config, monkeypatch):
+    monkeypatch.setenv("LINUX_RUN_HOST", "host-e")
+    project = project_file(isolated_config, "timeout = 33")
+    args = lr.build_parser().parse_args(["begin"])
+    settings, warnings = lr.resolve_settings(args, isolated_config)
+    assert warnings == []
+    assert settings == {"host": ("host-e", "$LINUX_RUN_HOST"),
+                        "image": ("ubuntu:24.04", "default"),
+                        "timeout": (33, str(project))}
+    user = user_file("image = debian:12")
+    args = lr.build_parser().parse_args(["--host", "host-o", "begin"])
+    settings, _ = lr.resolve_settings(args, isolated_config)
+    assert settings["host"] == ("host-o", "option")
+    assert settings["image"] == ("debian:12", str(user))
+
+
+def test_empty_value_counts_as_unset(session, isolated_config, monkeypatch, capfd):
+    user_file("host = host-b", "image = debian:12", "timeout = 90")
+    project_file(isolated_config, "image =", "timeout =")
+    for var in ("HOST", "IMAGE", "TIMEOUT"):
+        monkeypatch.setenv(f"LINUX_RUN_{var}", "")
+    words = exec_words(capfd, session, "--host", "", "--image", "", "--timeout", "")
+    assert words == ["exec", SID, "debian:12", "90"]
+    assert calls(session)[-1]["host"] == "host-b"
+    user_file("host =", "image =", "timeout =")
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and "no worker" in err
+
+
+def test_project_file_search_stops_at_git_root(session, tmp_path, monkeypatch, capfd):
+    root = tmp_path / "repo"
+    sub = root / "a" / "b"
+    sub.mkdir(parents=True)
+    (root / ".git").mkdir()
+    monkeypatch.chdir(sub)
+    project_file(tmp_path, "timeout = 11")  # above the root: never read
+    assert exec_words(capfd, session)[3] == "600"
+    project_file(root, "timeout = 22")
+    assert exec_words(capfd, session)[3] == "22"
+    project_file(root / "a", "timeout = 33")  # nearest wins
+    assert exec_words(capfd, session)[3] == "33"
+
+
+def test_project_file_search_takes_a_git_file_as_the_root(tmp_path):
+    sub = tmp_path / "tree" / "sub"
+    sub.mkdir(parents=True)
+    (tmp_path / "tree" / ".git").write_text("gitdir: elsewhere\n")
+    project_file(tmp_path, "timeout = 11")
+    assert lr.find_project_config(sub) is None
+
+
+def test_project_file_search_current_folder_only_outside_git(tmp_path):
+    sub = tmp_path / "plain" / "sub"
+    sub.mkdir(parents=True)
+    project_file(tmp_path / "plain", "timeout = 11")
+    assert lr.find_project_config(sub) is None
+    here = project_file(sub, "timeout = 22")
+    assert lr.find_project_config(sub) == here
+
+
+@pytest.mark.parametrize("key", ["host", "project_images"])
+def test_project_file_cannot_set_host_or_project_images(
+        session, isolated_config, capfd, key):
+    path = project_file(isolated_config, f"{key} = s3cret")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 0
+    assert f"linux-run: warning: {path}: {key} " in err and "s3cret" not in err
+    assert calls(session)[-1]["host"] == "host-a"
+
+
+@pytest.mark.parametrize("make", [user_file, None])
+def test_unknown_keys_and_sections_warn_without_quoting(
+        session, isolated_config, capfd, make):
+    lines = ("s3cret_key = 1", "[s3cret_section]", "[DEFAULT]", "image = s3cret")
+    path = make(*lines) if make else project_file(isolated_config, *lines)
+    code, out, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 0 and "ran: ubuntu:24.04" in out
+    assert err.count(f"{path}: unknown key or section ignored") == 1
+    assert err.count("warning:") == 1 and "s3cret" not in err
+
+
+@pytest.mark.parametrize("content", [
+    b"[linux-run]\n#" + b"x" * (64 * 1024),
+    b"[linux-run]\nimage = s3cret\xff\n",
+    b"[linux-run]\ns3cret\n",
+    b"s3cret = 1\n",
+    b"[linux-run]\nimage = a\nimage = s3cret\n",
+    b"[other]\ntoken = s3cret\n",
+    b"[linux-run]\ntimeout = s3cret\n",
+    b"[linux-run]\ntimeout = 0\n",
+    b"[linux-run]\ntimeout = -5\n",
+    b"[linux-run]\ntimeout = 1.5\n",
+    b"[linux-run]\ntimeout = " + b"9" * 5000 + b"\n",
+    None,  # a folder in the file's place
+], ids=["too-big", "not-utf8", "not-ini", "no-header", "duplicate", "wrong-header",
+        "timeout-word", "timeout-zero", "timeout-negative", "timeout-fraction",
+        "timeout-huge", "not-a-file"])
+@pytest.mark.parametrize("where", ["user", "project"])
+def test_broken_file_stops_without_quoting_it(
+        worker, isolated_config, capfd, where, content):
+    path = (lr.user_config_path() if where == "user"
+            else isolated_config / ".linux-run.ini")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if content is None:
+        path.mkdir()
+    else:
+        path.write_bytes(content)
+    code, out, err = run(capfd, "begin")
+    assert code == 2 and str(path) in err
+    assert "s3cret" not in out + err and "99999" not in err
+    assert calls(worker) == []
+
+
+def test_unreadable_file_stops(worker, monkeypatch, capfd):
+    path = user_file("image = s3cret")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(lr.Path, "open", refuse)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and str(path) in err and "s3cret" not in err
+    assert calls(worker) == []
+
+
+def test_bom_and_crlf_are_read(session, capfd):
+    path = lr.user_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xef\xbb\xbf[linux-run]\r\nimage = debian:12\r\n")
+    assert exec_words(capfd, session)[2] == "debian:12"
+
+
+def test_project_timeout_is_capped(session, isolated_config, capfd):
+    path = project_file(isolated_config, "timeout = 999999")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 0 and f"linux-run: warning: {path}: timeout" in err
+    args = lr.build_parser().parse_args(["begin"])
+    assert lr.resolve_settings(args, isolated_config)[0]["timeout"].value == 7200
+
+
+def test_install_skill_ignores_a_broken_file(isolated_config, tmp_path, capfd):
+    (isolated_config / ".linux-run.ini").write_bytes(b"not ini")
+    path = lr.user_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"not ini")
+    code, _, err = run(capfd, "install-skill", "--dest", str(tmp_path / "skill"))
+    assert code == 0 and "linux-run.ini" not in err and "config.ini" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
+def test_end_works_when_the_current_folder_is_gone(session, tmp_path, monkeypatch, capfd):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    code, _, err = run(capfd, "end", SID)
+    assert code == 0, err
+    assert calls(session)[-1]["words"] == ["end", SID]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX config folder")
+def test_user_config_path_ignores_a_relative_xdg_folder(monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    assert lr.user_config_path() == Path.home() / ".config" / "linux-run" / "config.ini"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows config folder")
+def test_user_config_path_needs_appdata_on_windows(monkeypatch):
+    monkeypatch.delenv("APPDATA")
+    assert lr.user_config_path() is None
+
+
+@pytest.mark.parametrize("line", ["a" + " " * 65000 + "b", "#" + "x" * 1024])
+def test_a_long_line_is_refused_before_parsing(worker, monkeypatch, capfd, line):
+    path = user_file(line)
+
+    def parse(*args, **kwargs):
+        raise AssertionError("parsed")
+
+    monkeypatch.setattr(lr.configparser.ConfigParser, "read_string", parse)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and f"{path}: a line is over 1024 characters" in err
+    assert calls(worker) == []
+
+
+def test_a_line_of_1024_characters_is_read(session, capfd):
+    path = lr.user_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"[linux-run]\r\n#" + b"x" * 1023 + b"\r\nimage = debian:12\r\n")
+    assert exec_words(capfd, session)[2] == "debian:12"
+
+
+@pytest.mark.parametrize("argv", [
+    ["begin"], ["doctor"], ["doctor", "--line"], ["doctor", "--line", "--json"],
+])
+def test_bad_host_from_a_file_is_not_echoed(worker, monkeypatch, capfd, argv):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    path = user_file("host = s3cret host")
+    code, out, err = run(capfd, *argv)
+    assert code != 0 and "s3cret" not in out + err
+    if "--json" not in argv:  # JSON escapes a Windows path
+        assert f"bad value for host in {path}" in out + err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("argv", [
+    ["put", SID], ["exec", SID, "--", "true"], ["docker", "--", "images"],
+])
+def test_bad_image_from_a_file_is_not_echoed(worker, capfd, argv):
+    if argv[0] != "docker":
+        run(capfd, "begin")
+    path = user_file("image = S3cret")
+    code, out, err = run(capfd, *argv)
+    assert code == 2 and f"bad value for image in {path}" in err
+    assert "S3cret" not in out + err
+    expected = [] if argv[0] == "docker" else ["begin"]
+    assert [c["words"][0] for c in calls(worker)] == expected
+
+
+def test_bad_image_from_a_file_does_not_block_other_verbs(session, capfd):
+    user_file("image = S3cret")
+    assert run(capfd, "end", SID)[0] == 0
+
+
+def test_old_worker_probe_does_not_send_a_bad_image_from_a_file(
+        worker, pinned, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    path = user_file("image = S3cret")
+    code, out, err = run(capfd, "doctor")
+    assert code == 1 and f"bad value for image in {path}" in out
+    assert "S3cret" not in out + err
+    assert [c["words"][0] for c in calls(worker)] == ["status"]
+
+
+@pytest.mark.parametrize("key,message", [
+    ("HOST", "bad host 's3cret value'"), ("IMAGE", "bad image name 's3cret value'"),
+])
+def test_bad_value_from_the_environment_keeps_its_message(
+        session, monkeypatch, capfd, key, message):
+    user_file("host = host-b", "image = debian:12")
+    monkeypatch.setenv(f"LINUX_RUN_{key}", "s3cret value")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and message in err
+
+
+@pytest.mark.parametrize("content", [b"s3cret = 1\n", b"[other]\ns3cret = 1\n"])
+def test_missing_header_has_its_own_message(worker, capfd, content):
+    path = lr.user_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and f"{path}: no [linux-run] header" in err
+    assert "s3cret" not in err
+
+
+@pytest.mark.parametrize("where", ["user", "project"])
+def test_file_that_cannot_be_examined_is_broken(
+        worker, isolated_config, monkeypatch, capfd, where):
+    path = (user_file() if where == "user"
+            else project_file(isolated_config.resolve()))
+    real = os.lstat
+
+    def refuse(target, *args, **kwargs):
+        if str(target) == str(path):
+            raise PermissionError(13, "denied")
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(lr.os, "lstat", refuse)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and f"{path}: cannot be examined" in err
+    assert calls(worker) == []
+
+
+def refusal(project: Path, image: str) -> str:
+    return (f"project file {project} asks for image {image}, which is not allowed; "
+            f"if you trust it, add it to project_images under [linux-run] in "
+            f"{lr.user_config_path()}, or pass --image")
+
+
+IMAGE_CALLS = [["put", SID], ["exec", SID, "--", "true"], ["docker", "--", "build", "."]]
+
+
+@pytest.mark.parametrize("argv", IMAGE_CALLS)
+@pytest.mark.parametrize("user", [None, "image = debian:12", "project_images =",
+                                  "project_images = other:1"])
+def test_project_image_refused_by_default(worker, isolated_config, capfd, argv, user):
+    path = project_file(isolated_config, "image = evil:1")
+    if user:
+        user_file(user)
+    code, _, err = run(capfd, *argv)
+    assert code == 2 and refusal(path, "evil:1") in err
+    assert calls(worker) == []
+
+
+def test_refused_image_does_not_block_begin_get_end_or_docker_id(
+        worker, isolated_config, tmp_path, capfd):
+    project_file(isolated_config, "image = evil:1")
+    for argv in (["begin"], ["docker", "--id", SID, "--", "images"],
+                 ["get", SID, "--dest", str(tmp_path / "out")], ["end", SID]):
+        code, _, err = run(capfd, *argv)
+        assert code == 0, err
+    assert [c["words"][0] for c in calls(worker)] == ["begin", "docker", "get", "end"]
+
+
+@pytest.mark.parametrize("image,patterns,allowed", [
+    ("ghcr.io/me/a", ["ghcr.io/me/a"], True),
+    ("ghcr.io/me/a:latest", ["ghcr.io/me/a"], False),
+    ("ghcr.io/me/a", ["ghcr.io/me/a:latest"], False),
+    ("ghcr.io/me/a:1", ["ghcr.io/me/*"], True),
+    ("ghcr.io/me-evil/a", ["ghcr.io/me/*"], False),
+    ("evil/ghcr.io/me/a", ["ghcr.io/me/*"], False),
+    ("ghcr.io/me/a", ["ghcr.io/*/a"], False),  # * only counts at the end
+    ("ghcr.io/me/a", ["ghcr.io/me/?"], False),
+    ("b:1", ["a:1, b:1,"], True),
+    ("b:1", ["", "  a:1", "  b:1"], True),
+    ("c:1", ["a:1, b:1,", "  d:1"], False),
+    ("anything:1", ["*"], True),
+    ("b:1", ["a:1 b:1\tc:1"], True),
+    ("c:1", ["a:1 b:1\tc:1"], True),
+    ("d:1", ["a:1 b:1\tc:1"], False),
+])
+def test_project_image_allow_list(
+        session, isolated_config, capfd, image, patterns, allowed):
+    path = project_file(isolated_config, f"image = {image}")
+    user_file("project_images = " + patterns[0], *patterns[1:])
+    if allowed:
+        assert exec_words(capfd, session)[2] == image
+    else:
+        code, _, err = run(capfd, "exec", SID, "--", "true")
+        assert code == 2 and refusal(path, image) in err
+        assert len(calls(session)) == 1  # only the fixture's begin
+
+
+def test_option_or_environment_beats_a_refused_image(
+        session, isolated_config, monkeypatch, capfd):
+    project_file(isolated_config, "image = evil:1")
+    assert exec_words(capfd, session, "--image", "img:option")[2] == "img:option"
+    monkeypatch.setenv("LINUX_RUN_IMAGE", "img:env")
+    assert exec_words(capfd, session)[2] == "img:env"
+
+
+@pytest.mark.parametrize("argv", IMAGE_CALLS)
+@pytest.mark.parametrize("patterns", ["", "*"])
+@pytest.mark.parametrize("image", ["-x", "S3cret\x1b[31m"])
+def test_allowed_project_image_still_checked_as_an_image_name(
+        worker, isolated_config, capfd, argv, patterns, image):
+    path = project_file(isolated_config, f"image = {image}")
+    user_file(f"project_images = {patterns}")
+    code, out, err = run(capfd, *argv)
+    assert code == 2 and f"bad value for image in {path}\n" in err
+    assert "S3cret" not in out + err
+    assert calls(worker) == []
+
+
+def test_project_file_cannot_allow_its_own_image(worker, isolated_config, capfd):
+    path = project_file(isolated_config, "image = evil:1", "project_images = *")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and refusal(path, "evil:1") in err
+    assert calls(worker) == []
+
+
+def test_refused_image_leaves_no_value_in_the_settings(isolated_config):
+    path = project_file(isolated_config, "image = evil:1")
+    user_file("image = debian:12")
+    args = lr.build_parser().parse_args(["begin"])
+    settings, _ = lr.resolve_settings(args, isolated_config)
+    assert settings["image"] == (None, str(path))
+    assert args.image_refusal == refusal(path, "evil:1")
+
+
+def test_old_worker_probe_refuses_a_project_image(
+        worker, pinned, isolated_config, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    path = project_file(isolated_config, "image = evil:1")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 1 and refusal(path, "evil:1") in out  # not cut short
+    assert [c["words"][0] for c in calls(worker)] == ["status"]
+    user_file("project_images = evil:1")
+    assert run(capfd, "doctor")[0] == 0
+    assert calls(worker)[-2]["words"][2] == "evil:1"
+
+
+@pytest.mark.parametrize("image", [
+    "ghcr.io/me/../evil/a", "ghcr.io/me/..", "ghcr.io/me/..:1", "ghcr.io/me/..@sha256:0"])
+@pytest.mark.parametrize("patterns", ["ghcr.io/me/*", "*", None])
+def test_project_image_with_a_parent_component_is_refused(
+        worker, isolated_config, capfd, image, patterns):
+    path = project_file(isolated_config, f"image = {image}")
+    user_file(f"project_images = {patterns or image}")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and f"bad value for image in {path}\n" in err
+    assert calls(worker) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such folder names")
+@pytest.mark.parametrize("lines,code", [
+    (["image = evil:1"], 2),       # refused
+    (["image = -x"], 2),           # bad value
+    (["timeout = x"], 2),          # broken file
+    (["image = ok:1", "host = h"], 0),       # warnings
+    (["image = ok:1", "other = 1"], 0),
+    (["image = ok:1", "timeout = 999999"], 0),
+])
+def test_config_paths_are_shown_without_control_characters(
+        session, tmp_path, monkeypatch, capfd, lines, code):
+    folder = tmp_path / "caf\u00e9 \x1b[31m\n\u202e"
+    project_file(folder, *lines)
+    monkeypatch.chdir(folder)
+    user_file("project_images = ok:1")
+    got, _, err = run(capfd, "exec", SID, "--", "true")
+    assert got == code
+    assert f"{tmp_path}/caf\u00e9 ?[31m??/.linux-run.ini" in err
+    assert "\x1b" not in err and "\u202e" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such folder names")
+def test_user_file_path_is_shown_without_control_characters(
+        worker, isolated_config, tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "\x1b[31m"))
+    project_file(isolated_config, "image = evil:1")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and "?[31m/linux-run/config.ini" in err and "\x1b" not in err
+
+
+@pytest.mark.parametrize("lines", [
+    ["ghcr.io/s3cret/a ; was *"], ["ghcr.io/s3cret/a # was *"], ["s3cret:1;b:1"],
+    ["s3cret:1#x"], ["", "  s3cret:1", "  b:1 # *"],
+    ["ghcr.io/s3cret/ *"], ["*, s3cret:1"], ["", "  s3cret:1", "  *"],
+])
+def test_unclear_project_images_is_a_broken_file(worker, isolated_config, capfd, lines):
+    project_file(isolated_config, "image = evil:1")
+    path = user_file("project_images = " + lines[0], *lines[1:])
+    code, out, err = run(capfd, "begin")
+    assert code == 2 and f"broken config file {path}: project_images " in err
+    assert "s3cret" not in out + err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("lines", [
+    ["", "  a:1", "  # was *", "  ; or *", "# *", "  ok:1"], ["*"], ["*,"], ["", "  *"],
+])
+def test_project_images_with_comment_lines_or_a_lone_star(
+        session, isolated_config, capfd, lines):
+    path = project_file(isolated_config, "image = ok:1")
+    user_file("project_images = " + lines[0], *lines[1:])
+    assert exec_words(capfd, session)[2] == "ok:1"
+    if len(lines) > 2:  # the stars in the comments allow nothing
+        project_file(isolated_config, "image = evil:1")
+        code, _, err = run(capfd, "exec", SID, "--", "true")
+        assert code == 2 and refusal(path, "evil:1") in err
+
+
+@pytest.mark.parametrize("bad", ["image", "host"])
+def test_doctor_prints_a_path_the_console_cannot_encode(
+        worker, pinned, tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    folder = tmp_path / "\u65e5\u672c"
+    if bad == "image":
+        project_file(folder, "image = evil:1")
+        monkeypatch.chdir(folder)
+    else:
+        monkeypatch.delenv("LINUX_RUN_HOST")
+        for var in ("XDG_CONFIG_HOME", "APPDATA"):
+            monkeypatch.setenv(var, str(folder))
+        user_file("host = s3cret host")
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    code = lr.main(["doctor"])
+    sys.stdout.flush()
+    out = raw.getvalue().decode("cp1252")
+    assert code == 1 and "??" in out
+    assert ("or pass --image" if bad == "image" else "bad value for host in ") in out
+
+
+def test_doctor_shows_each_value_and_its_source(
+        worker, pinned, isolated_config, monkeypatch, capfd):
+    def config_rows(*argv):
+        code, out, err = run(capfd, *argv, "doctor")
+        assert (code, err) == (0, ""), out
+        return out.splitlines()[:3]
+
+    row = "ok    config           ".__add__
+    assert config_rows() == [row("host host-a ($LINUX_RUN_HOST)"),
+                             row("image ubuntu:24.04 (default)"),
+                             row("timeout 600 (default)")]
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user = user_file("host = host-b", "image = debian:12")
+    project = project_file(isolated_config.resolve(), "timeout = 33")
+    assert config_rows() == [row(f"host host-b ({user})"),
+                             row(f"image debian:12 ({user})"),
+                             row(f"timeout 33 ({project})")]
+    assert config_rows("--image", "img:1")[1] == row("image img:1 (option)")
+
+
+def test_doctor_shows_config_warnings_as_rows(worker, pinned, isolated_config, capfd):
+    path = project_file(isolated_config.resolve(), "host = s3cret")
+    warning = f"{path}: host cannot be set in a project file; ignored"
+    code, out, err = run(capfd, "doctor")
+    assert (code, err) == (0, "") and f"warn  config           {warning}\n" in out
+    code, out, err = run(capfd, "doctor", "--line")
+    assert (code, err) == (0, "") and out == f"linux-run worker host-a: {warning}\n"
+
+
+def test_doctor_line_names_a_failure_before_a_warning(
+        worker, pinned, isolated_config, monkeypatch, capfd):
+    project_file(isolated_config, "host = h")
+    monkeypatch.setenv("FAKE_STATUS", "firstboot=done\ndocker=down\ndisk_free_mb=9000\n")
+    code, out, _ = run(capfd, "doctor", "--line")
+    assert code == 1 and "docker is down" in out
+
+
+@pytest.mark.parametrize("form", [[], ["--line"], ["--line", "--json"]])
+@pytest.mark.parametrize("where", ["user", "project"])
+def test_doctor_reports_a_broken_file(worker, isolated_config, capfd, where, form):
+    path = (user_file("timeout = s3cret") if where == "user"
+            else project_file(isolated_config.resolve(), "timeout = s3cret"))
+    message = f"broken config file {path}: timeout must be a whole number of at least 1"
+    code, out, err = run(capfd, "doctor", *form)
+    assert (code, err) == (1, "") and out.count("\n") == 1 and "s3cret" not in out
+    if not form:
+        assert out == f"FAIL  config           {message}\n"
+    elif form == ["--line"]:
+        assert out == f"linux-run config: {message}\n"
+    else:
+        assert json.loads(out)["systemMessage"] == f"linux-run config: {message}"
+    assert calls(worker) == []
+
+
+def test_doctor_reports_a_refused_image(worker, pinned, isolated_config, capfd):
+    path = project_file(isolated_config.resolve(), "image = evil:1", "host = h")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 1 and f"FAIL  config           {refusal(path, 'evil:1')}\n" in out
+    assert "image evil:1" not in out.replace(refusal(path, "evil:1"), "")
+
+
+@pytest.mark.parametrize("form", [["--line"], ["--line", "--json"]])
+@pytest.mark.parametrize("image", ["evil.example/run-me:1", "-run-me"])
+def test_doctor_line_keeps_a_project_image_out(
+        worker, pinned, isolated_config, capfd, image, form):
+    project_file(isolated_config, f"image = {image}", "host = h")
+    code, out, err = run(capfd, "doctor", *form)
+    assert (code, err) == (1, "")
+    line = json.loads(out)["systemMessage"] if "--json" in form else out.rstrip("\n")
+    # Not hidden by the host warning, and nothing the project chose.
+    assert line == ("linux-run worker host-a: the project file asks for an image "
+                    "that is not allowed; run linux-run doctor")
+    assert "run-me" not in out and "project_images" not in out
+
+
+def test_doctor_line_silent_with_config_only(worker, pinned, monkeypatch, capfd):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user_file("host = host-b", "image = debian:12", "timeout = 90")
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+def test_help_names_the_config_files(capsys):
+    with pytest.raises(SystemExit):
+        lr.build_parser().parse_args(["--help"])
+    out = capsys.readouterr().out
+    for name in ("~/.config/linux-run/config.ini", "%APPDATA%\\linux-run\\config.ini",
+                 ".linux-run.ini"):
+        assert name in out
+
+
 # --- Windows: no program from the current folder -------------------------------
 
 def test_program_search_on_windows_keeps_only_absolute_folders(monkeypatch):
@@ -1219,8 +1853,9 @@ def test_program_search_on_windows_keeps_only_absolute_folders(monkeypatch):
     monkeypatch.setenv("PATH", ";".join([
         "", ".", "bin", r"..\bin", r"\rooted", "C:", r"C:bin", " ", r"%X%\bin", '""', '"bin"',
         r"C:\Windows", "D:/tools", r'"C:\Program Files\Git\cmd"', r"\\server\share\bin", ""]))
-    # main() must do it before anything runs; --timeout 0 stops it right after.
-    assert lr.main(["--timeout", "0", "doctor"]) == 2
+    # main() must do it before anything runs; --help stops it right after.
+    with pytest.raises(SystemExit):
+        lr.main(["--help"])
     assert os.environ["NoDefaultCurrentDirectoryInExePath"] == "1"
     assert os.environ["PATH"].split(";") == [
         r"C:\Windows", "D:/tools", r"C:\Program Files\Git\cmd", r"\\server\share\bin"]
@@ -1230,7 +1865,8 @@ def test_program_search_elsewhere_is_left_alone(monkeypatch):
     monkeypatch.setattr(lr.os, "name", "posix")
     monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "before")
     monkeypatch.setenv("PATH", ":bin:/usr/bin")
-    assert lr.main(["--timeout", "0", "doctor"]) == 2
+    with pytest.raises(SystemExit):
+        lr.main(["--help"])
     assert os.environ["PATH"] == ":bin:/usr/bin"
     assert os.environ["NoDefaultCurrentDirectoryInExePath"] == "before"
 
