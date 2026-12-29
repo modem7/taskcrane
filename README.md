@@ -185,7 +185,9 @@ git clone --branch vX.Y.Z https://github.com/modem7/taskcrane taskcrane-vX.Y.Z
 sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
 ```
 
-It needs a finished install, and no `--key`. Your keys, the filter setting, the allow list and the images you added stay, and rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+[Behind a proxy](#behind-a-proxy), use `sudo --preserve-env=http_proxy,https_proxy,no_proxy`.
+
+It needs a finished install, and no `--key`. Your keys, the filter setting, the allow list and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
 
 **Uninstall the worker.** On the worker, from a release that has the option:
 
@@ -304,7 +306,7 @@ If the filter should be on and its rules are not loaded, the worker refuses `put
 sudo systemctl restart taskcrane-egress
 ```
 
-**Turn the filter off.** Run the installer with `--allow-lan`. Running it again without that option turns the filter back on.
+**Turn the filter off.** Run the installer with `--allow-lan`. A later run with `--key` but without `--allow-lan` turns the filter back on; `--upgrade` keeps the setting.
 
 ```sh
 sudo ./install.sh --key <public-key-file> --allow-lan
