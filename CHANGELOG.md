@@ -6,7 +6,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `linux-run run` does a whole job in one call: `begin`, `put`, `exec`, `get` (with `--dest`) and `end`. It ends the session after a failure or Ctrl-C too.
+- `--only PATTERN` and `--changed` on `run`, `get` and `docker` write only the chosen files.
+- `--json` on `run`, `get` and `docker` prints one JSON object on stdout and sends the job's output to stderr.
 - A Claude Code plugin that holds the skill and the client: `claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.6.0"`. The skill is `taskcrane:linux-run`. If you used `install-skill`, delete `~/.claude/skills/linux-run` after installing the plugin.
+
+### Fixed
+
+- `get` stops with an error on an archive that claims more than it holds, instead of running without end.
 
 ## [0.5.0] - 2026-12-29
 

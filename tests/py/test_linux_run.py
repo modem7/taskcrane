@@ -9,10 +9,12 @@ Runs on Windows and Linux: no shell, docker or real ssh is used. The fake
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -1966,3 +1968,943 @@ def test_a_planted_program_is_not_run(tmp_path, entry):
     r = subprocess.run([sys.executable, "-c", code, str(SCRIPT)], cwd=tmp_path, env=env,
                        capture_output=True, text=True, timeout=60)
     assert "--timeout must be" in r.stdout and "PLANTED" not in r.stdout
+
+
+def verbs(root: Path) -> list[str]:
+    return [c["words"][0] for c in calls(root)]
+
+
+def raising(exc: BaseException):
+    def fail(*args, **kwargs):
+        raise exc
+    return fail
+
+
+@pytest.mark.parametrize("with_dest", [False, True])
+def test_run_does_the_five_steps(worker, tmp_path, capfd, with_dest):
+    src = tmp_path / "proj"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    dest = tmp_path / "out"
+    opts = ["--dest", str(dest)] if with_dest else []
+    code, out, _ = run(capfd, "run", "--src", str(src), *opts, "--", "echo", "two words")
+    assert code == 0 and "ran: ubuntu:24.04" in out
+    assert (worker / "last-script").read_text() == "set -e\necho 'two words'\n"
+    assert verbs(worker) == ["begin", "put", "exec", *(["get"] if with_dest else []), "end"]
+    assert (dest / "a.txt").exists() == with_dest
+    assert not (worker / "work" / SID).exists()
+
+
+def test_run_sends_the_current_folder_and_a_script_file(worker, isolated_config, tmp_path, capfd):
+    (isolated_config / "here.txt").write_text("x")
+    script = tmp_path / "job.sh"
+    script.write_bytes(b"make\r\n")
+    dest = tmp_path / "out"
+    assert run(capfd, "run", "--dest", str(dest), "-f", str(script))[0] == 0
+    assert (worker / "last-script").read_bytes() == b"make\n"
+    assert (dest / "here.txt").exists()
+
+
+def test_run_holds_back_secrets_unless_asked(worker, tmp_path, capfd):
+    src = tmp_path / "proj"
+    src.mkdir()
+    (src / ".env").write_text("A=1")
+    for flags, sent in (([], False), (["--include-secrets"], True)):
+        dest = tmp_path / f"out{sent}"
+        assert run(capfd, "run", "--src", str(src), "--dest", str(dest), *flags, "--", "true")[0] == 0
+        assert (dest / ".env").exists() == sent
+
+
+def test_run_exits_with_the_commands_code_and_still_gets(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    code = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "false")[0]
+    assert code == 3
+    assert verbs(worker) == ["begin", "put", "exec", "get", "end"]
+
+
+@pytest.mark.parametrize("fail,rc,code,ran", [
+    ("begin", "0", 2, ["begin"]),
+    ("put", "0", 2, ["begin", "put", "end"]),
+    ("exec", "0", 2, ["begin", "put", "exec", "get", "end"]),  # its exit code is the answer
+    ("get", "0", 2, ["begin", "put", "exec", "get", "end"]),
+    ("get", "3", 3, ["begin", "put", "exec", "get", "end"]),
+])
+def test_run_ends_after_a_failed_step(worker, monkeypatch, tmp_path, capfd, fail, rc, code, ran):
+    monkeypatch.setenv("FAKE_FAIL", fail)
+    monkeypatch.setenv("FAKE_STDERR", "boom")
+    monkeypatch.setenv("FAKE_EXEC_RC", rc)
+    got, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert got == code and "boom" in err
+    assert verbs(worker) == ran
+
+
+def test_run_does_not_get_when_exec_raises(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", raising(lr.Failure("exec timed out", 124)))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert code == 124 and "exec timed out" in err
+    assert verbs(worker) == ["begin", "put", "end"]
+
+
+@pytest.mark.parametrize("rc,code", [("0", 1), ("3", 3)])
+@pytest.mark.parametrize("error", [
+    tarfile.ReadError("cut short"), OSError("disk full"), ValueError("bad"),
+    subprocess.TimeoutExpired("ssh", 5),
+])
+def test_run_reports_a_local_get_error(worker, monkeypatch, tmp_path, capfd, rc, code, error):
+    monkeypatch.setenv("FAKE_EXEC_RC", rc)
+    monkeypatch.setattr(lr.StaticVm, "get", raising(error))
+    got, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert got == code and f"linux-run: {type(error).__name__}: " in err
+    assert verbs(worker)[-1] == "end"
+
+
+@pytest.mark.parametrize("opts,argv,msg", [
+    ([], [], "run needs a command"),
+    ([], ["-f", "job.sh", "--", "true"], "not both"),
+    (["--image", "Bad Image"], ["--", "true"], "bad image name"),
+    ([], ["-f", "missing.sh"], "missing.sh"),
+    ([], ["--src", "missing", "--", "true"], "--src missing is not a directory"),
+])
+def test_run_refuses_before_begin(worker, capfd, opts, argv, msg):
+    code, _, err = run(capfd, *opts, "run", *argv)
+    assert code != 0 and msg in err
+    assert calls(worker) == []
+
+
+def test_run_refuses_a_project_image_before_begin(worker, isolated_config, capfd):
+    project_file(isolated_config, "image = evil/image")
+    code, _, err = run(capfd, "run", "--", "true")
+    assert code == 2 and "which is not allowed" in err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("step", ["put", "exec", "get"])
+def test_run_ends_after_ctrl_c(worker, monkeypatch, tmp_path, capfd, step):
+    monkeypatch.setattr(lr.StaticVm, step, raising(KeyboardInterrupt()))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert code == 130 and "linux-run: interrupted" in err
+    assert verbs(worker)[-1] == "end"
+    assert not (worker / "work" / SID).exists()
+
+
+def test_run_ctrl_c_during_begin_has_nothing_to_end(worker, monkeypatch, capfd):
+    monkeypatch.setattr(lr.StaticVm, "begin", raising(KeyboardInterrupt()))
+    code, _, err = run(capfd, "run", "--", "true")
+    assert code == 130 and "linux-run: interrupted" in err and "by hand" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot catch a terminate")
+def test_run_sigterm_ends_the_session(worker, monkeypatch, tmp_path, capfd):
+    def terminated(*args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+        return 0
+
+    def before(signum, frame):  # without `run`'s handler the test fails, not dies
+        pass
+
+    old = signal.signal(signal.SIGTERM, before)
+    try:
+        monkeypatch.setattr(lr.StaticVm, "exec", terminated)
+        code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
+        assert signal.getsignal(signal.SIGTERM) is before
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert code == 130 and "linux-run: interrupted" in err
+    assert verbs(worker)[-1] == "end"
+
+
+@pytest.mark.parametrize("error", [
+    lr.Failure("end failed: boom"), KeyboardInterrupt(), subprocess.TimeoutExpired("ssh", 120),
+    OSError("gone"),
+])
+@pytest.mark.parametrize("rc", [0, 3])
+def test_run_end_failure_only_warns(worker, monkeypatch, tmp_path, capfd, error, rc):
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(error))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
+    assert code == rc and f"run `end {SID}` by hand" in err
+    assert "interrupted" not in err
+
+
+def test_run_second_ctrl_c_during_end_warns(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", raising(KeyboardInterrupt()))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(KeyboardInterrupt()))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
+    assert code == 130 and f"run `end {SID}` by hand" in err and "linux-run: interrupted" in err
+
+
+@pytest.mark.parametrize("error,shown", [
+    (OSError("gone"), "end failed: OSError: gone;"),
+    (subprocess.TimeoutExpired(["ssh", "secret-host"], 120), "end failed: TimeoutExpired;"),
+])
+def test_run_says_why_end_failed(worker, monkeypatch, tmp_path, capfd, error, shown):
+    monkeypatch.setattr(lr.StaticVm, "end", raising(error))
+    err = run(capfd, "run", "--src", str(tmp_path), "--", "true")[2]
+    assert shown in err and "secret-host" not in err
+
+
+# --- --only and --changed ---------------------------------------------------------
+
+def sha(text: str) -> bytes:
+    return hashlib.sha256(text.encode()).digest()
+
+
+@pytest.mark.parametrize("patterns,taken", [
+    (["dist"], ["dist/app.bin", "dist/sub/x.log"]),
+    (["./dist"], ["dist/app.bin", "dist/sub/x.log"]),
+    (["dist/"], ["dist/app.bin", "dist/sub/x.log"]),
+    (["*.log"], ["a.log", "dist/sub/x.log"]),
+    (["dist/*.log"], ["dist/sub/x.log"]),
+    (["d?st/sub"], ["dist/sub/x.log"]),
+    (["DIST"], []),
+    (["app.bin"], []),
+    (["a.log", "Dist2"], ["Dist2/y", "a.log"]),
+])
+def test_only_takes_what_matches(tmp_path, capfd, patterns, taken):
+    names = ["a.log", "dist/app.bin", "dist/sub/x.log", "Dist2/y"]
+    dest = tmp_path / "out"
+    sent = make_tar(*[("./" + n, "x") for n in names])
+    assert lr.unpack(sent, dest, lr.Selection(only=tuple(patterns))) == len(taken)
+    assert files_in(dest) == sorted(taken)
+    assert ("--only matched no file" in capfd.readouterr().err) == (not taken)
+
+
+def test_only_matching_just_a_folder_warns_and_makes_none(tmp_path, capfd):
+    dest = tmp_path / "out"
+    assert lr.unpack(typed_tar(("empty", D), ("f", F)), dest, lr.Selection(only=("empty",))) == 0
+    assert list(dest.iterdir()) == []
+    assert "--only matched no file" in capfd.readouterr().err
+
+
+def test_warnings_cover_only_matched_names(tmp_path, capfd):
+    sent = make_tar(("HEAD", "x"), (".git/config", "x"), ("l", ("sym", "f")), ("C:x", "x"),
+                    ("dist/HEAD", "x"), ("dist/f", "x"))
+    assert lr.unpack(sent, tmp_path / "out", lr.Selection(only=("dist",))) == 1
+    err = capfd.readouterr().err
+    assert err.count("warning") == 1 and "skipped 1 entries named HEAD" in err
+
+
+def test_a_name_with_very_many_parts_is_matched_quickly(tmp_path):
+    began = time.monotonic()
+    assert lr.unpack(make_tar(("d/" * 100_000 + "f", "x")), tmp_path / "out",
+                     lr.Selection(only=("nothing",))) == 0
+    assert time.monotonic() - began < 5
+
+
+@pytest.fixture(params=["sent", "src"])
+def baseline(request, tmp_path):
+    """The same three files as hashes of what was sent, and as a folder."""
+    files = {"same": "s", "sub/same": "t", "edited": "old", "resized": "old"}
+    if request.param == "sent":
+        return {name: sha(text) for name, text in files.items()}
+    src = tmp_path / "src"
+    for name, text in files.items():
+        (src / name).parent.mkdir(parents=True, exist_ok=True)
+        (src / name).write_text(text)
+    return src
+
+
+def test_changed_takes_new_and_different_files(tmp_path, baseline):
+    dest = tmp_path / "out"
+    put_on_disk(dest, "same", "edited")
+    sent = make_tar(("./same", "s"), ("sub/same", "t"), ("edited", "new"), ("resized", "longer"),
+                    ("fresh", "f"))
+    assert lr.unpack(sent, dest, lr.Selection(baseline=baseline)) == 3
+    assert files_in(dest) == ["edited", "fresh", "resized", "same"]
+    assert (dest / "same").read_text() == "mine"  # not selected: neither removed nor written
+    assert (dest / "edited").read_text() == "new"
+
+
+def test_changed_ignores_a_change_of_mode_and_folders(tmp_path, baseline):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("same")
+        info.mode, info.size = 0o755, 1
+        tar.addfile(info, io.BytesIO(b"s"))
+        info = tarfile.TarInfo("folder")
+        info.type = D
+        tar.addfile(info)
+    buf.seek(0)
+    dest = tmp_path / "out"
+    assert lr.unpack(buf, dest, lr.Selection(baseline=baseline)) == 0
+    assert list(dest.iterdir()) == []
+
+
+def test_only_and_changed_must_both_pass(tmp_path, baseline):
+    dest = tmp_path / "out"
+    sent = make_tar(("same", "s"), ("sub/same", "t"), ("sub/new", "n"), ("fresh", "f"))
+    assert lr.unpack(sent, dest, lr.Selection(("sub",), baseline)) == 1
+    assert files_in(dest) == ["sub/new"]
+
+
+@pytest.mark.parametrize("there", ["folder", "link", "file as parent"])
+def test_what_is_no_regular_file_under_src_is_different(tmp_path, there):
+    src = tmp_path / "src"
+    put_on_disk(src, "real")
+    name = "a"
+    if there == "folder":
+        (src / "a").mkdir()
+    elif there == "link":
+        (src / "a").symlink_to("real")
+    else:
+        name = "real/a"
+    dest = tmp_path / "out"
+    assert lr.unpack(make_tar((name, "mine")), dest, lr.Selection(baseline=src)) == 1
+    assert (dest / name).read_text() == "mine"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no FIFO on Windows")
+def test_a_fifo_under_src_is_different_and_never_opened(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    os.mkfifo(src / "a")
+    assert lr.unpack(make_tar(("a", "")), tmp_path / "out", lr.Selection(baseline=src)) == 1
+
+
+def test_changed_into_src_itself_writes_only_what_differs(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    put_on_disk(src, "same", "edited", "sub/same", "not/in/archive")
+    removed, unlink = [], os.unlink
+    monkeypatch.setattr(lr.os, "unlink", lambda p, *a, **k: (removed.append(p), unlink(p, *a, **k)))
+    before = (src / "same").stat().st_mtime_ns
+    sent = make_tar(("same", "mine"), ("edited", "new!"), ("sub/same", "mine"), ("fresh", "f"))
+    assert lr.unpack(sent, src, lr.Selection(baseline=src)) == 2
+    assert [Path(p).name for p in removed] == ["edited"]
+    assert files_in(src) == ["edited", "fresh", "not/in/archive", "same", "sub/same"]
+    assert (src / "edited").read_text() == "new!"
+    assert (src / "same").stat().st_mtime_ns == before
+
+
+def test_pack_hashes_what_it_sends_hard_links_too(tmp_path):
+    src = tmp_path / "proj"
+    put_on_disk(src, "a", "sub/c")
+    os.link(src / "a", src / "b")
+    hashes: dict[str, bytes] = {}
+    data = lr.pack(src, hashes=hashes)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        assert [m.name for m in tar if m.islnk()] == ["b"]
+    assert hashes == dict.fromkeys(["a", "b", "sub/c"], sha("mine"))
+    # The worker may send either name as the file.
+    assert lr.unpack(make_tar(("b", "mine"), ("a", ("hard", "b"))), tmp_path / "out",
+                     lr.Selection(baseline=hashes)) == 0
+
+
+@pytest.mark.parametrize("name", ["same", "other"])
+def test_changed_on_a_truncated_archive_raises(tmp_path, name):
+    text = "x" * 100_000
+    data = make_tar((name, text)).getvalue()[:50_000]
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "same").write_text(text)
+    for base in ({"same": sha(text)}, src):
+        with pytest.raises(tarfile.TarError):
+            lr.unpack(io.BytesIO(data), tmp_path / "out", lr.Selection(baseline=base))
+
+
+def test_an_archive_that_leads_back_into_itself_stops(tmp_path, monkeypatch):
+    """A negative size: an older Python reads the same header for ever (CVE-2025-8194)."""
+    monkeypatch.setattr(tarfile.TarInfo, "_block", lambda self, n: -(-n // 512) * 512)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        tar.addfile(tarfile.TarInfo("a"))
+        info = tarfile.TarInfo("loop")
+        info.type, info.size = D, 0
+        tar.addfile(info)
+        info.type, info.size = F, -512
+        buf.write(info.tobuf(tarfile.GNU_FORMAT))
+        buf.write(b"\0" * 10240)
+    buf.seek(0)
+    began = time.monotonic()
+
+    class Bounded(dict):
+        def get(self, *args):
+            assert time.monotonic() - began < 5, "looping"
+            return sha("")
+
+    with pytest.raises(tarfile.TarError):
+        lr.unpack(buf, tmp_path / "out", lr.Selection(baseline=Bounded()))
+
+
+REFUSED = [
+    ("HEAD", "named HEAD"), ("sub/head", "named HEAD"), (".git/config", "into .git"),
+    ("../up", "unsafe name"), ("C:x", "unsafe name"), ("p/f", "data filter refuses"),
+    ("p/new", "data filter refuses"), ("bare/config", "beside a HEAD"), ("full", "clash"),
+]
+
+
+@pytest.mark.parametrize("option", ["only", "sent", "src", "only and src"])
+@pytest.mark.parametrize("name,why", REFUSED)
+def test_selection_refuses_the_same_and_opens_nothing(
+        tmp_path, monkeypatch, capfd, option, name, why):
+    dest, src = tmp_path / "out", tmp_path / "src"
+    put_on_disk(tmp_path / "elsewhere", "f")
+    put_on_disk(dest, "bare/HEAD", "full/f")
+    (dest / "p").symlink_to(os.path.join("..", "elsewhere"), target_is_directory=True)
+    put_on_disk(src, "ok")
+    if name != "C:x" or os.name != "nt":
+        put_on_disk(src, name)  # the same bytes: "unchanged" must not hide the refusal
+    selection = {"only": lr.Selection(("*",)), "sent": lr.Selection((), {name: sha("mine")}),
+                 "src": lr.Selection((), src), "only and src": lr.Selection(("*",), src)}[option]
+    opened, real = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name),
+                                                            real(self, *a, **k))[1])
+    before = files_in(dest)
+    lr.unpack(make_tar((name, "mine"), ("ok", "mine")), dest, selection)
+    monkeypatch.undo()
+    assert files_in(dest) == sorted(before + (["ok"] if option in ("only", "sent") else []))
+    assert files_in(tmp_path / "elsewhere") == ["f"]
+    assert opened == (["ok"] if "src" in option else [])
+    err = capfd.readouterr().err
+    assert err.count("warning: skipped 1 ") == 1 and why in err
+
+
+@pytest.mark.parametrize("option", ["only", "sent", "src"])
+@pytest.mark.parametrize("kind", ["sym", "hard", "fifo"])
+def test_selection_refuses_links_and_special_files(tmp_path, capfd, option, kind):
+    dest, src = tmp_path / "out", tmp_path / "src"
+    put_on_disk(dest, "l")
+    put_on_disk(src, "l")
+    selection = {"only": lr.Selection(("l",)), "sent": lr.Selection((), {}),
+                 "src": lr.Selection((), src)}[option]
+    sent = (typed_tar(("l", tarfile.FIFOTYPE)) if kind == "fifo"
+            else make_tar(("l", (kind, "x"))))
+    assert lr.unpack(sent, dest, selection) == 0
+    assert (dest / "l").read_text() == "mine" and not (dest / "l").is_symlink()
+    err = capfd.readouterr().err
+    assert "skipped 1 " in err and "matched no file" not in err
+
+
+def test_changed_still_replaces_a_link_that_leads_out(tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    (tmp_path / "victim").write_text("mine")
+    (dest / "a").symlink_to(os.path.join("..", "victim"))
+    assert lr.unpack(make_tar(("a", "new")), dest, lr.Selection(baseline={})) == 1
+    assert not (dest / "a").is_symlink() and (dest / "a").read_text() == "new"
+    assert (tmp_path / "victim").read_text() == "mine"
+
+
+@pytest.mark.parametrize("argv,msg", [
+    (["run", "--only", "x", "--", "true"], "need --dest"),
+    (["run", "--changed", "--", "true"], "need --dest"),
+    (["docker", "--only", "x", "--", "images"], "need --dest"),
+    (["docker", "--changed", "--", "images"], "need --dest"),
+    (["docker", "--id", SID, "--only", "x", "--", "images"], "need --dest"),
+    (["get", SID, "--dest", "o", "--changed"], "--changed needs --src"),
+    (["get", SID, "--dest", "o", "--changed", "--src", ""], "--changed needs --src"),
+    (["get", SID, "--dest", "o", "--src", "."], "--src needs --changed"),
+    (["get", SID, "--dest", "o", "--changed", "--src", "missing"], "is not a directory"),
+    (["docker", "--id", SID, "--dest", "o", "--changed", "--", "images"], "--changed needs --src"),
+    (["docker", "--id", SID, "--dest", "o", "--changed", "--src", "missing", "--", "images"],
+     "is not a directory"),
+    (["docker", "--id", SID, "--dest", "o", "--only", "x", "--src", ".", "--", "images"],
+     "--src cannot be used with --id"),
+])
+def test_bad_selection_never_reaches_ssh(worker, isolated_config, capfd, argv, msg):
+    code, _, err = run(capfd, *argv)
+    assert code == 2 and msg in err
+    assert calls(worker) == [] and list(isolated_config.iterdir()) == []
+
+
+@pytest.mark.parametrize("verb,command", [("run", "true"), ("docker", "images")])
+def test_changed_fetches_only_what_the_job_wrote(
+        worker, monkeypatch, tmp_path, capfd, verb, command):
+    src, dest = tmp_path / "proj", tmp_path / "out"
+    put_on_disk(src, "same", "sub/edited")
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "sub/edited dist/app.bin notes.log")
+    base = [verb, "--src", str(src), "--dest", str(dest), "--changed"]
+    assert run(capfd, *base, "--only", "dist", "--only", "sub", "--", command)[0] == 0
+    assert files_in(dest) == ["dist/app.bin", "sub/edited"]
+    assert run(capfd, *base, "--", command)[0] == 0
+    assert files_in(dest) == ["dist/app.bin", "notes.log", "sub/edited"]
+
+
+def test_run_only_with_no_match_keeps_the_exit_code(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    code, _, err = run(capfd, "run", "--dest", str(tmp_path / "out"), "--only", "x", "--", "true")
+    assert code == 3 and "--only matched no file" in err
+
+
+def test_changed_in_an_open_session_compares_with_src(worker, monkeypatch, tmp_path, capfd):
+    src = tmp_path / "proj"
+    put_on_disk(src, "same", "edited")
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "new")
+    run(capfd, "begin")
+    run(capfd, "put", SID, "--src", str(src))
+    (src / "edited").write_text("since put")
+    opts = ["--src", str(src), "--changed"]
+    assert run(capfd, "docker", "--id", SID, "--dest", str(tmp_path / "a"), *opts, "--", "images")[0] == 0
+    assert run(capfd, "get", SID, "--dest", str(tmp_path / "b"), *opts)[0] == 0
+    assert files_in(tmp_path / "a") == files_in(tmp_path / "b") == ["edited", "new"]
+    assert verbs(worker) == ["begin", "put", "docker", "get", "get"]
+
+
+# --- archives that claim more than they hold ----------------------------------------
+
+class Watched:
+    """A stream whose reader fails, instead of hanging the tests, when it goes on too long."""
+
+    def __init__(self, handle):
+        self.handle, self.end = handle, time.monotonic() + 5
+
+    def read(self, *args):
+        assert time.monotonic() < self.end, "still reading"
+        return self.handle.read(*args)
+
+    def __getattr__(self, name):
+        return getattr(self.handle, name)
+
+
+@pytest.mark.parametrize("name,selection", [
+    ("f", lr.Selection(only=("zz",))),
+    ("f", lr.Selection(only=("zz",), baseline={})),
+    ("HEAD", lr.Selection()),
+])
+@pytest.mark.parametrize("size", [2**20, 2**62, 2**70])
+def test_a_skipped_member_without_its_data_stops_get(tmp_path, name, selection, size):
+    info = tarfile.TarInfo(name)
+    info.size = size
+    (tmp_path / "a.tar").write_bytes(info.tobuf(tarfile.GNU_FORMAT))
+    with (tmp_path / "a.tar").open("rb") as stream:  # as the real one: a file
+        with pytest.raises((tarfile.TarError, OSError, ValueError)):  # what `main` reports
+            lr.unpack(Watched(stream), tmp_path / "out", selection)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_sparse_member_is_changed_without_being_hashed(tmp_path, monkeypatch):
+    """Its claimed size is free, so hashing could go on for ever. Never extract this one."""
+    info = tarfile.TarInfo("s")
+    info.type = tarfile.GNUTYPE_SPARSE
+    head = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    head[483:495] = tarfile.itn(2**62, 12, tarfile.GNU_FORMAT)
+    head[148:156] = b"%06o\0 " % tarfile.calc_chksums(bytes(head))[0]
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", raising(AssertionError("read")))
+    put_on_disk(tmp_path / "src", "s")
+    with tarfile.open(fileobj=io.BytesIO(bytes(head) + b"\0" * 1024), mode="r:") as tar:
+        member = tar.next()
+        assert member.isreg() and member.size == 2**62
+        assert not lr.is_unchanged(tar, member, {"s": sha("")})
+        member.size = 4  # as the file under --src
+        assert not lr.is_unchanged(tar, member, tmp_path / "src")
+
+
+@pytest.mark.parametrize("leads", ["out", "inside"])
+def test_a_linked_folder_under_src_is_followed_only_inside_it(tmp_path, monkeypatch, leads):
+    src = tmp_path / "src"
+    target = src / "real" if leads == "inside" else tmp_path / "src-other"
+    src.mkdir()
+    put_on_disk(target, "f")
+    folder_link(src / "d", target)
+    opened, real = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name),
+                                                            real(self, *a, **k))[1])
+    taken = lr.unpack(make_tar(("d/f", "mine")), tmp_path / "out", lr.Selection(baseline=src))
+    monkeypatch.undo()
+    assert (taken, opened) == ((1, []) if leads == "out" else (0, ["f"]))
+
+
+# --- --json -----------------------------------------------------------------------
+
+KEYS = ["exit_code", "stage", "error", "session", "seconds", "fetched", "skipped", "end_error"]
+
+
+def report(capfd, *argv: str):
+    """Run with stdout checked to be one ASCII JSON line; return it and stderr."""
+    code, out, err = run(capfd, *argv)
+    assert out.isascii() and out.endswith("\n") and out.count("\n") == 1, out
+    got = json.loads(out)
+    assert list(got) == KEYS
+    assert got["exit_code"] == code
+    assert (got["stage"] == "done") == (code == 0)
+    assert isinstance(got["seconds"], float) and got["seconds"] >= 0
+    return got, err
+
+
+def brief(got: dict) -> tuple:
+    return got["exit_code"], got["stage"], got["error"], got["session"], got["end_error"]
+
+
+def job_argv(verb: str, tmp_path: Path, *opts: str) -> list[str]:
+    command = ["true"] if verb == "run" else ["images"]
+    (tmp_path / "proj").mkdir(exist_ok=True)  # empty: tmp_path holds the fake worker
+    return [verb, "--json", "--src", str(tmp_path / "proj"), "--dest", str(tmp_path / "out"), *opts,
+            "--", *command]
+
+
+STEP = {"run": "exec", "docker": "docker"}
+
+
+@pytest.mark.parametrize("verb,said", [("run", "ran: ubuntu:24.04"), ("docker", "docker ran in")])
+def test_json_reports_success_with_the_jobs_output_on_stderr(
+        worker, monkeypatch, tmp_path, capfd, verb, said):
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "dist/app.bin")
+    got, err = report(capfd, *job_argv(verb, tmp_path, "--only", "dist"))
+    assert brief(got) == (0, "done", None, SID, None)
+    assert got["fetched"] == ["dist/app.bin"] and got["skipped"] == {}
+    assert said in err
+
+
+def test_json_without_dest_fetches_nothing(worker, tmp_path, capfd):
+    got, err = report(capfd, "run", "--json", "--src", str(tmp_path), "--", "true")
+    assert brief(got) == (0, "done", None, SID, None) and got["fetched"] == []
+    assert "ran:" in err
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_of_a_failed_job_has_no_error(worker, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (3, STEP[verb], None, SID, None)
+    assert got["fetched"] == []
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+@pytest.mark.parametrize("fail,stage,error", [
+    ("begin", "begin", "begin failed: fake boom"),
+    ("put", "put", "put failed: fake boom"),
+    ("job", "job", None),
+    ("get", "get", "get failed: fake boom"),
+])
+def test_json_names_the_step_that_failed(
+        worker, monkeypatch, tmp_path, capfd, verb, fail, stage, error):
+    monkeypatch.setenv("FAKE_FAIL", STEP[verb] if fail == "job" else fail)
+    monkeypatch.setenv("FAKE_STDERR", "boom" if fail == "job" else "fake boom")
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (2, STEP[verb] if stage == "job" else stage, error,
+                          None if fail == "begin" else SID, None)
+
+
+@pytest.mark.parametrize("verb,stage,error,code", [
+    ("run", "exec", None, 3),  # the command's code stands
+    ("docker", "get", "get failed: fake boom", 2),  # get's code, as without --json
+])
+def test_json_of_a_failed_get_after_a_failed_job(
+        worker, monkeypatch, tmp_path, capfd, verb, stage, error, code):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    monkeypatch.setenv("FAKE_FAIL", "get")
+    monkeypatch.setenv("FAKE_STDERR", "fake boom")
+    got, err = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (code, stage, error, SID, None)
+    assert "get failed: fake boom" in err
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_has_the_clients_message_when_the_job_does_not_answer(
+        worker, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setattr(lr.StaticVm, STEP[verb], raising(lr.Failure("no answer\x1b\u00e9", 124)))
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (124, STEP[verb], "no answer??", SID, None)
+
+
+@pytest.mark.parametrize("rc,code,stage,error", [
+    ("0", 1, "get", "OSError: disk full"), ("3", 3, "exec", None),
+])
+def test_json_of_a_local_get_error_in_run(
+        worker, monkeypatch, tmp_path, capfd, rc, code, stage, error):
+    monkeypatch.setenv("FAKE_EXEC_RC", rc)
+    monkeypatch.setattr(lr.StaticVm, "get", raising(OSError("disk full")))
+    got, _ = report(capfd, *job_argv("run", tmp_path))
+    assert brief(got) == (code, stage, error, SID, None)
+
+
+def test_json_reports_the_get_verb(worker, monkeypatch, tmp_path, capfd):
+    run(capfd, "begin")
+    monkeypatch.setenv("FAKE_EXEC_WRITES", "new")
+    run(capfd, "docker", "--id", SID, "--", "images")
+    argv = ["get", SID, "--json", "--dest", str(tmp_path / "out")]
+    got, err = report(capfd, *argv)
+    assert brief(got) == (0, "done", None, SID, None) and got["fetched"] == ["new"]
+    assert "extracted" in err
+    monkeypatch.setenv("FAKE_FAIL", "get")
+    monkeypatch.setenv("FAKE_STDERR", "fake boom")
+    got, _ = report(capfd, *argv)
+    assert brief(got) == (2, "get", "get failed: fake boom", SID, None)
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+def test_json_reports_docker_in_an_open_session(worker, monkeypatch, tmp_path, capfd, rc):
+    run(capfd, "begin")
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    got, err = report(capfd, "docker", "--id", SID, "--json", "--dest", str(tmp_path / "out"),
+                      "--", "images")
+    assert brief(got) == (rc, "docker" if rc else "done", None, SID, None)
+    assert "docker ran in" in err
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "--json", "--", "true"],
+    ["docker", "--json", "--", "images"],
+    ["docker", "--json", "--id", SID, "--", "images"],
+    ["get", SID, "--json", "--dest", "o"],
+])
+def test_json_of_a_config_failure(worker, monkeypatch, capfd, argv):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    got, err = report(capfd, *argv)
+    assert (got["exit_code"], got["stage"], got["session"]) == (2, "config", None)
+    assert got["error"].startswith("no worker") and got["error"] in err
+
+
+@pytest.mark.parametrize("argv,msg", [
+    (["run", "--json"], "run needs a command"),
+    (["run", "--json", "--only", "x", "--", "true"], "need --dest"),
+    (["docker", "--json", "--", "push"], "not allowed"),
+    (["get", "nope", "--json", "--dest", "o"], "bad session id"),
+])
+def test_json_of_a_refusal_before_ssh(worker, capfd, argv, msg):
+    got, _ = report(capfd, *argv)
+    assert (got["exit_code"], got["stage"], got["session"]) == (2, "config", None)
+    assert msg in got["error"] and calls(worker) == []
+
+
+def test_json_of_a_broken_config_file(worker, isolated_config, capfd):
+    project_file(isolated_config, "timeout = soon")
+    got, _ = report(capfd, "run", "--json", "--", "true")
+    assert got["stage"] == "config" and "broken config file" in got["error"]
+
+
+@pytest.mark.parametrize("verb,step", [
+    ("run", "begin"), ("run", "put"), ("run", "exec"), ("run", "get"),
+    ("docker", "begin"), ("docker", "put"), ("docker", "docker"), ("docker", "get"),
+])
+def test_json_after_ctrl_c(worker, monkeypatch, tmp_path, capfd, verb, step):
+    monkeypatch.setattr(lr.StaticVm, step, raising(KeyboardInterrupt()))
+    got, err = report(capfd, *job_argv(verb, tmp_path))
+    assert brief(got) == (130, step, "interrupted", None if step == "begin" else SID, None)
+    assert "linux-run: interrupted" in err
+    if step != "begin":
+        assert verbs(worker)[-1] == "end"
+
+
+def test_json_of_ctrl_c_in_get_after_a_failed_job(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    monkeypatch.setattr(lr.StaticVm, "get", raising(KeyboardInterrupt()))
+    got, _ = report(capfd, *job_argv("run", tmp_path))
+    assert brief(got) == (130, "get", "interrupted", SID, None)
+
+
+def test_json_of_ctrl_c_in_the_get_verb(worker, monkeypatch, capfd):
+    monkeypatch.setattr(lr.StaticVm, "get", raising(KeyboardInterrupt()))
+    got, _ = report(capfd, "get", SID, "--json", "--dest", "o")
+    assert brief(got) == (130, "get", "interrupted", SID, None)
+
+
+def test_json_is_printed_for_an_unexpected_error(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", raising(RuntimeError("odd")))
+    with pytest.raises(RuntimeError):
+        lr.main(job_argv("run", tmp_path))
+    got = json.loads(capfd.readouterr().out)
+    assert brief(got) == (1, "exec", "RuntimeError: odd", SID, None)
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_says_why_end_failed(worker, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setattr(lr.StaticVm, "end", raising(lr.Failure("end failed: \x1b" + "x" * 2000)))
+    got, err = report(capfd, *job_argv(verb, tmp_path))
+    assert (got["exit_code"], got["stage"], got["error"]) == (0, "done", None)
+    assert got["end_error"] == ("end failed: ?" + "x" * 2000)[:1000]
+    assert f"run `end {SID}` by hand" in err
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+def test_json_of_an_end_timeout_in_run_keeps_the_code(worker, monkeypatch, tmp_path, capfd, rc):
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(subprocess.TimeoutExpired("ssh", 120)))
+    got, _ = report(capfd, *job_argv("run", tmp_path))
+    assert brief(got) == (rc, "exec" if rc else "done", None, SID, "end failed: TimeoutExpired")
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+@pytest.mark.parametrize("dest", [False, True])
+def test_json_of_an_end_timeout_in_docker(worker, monkeypatch, tmp_path, capfd, rc, dest):
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(subprocess.TimeoutExpired("ssh", 120)))
+    opts = ["--dest", str(tmp_path / "out")] if dest else []
+    got, _ = report(capfd, "docker", "--json", "--src", str(tmp_path), *opts, "--", "images")
+    assert (got["exit_code"], got["stage"]) == (1, "get" if dest else "docker")
+    assert got["error"] == "TimeoutExpired: after 120 seconds"
+    assert got["end_error"] == "end failed: TimeoutExpired"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no negative exit codes")
+def test_json_exit_code_is_the_processes(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", lambda *a, **k: -9)  # ssh killed by a signal
+    assert lr.main(job_argv("run", tmp_path)) == -9
+    assert json.loads(capfd.readouterr().out)["exit_code"] == 247
+
+
+def test_json_lists_every_skipped_name_by_reason(worker, monkeypatch, tmp_path, capfd):
+    dest = tmp_path / "out"
+    put_on_disk(dest, "bare/HEAD", *(f"full{i}" for i in range(6)))
+    names = {"unsafe": "../up{}", "git": ".git/c{}", "head": "d{}/HEAD", "beside_head": "bare/c{}",
+             "link": "l{}", "refused": "pipe{}", "clash": "full{}/f"}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for reason, form in names.items():
+            for i in range(6):
+                info = tarfile.TarInfo(form.format(i))
+                if reason == "link":
+                    info.type, info.linkname = tarfile.SYMTYPE, "x"
+                elif reason == "refused":
+                    info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
+        tar.addfile(tarfile.TarInfo("../\x1b\n\u00e9" + "n" * 5000))
+    (tmp_path / "sent.tar").write_bytes(buf.getvalue())
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    got, err = report(capfd, "get", SID, "--json", "--dest", str(dest))
+    expected = {reason: [form.format(i) for i in range(6)] for reason, form in names.items()}
+    expected["unsafe"].append(("../???" + "n" * 5000)[:4096])
+    assert got["skipped"] == expected and got["fetched"] == []
+    assert "and 1 more" in err
+
+
+def test_json_names_only_the_reasons_that_happened(worker, monkeypatch, tmp_path, capfd):
+    (tmp_path / "sent.tar").write_bytes(make_tar(("l", ("sym", "x")), ("f", "x")).getvalue())
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    got, _ = report(capfd, "get", SID, "--json", "--dest", str(tmp_path / "out"))
+    assert got["skipped"] == {"link": ["l"]} and got["fetched"] == ["f"]
+
+
+def test_json_fetched_names_are_as_written(worker, monkeypatch, tmp_path, capfd):
+    """Not cleaned: JSON escapes keep the line ASCII."""
+    names = ["\u00e9\u2028\x7f.txt", "sub/\u2603"]
+    if os.name != "nt":
+        names.append("a\nb\x1b")
+    sent = make_tar(*[("./" + n, "x") for n in names])
+    (tmp_path / "sent.tar").write_bytes(sent.getvalue())
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    dest = tmp_path / "out"
+    got, _ = report(capfd, "get", SID, "--json", "--dest", str(dest))
+    assert got["fetched"] == names
+    assert all((dest / n).is_file() for n in names)
+
+
+def test_json_leaves_folders_out_of_fetched(tmp_path):
+    seen = lr.Report()
+    assert lr.unpack(typed_tar(("d", D), ("d/f", F)), tmp_path / "out", report=seen) == 2
+    assert seen.fetched == ["d/f"]
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_json_lists_what_was_written_before_the_stream_broke(
+        worker, monkeypatch, tmp_path, capfd, verb):
+    sent = make_tar(("first", "x"), ("l", ("sym", "x")), ("second", "y" * 100_000)).getvalue()
+    (tmp_path / "sent.tar").write_bytes(sent[:50_000])
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    got, _ = report(capfd, *job_argv(verb, tmp_path))
+    assert (got["exit_code"], got["stage"]) == (1, "get")
+    assert got["fetched"] == ["first", "second"]  # "second" is there, cut short
+    assert got["skipped"] == {"link": ["l"]}
+    assert got["error"].startswith("ReadError: ")
+
+
+def test_json_does_not_change_an_argparse_error(worker, capfd):
+    with pytest.raises(SystemExit) as stop:
+        lr.main(["run", "--json", "--nope"])
+    assert stop.value.code == 2 and capfd.readouterr().out == ""
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_without_json_the_jobs_output_stays_on_stdout(worker, tmp_path, capfd, verb):
+    command = ["true"] if verb == "run" else ["images"]
+    code, out, err = run(capfd, verb, "--src", str(tmp_path), "--", *command)
+    assert code == 0 and "ran" in out and "exit_code" not in out and "ran" not in err
+
+
+@pytest.mark.parametrize("argv,step", [
+    (["run"], "begin"), (["run"], "put"), (["run"], "get"),
+    (["docker"], "begin"), (["docker"], "put"), (["docker"], "get"),
+    (["get"], "get"),
+])
+def test_json_of_a_timeout_does_not_hold_the_ssh_command(
+        worker, monkeypatch, tmp_path, capfd, argv, step):
+    timeout = subprocess.TimeoutExpired(["ssh", "secret-host"], 120)
+    monkeypatch.setattr(lr.StaticVm, step, raising(timeout))
+    command = (["get", SID, "--json", "--dest", str(tmp_path / "out")] if argv == ["get"]
+               else job_argv(argv[0], tmp_path))
+    got, err = report(capfd, *command)
+    assert got["error"] == "TimeoutExpired: after 120 seconds"
+    assert "secret-host" not in json.dumps(got)
+    assert "secret-host" in err  # as without --json
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_file_cut_short_by_an_error_is_listed(tmp_path, monkeypatch, error, existing):
+    def half(self, member, path):
+        Path(path).write_text("ha")
+        raise error
+
+    dest = tmp_path / "out"
+    if existing:
+        put_on_disk(dest, "sub/f")
+    monkeypatch.setattr(tarfile.TarFile, "makefile", half)
+    seen = lr.Report()
+    with pytest.raises(type(error)):
+        lr.unpack(make_tar(("sub/f", "new")), dest, report=seen)
+    assert seen.fetched == ["sub/f"] and (dest / "sub" / "f").read_text() == "ha"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_file_that_was_never_written_is_not_listed(tmp_path, monkeypatch, existing):
+    dest = tmp_path / "out"
+    if existing:
+        put_on_disk(dest, "f")
+    monkeypatch.setattr(tarfile.TarFile, "makefile", raising(OSError("disk full")))
+    seen = lr.Report()
+    with pytest.raises(OSError):
+        lr.unpack(make_tar(("f", "new")), dest, report=seen)
+    assert seen.fetched == []
+
+
+def test_fetched_names_the_file_as_the_file_system_wrote_it(tmp_path):
+    """Windows drops trailing dots and spaces, and one dot at the end of a folder."""
+    dest = tmp_path / "out"
+    seen = lr.Report()
+    lr.unpack(make_tar(("x.py ", "1"), ("y.txt.", "2"), ("d./z. . ", "3")), dest, report=seen)
+    assert seen.fetched == (["x.py", "y.txt", "d/z"] if os.name == "nt"
+                            else ["x.py ", "y.txt.", "d./z. . "])
+    assert sorted(seen.fetched) == files_in(dest)
+
+
+@pytest.mark.parametrize("flag", [[], ["--json"]])
+def test_docker_second_ctrl_c_during_end_warns(worker, monkeypatch, tmp_path, capfd, flag):
+    monkeypatch.setattr(lr.StaticVm, "docker", raising(KeyboardInterrupt()))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(KeyboardInterrupt()))
+    argv = ["docker", *flag, "--src", str(tmp_path), "--", "images"]
+    if flag:
+        got, err = report(capfd, *argv)
+        assert brief(got) == (130, "docker", "interrupted", SID, "end failed: KeyboardInterrupt")
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            lr.main(argv)
+        err = capfd.readouterr().err
+    assert f"linux-run: end failed: KeyboardInterrupt; run `end {SID}` by hand" in err
+
+
+def tar_header(name: str, size: int, kind: bytes = tarfile.REGTYPE) -> bytes:
+    info = tarfile.TarInfo(name)
+    info.size, info.type = size, kind
+    return info.tobuf(format=tarfile.GNU_FORMAT)
+
+
+@pytest.mark.parametrize("data", [
+    tar_header("long", 2**62, tarfile.GNUTYPE_LONGNAME),
+    tar_header("long", 2**70, tarfile.GNUTYPE_LONGNAME),
+    tar_header("long", 0, tarfile.GNUTYPE_LONGNAME) * 1500,
+], ids=["huge header", "beyond huge header", "chained headers"])
+def test_a_header_that_lies_is_a_read_error(tmp_path, data):
+    # A real file: only there does reading a huge size fail as it does in `get`.
+    (tmp_path / "sent.tar").write_bytes(data + bytes(1024))
+    with (tmp_path / "sent.tar").open("rb") as stream, pytest.raises(tarfile.ReadError):
+        lr.unpack(stream, tmp_path / "out")
+
+
+def test_a_negative_size_never_gets_past_it(tmp_path):
+    data = tar_header("ok", 0) + tar_header("HEAD", -1024) + tar_header("later", 0)
+    try:
+        count = lr.unpack(io.BytesIO(data + bytes(1024)), tmp_path / "out")
+    except tarfile.ReadError:
+        return  # a Python without the CVE-2025-8194 fix hands the member over
+    # With the fix, tarfile itself ends the archive there.
+    assert count == 1 and [p.name for p in (tmp_path / "out").iterdir()] == ["ok"]

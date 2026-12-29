@@ -243,6 +243,17 @@ client exec "$id" -- sh -c 'cat in.txt >out.txt'
 client get "$id" --dest "$tmp/back"
 [ "$(cat "$tmp/back/out.txt")" = sent ] || die "out.txt did not come back with the content of in.txt"
 
+# The same in one call: only the new file comes back, and stdout is the report alone.
+report=$(client run --src "$tmp/src" --dest "$tmp/run" --changed --json -- \
+    sh -c 'cat in.txt >out.txt; echo job-output' 2>"$tmp/err") || { cat "$tmp/err" >&2; die "run failed: $report"; }
+cat "$tmp/err" >&2
+echo "$report"
+[[ $report == '{"exit_code":0,"stage":"done","error":null,"session":"'*'","seconds":'*',"fetched":["out.txt"],"skipped":{},"end_error":null}' ]] ||
+    die "run --json: wrong report"
+grep -xF job-output "$tmp/err" >/dev/null || die "run --json: the job's output is not on stderr"
+[ "$(ls -A "$tmp/run")" = out.txt ] || die "run --changed: want only out.txt in --dest"
+[ "$(cat "$tmp/run/out.txt")" = sent ] || die "run: out.txt did not come back with the content of in.txt"
+
 # A job over its time limit: exit 124 and a message.
 rc=0
 client --timeout 5 exec "$id" -- sleep 60 2>"$tmp/err" || rc=$?
