@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
 - `linux-run run` does a whole job in one call: `begin`, `put`, `exec`, `get` (with `--dest`) and `end`. It ends the session after a failure or Ctrl-C too.
@@ -66,6 +68,7 @@ The first published release.
 
 - Relicensed from MIT to AGPL-3.0-or-later, with attribution terms in `NOTICE`. Versions before the change remain available under MIT.
 
+[0.6.0]: https://github.com/modem7/taskcrane/releases/tag/v0.6.0
 [0.5.0]: https://github.com/modem7/taskcrane/releases/tag/v0.5.0
 [0.4.0]: https://github.com/modem7/taskcrane/releases/tag/v0.4.0
 [0.3.1]: https://github.com/modem7/taskcrane/releases/tag/v0.3.1
