@@ -1056,6 +1056,11 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
                 if member.offset <= offset or member.size < 0:
                     raise tarfile.ReadError("the archive leads back into itself")
                 offset = member.offset
+                # Some pax fields change the size after tarfile has found the
+                # next header: the same bytes could then be written again and again.
+                if (member.isreg() and not member.issparse()
+                        and member.offset_data + member.size > tar.offset):
+                    raise tarfile.ReadError("the archive claims more than it holds")
                 if member.name in (".", "./"):
                     continue
                 if only:

@@ -2486,6 +2486,24 @@ def test_a_sparse_member_is_skipped_and_reported(tmp_path, capfd, form, selectio
     assert "skipped 1 sparse" in capfd.readouterr().err
 
 
+@pytest.mark.parametrize("field", ["GNU.sparse.realsize", "size"])
+@pytest.mark.parametrize("scope", ["member", "global"])
+def test_a_member_that_claims_more_than_its_data_stops_get(tmp_path, field, scope):
+    """It would be written from the headers and data of those after it, again for each."""
+    if (field, scope) == ("size", "member"):
+        pytest.skip("this moves the next header too, so the data is the member's own")
+    info = tarfile.TarInfo("big")
+    if scope == "member":
+        info.pax_headers = {field: str(2**12)}
+        head = info.tobuf(tarfile.PAX_FORMAT)
+    else:
+        head = tarfile.TarInfo.create_pax_global_header({field: str(2**12)}) + info.tobuf()
+    sent = head + make_tar(("f", "x")).getvalue()
+    with pytest.raises(tarfile.ReadError, match="claims more"):
+        lr.unpack(io.BytesIO(sent), tmp_path / "out")
+    assert list((tmp_path / "out").iterdir()) == []
+
+
 def test_a_sparse_member_is_changed_without_being_hashed(tmp_path, monkeypatch):
     """Its claimed size is free, so hashing could go on for ever. Never extract this one."""
     info = tarfile.TarInfo("s")
