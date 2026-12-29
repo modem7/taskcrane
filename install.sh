@@ -4,6 +4,8 @@
 
 # Turns a fresh Ubuntu or Debian machine into a Taskcrane worker. Run it as root:
 #   sudo ./install.sh --key <public-key-file> [--allow-lan]
+#   sudo ./install.sh --upgrade
+#   sudo ./install.sh --uninstall
 # It is meant for a machine or VM used for nothing else. It creates the user
 # "worker", limits that user's ssh login to taskcrane-shell, installs rootless
 # Docker for it, keeps its jobs off the local network (unless --allow-lan is
@@ -11,15 +13,19 @@
 # users' ssh login and a rootful Docker are left alone. Safe to run again.
 # Exit status: 0 done, 2 bad arguments (nothing changed), any other
 # status: something failed.
-# The last thing it does is write /var/lib/taskcrane/install-done, which the
+# The last thing an install does is write /var/lib/taskcrane/install-done, which the
 # "status" verb reports as firstboot=done.
 set -euo pipefail
 umask 022
 # "su" without "-" on Debian keeps a PATH without the sbin folders.
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
 
+# This release; the same as in pyproject.toml.
+RELEASE=0.3.1
 # The job image is modem7/tooling's linux-worker, at tag linux-worker-v0.3.0.
 JOB_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+# The job image of the releases that did not record theirs in job-image.
+FIRST_JOB_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
 BASE_IMAGE=ubuntu:24.04
 BUILDX_VERSION=v0.39.1
 # linux-amd64, from the release's checksums.txt. Change it with the version.
@@ -47,9 +53,16 @@ die() { echo "install.sh: $*" >&2; exit 1; }
 usage() {
     cat <<'EOT'
 usage: sudo ./install.sh --key <public-key-file> [--allow-lan]
+       sudo ./install.sh --upgrade
+       sudo ./install.sh --uninstall
   --key        the public ssh key that may use the worker
   --allow-lan  let jobs reach the local network. Without it they cannot; a
                later run without it turns the filter back on.
+  --upgrade    bring an installed worker to this release, with the latest
+               rootless Docker. Keys, network settings and added images stay.
+               Running jobs stop.
+  --uninstall  remove the worker, its jobs and its settings. The apt packages
+               stay.
 EOT
 }
 bad_args() {
@@ -85,16 +98,22 @@ read_keys() {
 }
 
 egress=blocked
+mode=install
 parse_args() {
-    local key_file=
+    local key_file='' other=''
     while [ $# -gt 0 ]; do
         case "$1" in
             --key)
                 [ $# -ge 2 ] || bad_args "--key needs a file"
-                key_file=$2
+                key_file=$2 other=$1
                 shift 2 ;;
             --allow-lan)
-                egress=open
+                egress=open other=$1
+                shift ;;
+            --upgrade|--uninstall)
+                [ "$mode" = install ] || [ "--$mode" = "$1" ] ||
+                    bad_args "$1 does not go with --$mode"
+                mode=${1#--}
                 shift ;;
             -h|--help)
                 usage
@@ -102,6 +121,10 @@ parse_args() {
             *) bad_args "unknown argument $1" ;;
         esac
     done
+    if [ "$mode" != install ]; then
+        [ -z "$other" ] || bad_args "--$mode does not go with $other"
+        return 0
+    fi
     [ -n "$key_file" ] || bad_args "--key is required"
     read_keys "$key_file"
 }
@@ -128,6 +151,14 @@ check_account() {
     fi
 }
 
+# For an upgrade. Takes the filter setting over from the install.
+check_installed() {
+    if ! getent passwd worker >/dev/null || [ ! -f "$IMAGE_LIST" ] || [ ! -f "$KEY_FILE" ]; then
+        die "no finished install to upgrade; install it first (--key)"
+    fi
+    [ "$(cat /etc/taskcrane/egress 2>/dev/null)" != open ] || egress=open
+}
+
 check_os() {
     local os
     # shellcheck source=/dev/null
@@ -146,6 +177,7 @@ check_machine() {
     [ "$(uname -m)" = x86_64 ] || die "needs an amd64 machine, this is: $(uname -m)"
     [ -d /run/systemd/system ] || die "needs a machine that runs systemd"
     check_account
+    [ "$mode" != upgrade ] || check_installed
     [ -f "$src/taskcrane-shell" ] || die "no worker files in $src; run it from a full copy of the repo"
 }
 
@@ -212,6 +244,19 @@ create_user() {
     add_id_range /etc/subgid --add-subgids
 }
 
+# For an upgrade: puts this release's job image where the list has the one of the
+# release before. Other lines stay, and a list without the old one is not changed.
+swap_job_image() {
+    local old have=0
+    old=$(cat "$STATE/job-image" 2>/dev/null || true)
+    old=${old:-$FIRST_JOB_IMAGE}
+    [ "$old" != "$JOB_IMAGE" ] || return 0
+    if grep -qxF -- "$JOB_IMAGE" "$IMAGE_LIST"; then have=1; fi
+    awk -v old="$old" -v new="$JOB_IMAGE" -v have="$have" \
+        '$0 == old { if (!have) print new; have = 1; next } { print }' "$IMAGE_LIST" >"$IMAGE_LIST.new"
+    mv -f "$IMAGE_LIST.new" "$IMAGE_LIST"
+}
+
 install_files() {
     install -m 755 "$src/taskcrane-shell" "$src/taskcrane-reap" /usr/local/bin/
     install -d -m 755 /etc/systemd/user /etc/modules-load.d /etc/taskcrane
@@ -220,8 +265,12 @@ install_files() {
     # Images the worker keeps pulled, also read by the shell and the reaper. A
     # list that is there already may have been edited, so it stays.
     [ -f "$IMAGE_LIST" ] || printf '%s\n' "$JOB_IMAGE" "$BASE_IMAGE" >"$IMAGE_LIST"
-    grep -qxF -- "$JOB_IMAGE" "$IMAGE_LIST" ||
+    if grep -qxF -- "$JOB_IMAGE" "$IMAGE_LIST"; then
+        # Tells the next upgrade which line to replace.
+        echo "$JOB_IMAGE" >"$STATE/job-image"
+    else
         warn "$IMAGE_LIST was kept and does not list $JOB_IMAGE, this version's job image"
+    fi
 }
 
 # Before Docker is there, so that no job ever runs unfiltered. An allow list
@@ -374,6 +423,13 @@ install_docker() {
         changed=1
     fi
 
+    # Docker's installer does nothing while there is a dockerd. Without one the
+    # step below runs it, also in a later run if this one stops here.
+    if [ "$mode" = upgrade ]; then
+        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service; fi
+        as_worker rm -f "$WORKER_HOME/bin/dockerd"
+    fi
+
     # Docker's own installer (binaries go to ~/bin). It writes the unit last, so
     # without a unit an earlier run stopped half way: start over.
     if [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
@@ -426,9 +482,153 @@ pull_images() {
     done <"$IMAGE_LIST"
 }
 
+# --- Uninstall ---------------------------------------------------------------
+# Every step has to work when what it removes is gone already: a run that broke
+# off is finished by the next one.
+
+# Sets uid, or leaves it empty when only the account is gone.
+uid=
+check_uninstall() {
+    local entry
+    [ "$(id -u)" -eq 0 ] || die "run it as root (sudo)"
+    take_run_lock
+    if entry=$(getent passwd worker); then
+        check_account
+        if [ "$(cut -d: -f6 <<<"$entry")" != "$WORKER_HOME" ] || [ -L "$WORKER_HOME" ]; then
+            die "worker's home is not $WORKER_HOME, or that is a link; nothing was removed"
+        fi
+        uid=$(cut -d: -f3 <<<"$entry")
+        [[ $uid =~ ^[1-9][0-9]*$ ]] || die "worker has the uid $uid; nothing was removed"
+    elif [ ! -d "$STATE" ]; then
+        rm -f "$LOCK_FILE"
+        say "nothing to uninstall"
+        exit 0
+    fi
+}
+
+remove_ssh_access() {
+    rm -f "$KEY_FILE" "$KEY_FILE.new" "$DROP_IN"
+    # Only if it is empty: it may hold other users' keys.
+    rmdir /etc/ssh/authorized_keys.d 2>/dev/null || true
+    # No sshd: an install that stopped before its packages were there.
+    [ ! -x /usr/sbin/sshd ] || systemctl try-reload-or-restart ssh.service
+}
+
+# Prints the processes of worker and of its subordinate uids, which containers
+# run as.
+worker_pids() {
+    local subuid=/etc/subuid
+    [ -f "$subuid" ] || subuid=/dev/null
+    ps -e -o pid= -o ruid= -o euid= -o suid= -o fsuid= | awk -v uid="$uid" '
+        ids && ($1 == "worker" || $1 == uid) && $2 ~ /^[1-9][0-9]*$/ && $3 ~ /^[1-9][0-9]*$/ {
+            n++; from[n] = $2; to[n] = $2 + $3 - 1 }
+        ids { next }
+        { for (i = 2; i <= 5; i++) {
+            hit = $i == uid
+            for (j = 1; j <= n; j++) if ($i >= from[j] && $i <= to[j]) hit = 1
+            if (hit) { print $1; next }
+        } }' ids=1 FS=: "$subuid" ids=0 FS=' ' -
+}
+
+# Dies when something of worker's still runs, so that the filter stays.
+stop_jobs() {
+    local found pids=() _
+    as_worker timeout 60 systemctl --user stop taskcrane-reap.timer docker.service ||
+        warn "could not stop Docker the normal way; its processes are killed instead"
+    loginctl disable-linger worker
+    systemctl stop "user@$uid.service"
+    for _ in $(seq 1 10); do
+        found=$(worker_pids)
+        [ -n "$found" ] || return 0
+        mapfile -t pids <<<"$found"
+        # One that has ended by now is no failure.
+        kill -KILL "${pids[@]}" 2>/dev/null || true
+        sleep 1
+    done
+    die "these processes of worker do not stop, so its network filter stays: ${pids[*]}"
+}
+
+remove_egress() {
+    local unit file
+    # The watch first: it would load the rules again.
+    for unit in taskcrane-egress-watch.service taskcrane-egress.service; do
+        [ ! -f "/etc/systemd/system/$unit" ] || systemctl disable --now "$unit"
+        rm -f "/etc/systemd/system/$unit"
+    done
+    # The first line makes the delete work when there is no table.
+    if command -v nft >/dev/null; then
+        nft -f - <<<$'table inet taskcrane\ndelete table inet taskcrane'
+    fi
+    # By name, as the uid is not known when the account is gone.
+    for file in /etc/systemd/system/user@*.service.d/taskcrane.conf; do
+        [ -f "$file" ] || continue
+        rm -f "$file"
+        rmdir "${file%/*}" 2>/dev/null || true
+    done
+    rm -f /usr/local/sbin/taskcrane-egress /run/taskcrane-egress.lock
+}
+
+remove_account() {
+    local file
+    # Before userdel, while the uid is known: a line may give that.
+    for file in /etc/subuid /etc/subgid; do
+        [ ! -f "$file" ] || sed -i -E "/^(worker${uid:+|$uid}):/d" "$file"
+    done
+    if [ -n "$uid" ]; then
+        userdel -r worker
+        if getent group worker >/dev/null; then groupdel worker; fi
+        return 0
+    fi
+    if getent group worker >/dev/null; then
+        warn "left the group \"worker\": there is no such user, so it may not be Taskcrane's"
+    fi
+    if [ -e "$WORKER_HOME" ] || [ -L "$WORKER_HOME" ]; then
+        warn "left $WORKER_HOME: there is no user \"worker\", so it may not be Taskcrane's"
+    fi
+}
+
+remove_files() {
+    local profile=/etc/apparmor.d/home.worker.bin.rootlesskit
+    rm -f /usr/local/bin/taskcrane-shell /usr/local/bin/taskcrane-reap \
+        /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer \
+        /etc/modules-load.d/taskcrane.conf "$RUNNING"
+    if [ -f "$profile" ]; then
+        if grep -qF -- "$WORKER_HOME/bin/rootlesskit " /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+            apparmor_parser -R "$profile"
+        fi
+        rm -f "$profile"
+    fi
+    rm -rf -- /etc/taskcrane
+    systemctl daemon-reload
+}
+
+uninstall() {
+    trap '[ $? -eq 0 ] || echo "install.sh: uninstall FAILED, see the messages above; it is safe to run again" >&2' EXIT
+    say "removing worker's ssh access"
+    remove_ssh_access
+    if [ -n "$uid" ]; then
+        say "stopping its jobs and Docker"
+        stop_jobs
+    fi
+    say "removing the network filter, the account and the files"
+    remove_egress
+    remove_account
+    remove_files
+    # Last: without the account, this is what tells the next run to go on.
+    rm -rf -- "$STATE"
+    rm -f "$LOCK_FILE"
+    say "uninstalled. These apt packages were kept: ${PACKAGES[*]}"
+}
+
 # --- Main --------------------------------------------------------------------
 
 parse_args "$@"
+if [ "$mode" = uninstall ]; then
+    cd /
+    check_uninstall
+    uninstall
+    exit 0
+fi
 src=$(cd "$(dirname "$0")" && pwd)/worker
 check_machine
 
@@ -438,16 +638,17 @@ install -d -m 755 "$STATE"
 trap finish EXIT
 # In /run, so a reboot in the middle clears it.
 : >"$RUNNING"
-rm -f "$STATE/install-done" "$STATE/install-failed"
+rm -f "$STATE/install-done" "$STATE/install-failed" "$STATE/release"
 tmp=$(mktemp -d)
 
 install_packages
 create_user
 uid=$(id -u worker)
 as_worker mkdir -p "$WORKER_HOME/work"
+[ "$mode" != upgrade ] || swap_job_image
 install_files
 install_egress
-install_key
+[ "$mode" = upgrade ] || install_key
 configure_sshd
 prepare_kernel
 install_docker
@@ -455,5 +656,6 @@ install_buildx
 as_worker systemctl --user enable --now taskcrane-reap.timer
 pull_images
 
+echo "$RELEASE" >"$STATE/release"
 date -u +%Y-%m-%dT%H:%M:%SZ >"$STATE/install-done"
 finished=1

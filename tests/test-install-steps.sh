@@ -102,7 +102,7 @@ wants "another apt error" 100 "broken sources.list"
 
 # --- Files --------------------------------------------------------------------
 
-files='install() { echo "$*" >>"$tmp/installed"; }; src=/src IMAGE_LIST=$tmp/images; install_files; cat "$tmp/images"'
+files='install() { echo "$*" >>"$tmp/installed"; }; src=/src IMAGE_LIST=$tmp/images STATE=$tmp; install_files; cat "$tmp/images"'
 image=$(sed -n 's/^JOB_IMAGE=//p' "$root/install.sh")
 step "$files"
 wants "a new image list" 0 "$image"
@@ -111,10 +111,254 @@ grep -q ' /etc/modules-load.d/taskcrane.conf$' "$tmp/installed" || fail "modules
 if grep -q ' /etc/modules-load.d/nf_tables.conf$' "$tmp/installed"; then fail "takes the name nf_tables.conf"; fi
 step "$files"
 [[ $out != *warning* ]] || fail "an unchanged image list: $out"
+[ "$(cat "$tmp/job-image")" = "$image" ] || fail "the job image was not recorded"
+echo example.com/recorded:1 >"$tmp/job-image"
 echo example.com/other:1 >"$tmp/images"
 step "$files"
 wants "an older image list" 0 "warning: $tmp/images"
 [[ $out == *$'\n'example.com/other:1 && $out == *"$image"* ]] || fail "an older image list was changed, or the image is not named: $out"
+
+[ "$(cat "$tmp/job-image")" = example.com/recorded:1 ] || fail "recorded an image that the list does not hold"
+
+# --- Upgrade: the job image ---------------------------------------------------
+
+# swap NAME RECORDED WANT LINES...: RECORDED may be empty, for no record.
+swap() {
+    local name=$1 recorded=$2 want=$3
+    shift 3
+    rm -f "$tmp/job-image"
+    [ -z "$recorded" ] || echo "$recorded" >"$tmp/job-image"
+    printf '%s\n' "$@" >"$tmp/images"
+    step 'IMAGE_LIST=$tmp/images STATE=$tmp JOB_IMAGE=new:2; swap_job_image'
+    wants "$name" 0 ""
+    [ "$(cat "$tmp/images")" = "$want" ] || fail "$name: $(cat "$tmp/images")"
+}
+first=ghcr.io/modem7/tooling-linux-worker:0.3.0
+swap "swap, no record" "" $'# mine\nmine:1\nnew:2\nubuntu:24.04' '# mine' mine:1 "$first" ubuntu:24.04
+swap "swap, recorded" old:1 $'new:2\n'"$first"$'\nold:10\nx/old:1' old:1 "$first" old:10 x/old:1
+swap "swap, the new one is there" old:1 $'mine:1\nnew:2' old:1 mine:1 new:2
+swap "swap, the old one twice" old:1 $'new:2\nmine:1' old:1 mine:1 old:1
+swap "swap, the old one was removed" old:1 $'mine:1' mine:1
+swap "swap, the same image" new:2 $'new:2\nmine:1' new:2 mine:1
+
+# --- Upgrade and uninstall, with every path under $tmp/root -------------------
+
+R=$tmp/root
+box=$tmp/box.sh
+sed -E "s#(/etc/|/run/|/usr/local/|/var/lib/|/home/worker|/sys/kernel/)#$R\1#g" "$lib" >"$box"
+
+# What a finished install leaves, and things of the owner's beside it.
+owner_files=(/etc/ssh/sshd_config.d/50-owner.conf /etc/systemd/system/owner.service
+    /usr/local/bin/owner /usr/local/sbin/owner /etc/systemd/user/owner.timer /etc/modules-load.d/owner.conf
+    /etc/apparmor.d/owner /var/lib/owner /elsewhere/file)
+our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane.conf
+    /etc/systemd/system/taskcrane-egress.service /etc/systemd/system/taskcrane-egress-watch.service
+    /usr/local/sbin/taskcrane-egress /etc/systemd/system/user@1001.service.d/taskcrane.conf
+    /run/taskcrane-egress.lock /home/worker/work/file
+    /usr/local/bin/taskcrane-shell /usr/local/bin/taskcrane-reap
+    /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer
+    /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
+    /etc/taskcrane/images /etc/taskcrane/egress /run/taskcrane-install.running
+    /var/lib/taskcrane/install-done)
+installed() {
+    local file
+    rm -rf -- "$R"
+    for file in "${owner_files[@]}" "${our_files[@]}" /sys/kernel/security/apparmor/profiles; do
+        mkdir -p "$R${file%/*}"
+        echo x >"$R$file"
+    done
+    echo "$R/home/worker/bin/rootlesskit (unconfined)" >"$R/sys/kernel/security/apparmor/profiles"
+    # The link has to go, not what it points to.
+    ln -s "$R/elsewhere" "$R/etc/taskcrane/link"
+    printf '%s\n' alice:100000:65536 worker:165536:65536 1001:300000:10 10011:400000:10 >"$R/etc/subuid"
+    cp "$R/etc/subuid" "$R/etc/subgid"
+    : >"$tmp/calls"
+    : >"$tmp/sshd"
+    chmod +x "$tmp/sshd"
+    printf '%s\n' "1 0 0 0 0" "50 1000 1000 1000 1000" "60 165535 165535 165535 165535" >"$tmp/ps"
+}
+# The stubs note each call. P is the passwd line, G the group line.
+stubs='log() { echo "$*" >>"$tmp/calls"; }
+id() { echo 0; }
+getent() { case "$1" in passwd) [ -n "$P" ] && echo "$P" ;; group) [ -n "$G" ] && echo "$G" ;; esac; }
+for c in systemctl loginctl as_worker apparmor_parser; do eval "$c() { log $c \"\$@\"; }"; done
+nft() { log nft; cat >>"$tmp/calls"; }
+rm() { log rm "$@"; command rm "$@"; }
+sleep() { :; }
+ps() { cat "$tmp/ps"; }
+kill() { log kill "$@"; [ -n "${STUCK:-}" ] || sed -i -E "/^($(shift; IFS="|"; echo "$*")) /d" "$tmp/ps"; }
+userdel() { log userdel "$@"; [ -z "${USERDEL_FAILS:-}" ] || return 8; command rm -rf "$WORKER_HOME"; P=; }
+groupdel() { log groupdel "$@"; G=; }
+'
+box() { # CODE, as step
+    rc=0
+    out=$(tmp=$tmp LIB=$box P=${P-} G=${G-} bash -c 'dir=$tmp; . "$LIB"; tmp=$dir; '"$stubs$1" 2>&1 </dev/null) || rc=$?
+}
+ours="worker:x:1001:1001:taskcrane worker:$R/home/worker:/bin/sh"
+
+# in_order NAME TEXT...: each text is in a later call than the one before it.
+in_order() {
+    local name=$1 text line last=0
+    shift
+    for text in "$@"; do
+        line=$(tail -n "+$((last + 1))" "$tmp/calls" | grep -nF -- "$text" | sed -n '1s/:.*//p') || true
+        [ -n "$line" ] || { fail "$name: no \"$text\" after line $last of: $(cat "$tmp/calls")"; return 0; }
+        last=$((last + line))
+    done
+}
+
+upgrade='check_account; check_installed; echo "egress=$egress"'
+installed
+P=$ours G=
+box "$upgrade"
+wants "upgrade, blocked" 0 "egress=blocked"
+echo open >"$R/etc/taskcrane/egress"
+box "$upgrade"
+wants "upgrade, open" 0 "egress=open"
+rm "$R/etc/taskcrane/egress"
+box "$upgrade"
+wants "upgrade, no filter setting" 0 "egress=blocked"
+for file in /etc/taskcrane/images /etc/ssh/authorized_keys.d/worker; do
+    installed
+    rm "$R$file"
+    box "$upgrade"
+    wants "upgrade without $file" 1 "install it first"
+done
+installed
+rm -r "$R/home/worker"
+P=
+box "$upgrade"
+wants "upgrade without the account" 1 "install it first"
+
+# An upgrade takes dockerd away, or Docker's installer would do nothing.
+docker='as_worker() { log as_worker "$@"; [ "$1" != rm ] || command "$@"; }
+wait_for_socket() { :; }; pgrep() { [[ $* != *detach* ]]; }; uid=1001; install_docker'
+for mode in install upgrade; do
+    installed
+    mkdir -p "$R/home/worker/bin" "$R/home/worker/.config/systemd/user"
+    : >"$R/home/worker/.config/systemd/user/docker.service"
+    printf '#!/bin/sh\n' >"$R/home/worker/bin/dockerd"
+    chmod +x "$R/home/worker/bin/dockerd"
+    box "mode=$mode; $docker"
+    wants "Docker, $mode" 0 "installing rootless Docker"
+    if [ "$mode" = upgrade ]; then
+        in_order "Docker, upgrade" "stop docker.service" "bin/dockerd" "get.docker.com" "enable --now docker.service"
+    elif grep -E 'stop docker|bin/dockerd|get\.docker' "$tmp/calls"; then
+        fail "Docker, install: replaced a Docker that is there"
+    fi
+done
+
+# --- Uninstall ----------------------------------------------------------------
+
+uninstall='check_uninstall; uninstall'
+present() { [ -e "$R$1" ] || [ -L "$R$1" ]; }
+untouched() { # NAME
+    local file
+    [ ! -s "$tmp/calls" ] || fail "$1: did $(cat "$tmp/calls")"
+    for file in "${our_files[@]}"; do present "$file" || fail "$1: removed $file"; done
+}
+gone() { # NAME
+    local file
+    for file in "${our_files[@]}" /etc/taskcrane /var/lib/taskcrane /etc/ssh/authorized_keys.d \
+        /etc/systemd/system/user@1001.service.d /run/taskcrane-install.lock; do
+        if present "$file"; then fail "$1: left $file"; fi
+    done
+    for file in "${owner_files[@]}"; do present "$file" || fail "$1: removed $file"; done
+}
+
+installed
+P="worker:x:1001:1001:Someone:$R/home/worker:/bin/sh" G=
+box "$uninstall"
+wants "uninstall, a foreign account" 1 'a user "worker"'
+untouched "uninstall, a foreign account"
+P="worker:x:1001:1001:taskcrane worker:$R/home/other:/bin/sh"
+box "$uninstall"
+wants "uninstall, another home" 1 "home"
+untouched "uninstall, another home"
+P="worker:x:0:0:taskcrane worker:$R/home/worker:/bin/sh"
+box "$uninstall"
+wants "uninstall, uid 0" 1 "uid"
+untouched "uninstall, uid 0"
+P=$ours
+box "id() { echo 1000; }; $uninstall"
+wants "uninstall, not root" 1 "run it as root"
+untouched "uninstall, not root"
+mv "$R/home/worker" "$R/home/moved"
+ln -s "$R/home/moved" "$R/home/worker"
+box "$uninstall"
+wants "uninstall, a linked home" 1 "home"
+untouched "uninstall, a linked home"
+
+installed
+G=worker:x:1001:
+printf '%s\n' "70 1001 1001 1001 1001" "71 0 1001 0 0" "72 165536 165536 165536 165536" \
+    "73 231071 231071 231071 231071" "74 300009 300009 300009 300009" \
+    "75 231072 231072 231072 231072" "76 10010 10010 10010 10010" >>"$tmp/ps"
+box "$uninstall"
+wants "uninstall" 0 "uidmap"
+gone "uninstall"
+grep -qxF 'kill -KILL 70 71 72 73 74' "$tmp/calls" || fail "uninstall: $(grep '^kill' "$tmp/calls")"
+for file in /etc/subuid /etc/subgid; do
+    [ "$(cat "$R$file")" = $'alice:100000:65536\n10011:400000:10' ] || fail "uninstall: $file: $(cat "$R$file")"
+done
+in_order "uninstall" "authorized_keys.d/worker" "systemctl try-reload-or-restart ssh.service" \
+    "as_worker" "loginctl disable-linger worker" "systemctl stop user@1001.service" "kill -KILL" \
+    "systemctl disable --now taskcrane-egress-watch.service" "systemctl disable --now taskcrane-egress.service" \
+    "delete table inet taskcrane" "userdel -r worker" "groupdel worker" "apparmor_parser -R" \
+    "systemctl daemon-reload" "/var/lib/taskcrane"
+P='' G=
+: >"$tmp/calls"
+box "$uninstall"
+wants "uninstall again" 0 "nothing to uninstall"
+if grep -v '^rm .*taskcrane-install.lock$' "$tmp/calls"; then fail "uninstall again: did something"; fi
+if present /run/taskcrane-install.lock; then fail "uninstall again: left its lock"; fi
+
+# A process that does not go: the filter has to stay.
+installed
+P=$ours
+echo "70 1001 1001 1001 1001" >>"$tmp/ps"
+box "STUCK=1; $uninstall"
+wants "uninstall, a process stays" 1 "70"
+[[ $out == *"safe to run again"* ]] || fail "uninstall, a process stays: $out"
+for file in /usr/local/sbin/taskcrane-egress /etc/systemd/system/taskcrane-egress.service /home/worker/work/file; do
+    present "$file" || fail "uninstall, a process stays: removed $file"
+done
+if grep -E '^(nft|userdel|systemctl disable)' "$tmp/calls"; then fail "uninstall, a process stays: went on"; fi
+# Not knowing what runs is no better.
+installed
+box "ps() { return 1; }; $uninstall"
+wants "uninstall, ps fails" 1 "safe to run again"
+present /usr/local/sbin/taskcrane-egress || fail "uninstall, ps fails: removed the filter"
+
+# A run that broke off is finished by the next one.
+installed
+box "USERDEL_FAILS=1; $uninstall"
+wants "uninstall, userdel fails" 8 "safe to run again"
+present /var/lib/taskcrane || fail "uninstall, userdel fails: removed the state"
+box "$uninstall"
+wants "uninstall after a failure" 0 "uidmap"
+gone "uninstall after a failure"
+
+# The account is gone, the rest is not. A home or group that is there now may be
+# somebody else's.
+installed
+P='' G=worker:x:1001:
+box "$uninstall"
+wants "uninstall without the account" 0 "$R/home/worker"
+[[ $out == *'group "worker"'* ]] || fail "uninstall without the account: $out"
+present /home/worker/work/file || fail "uninstall without the account: removed the home"
+if grep -E '^(userdel|groupdel|kill|loginctl)' "$tmp/calls"; then fail "uninstall without the account: went for one"; fi
+rm -r "$R/home/worker"
+gone "uninstall without the account"
+
+# An install that failed at its packages.
+installed
+rm -r "$R" "$tmp/sshd"
+mkdir -p "$R/run" "$R/var/lib/taskcrane"
+P='' G=''
+box "systemctl() { [ \"\$1\" = daemon-reload ]; }; $uninstall"
+wants "uninstall after a failed apt" 0 "uidmap"
+if present /var/lib/taskcrane; then fail "uninstall after a failed apt: left the state"; fi
 
 # --- ssh login lists ----------------------------------------------------------
 
