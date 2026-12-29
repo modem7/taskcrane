@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -1951,3 +1952,166 @@ def test_a_planted_program_is_not_run(tmp_path, entry):
     r = subprocess.run([sys.executable, "-c", code, str(SCRIPT)], cwd=tmp_path, env=env,
                        capture_output=True, text=True, timeout=60)
     assert "--timeout must be" in r.stdout and "PLANTED" not in r.stdout
+
+
+def verbs(root: Path) -> list[str]:
+    return [c["words"][0] for c in calls(root)]
+
+
+def raising(exc: BaseException):
+    def fail(*args, **kwargs):
+        raise exc
+    return fail
+
+
+@pytest.mark.parametrize("with_dest", [False, True])
+def test_run_does_the_five_steps(worker, tmp_path, capfd, with_dest):
+    src = tmp_path / "proj"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    dest = tmp_path / "out"
+    opts = ["--dest", str(dest)] if with_dest else []
+    code, out, _ = run(capfd, "run", "--src", str(src), *opts, "--", "echo", "two words")
+    assert code == 0 and "ran: ubuntu:24.04" in out
+    assert (worker / "last-script").read_text() == "set -e\necho 'two words'\n"
+    assert verbs(worker) == ["begin", "put", "exec", *(["get"] if with_dest else []), "end"]
+    assert (dest / "a.txt").exists() == with_dest
+    assert not (worker / "work" / SID).exists()
+
+
+def test_run_sends_the_current_folder_and_a_script_file(worker, isolated_config, tmp_path, capfd):
+    (isolated_config / "here.txt").write_text("x")
+    script = tmp_path / "job.sh"
+    script.write_bytes(b"make\r\n")
+    dest = tmp_path / "out"
+    assert run(capfd, "run", "--dest", str(dest), "-f", str(script))[0] == 0
+    assert (worker / "last-script").read_bytes() == b"make\n"
+    assert (dest / "here.txt").exists()
+
+
+def test_run_holds_back_secrets_unless_asked(worker, tmp_path, capfd):
+    src = tmp_path / "proj"
+    src.mkdir()
+    (src / ".env").write_text("A=1")
+    for flags, sent in (([], False), (["--include-secrets"], True)):
+        dest = tmp_path / f"out{sent}"
+        assert run(capfd, "run", "--src", str(src), "--dest", str(dest), *flags, "--", "true")[0] == 0
+        assert (dest / ".env").exists() == sent
+
+
+def test_run_exits_with_the_commands_code_and_still_gets(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    code = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "false")[0]
+    assert code == 3
+    assert verbs(worker) == ["begin", "put", "exec", "get", "end"]
+
+
+@pytest.mark.parametrize("fail,rc,code,ran", [
+    ("begin", "0", 2, ["begin"]),
+    ("put", "0", 2, ["begin", "put", "end"]),
+    ("exec", "0", 2, ["begin", "put", "exec", "get", "end"]),  # its exit code is the answer
+    ("get", "0", 2, ["begin", "put", "exec", "get", "end"]),
+    ("get", "3", 3, ["begin", "put", "exec", "get", "end"]),
+])
+def test_run_ends_after_a_failed_step(worker, monkeypatch, tmp_path, capfd, fail, rc, code, ran):
+    monkeypatch.setenv("FAKE_FAIL", fail)
+    monkeypatch.setenv("FAKE_STDERR", "boom")
+    monkeypatch.setenv("FAKE_EXEC_RC", rc)
+    got, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert got == code and "boom" in err
+    assert verbs(worker) == ran
+
+
+def test_run_does_not_get_when_exec_raises(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", raising(lr.Failure("exec timed out", 124)))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert code == 124 and "exec timed out" in err
+    assert verbs(worker) == ["begin", "put", "end"]
+
+
+@pytest.mark.parametrize("rc,code", [("0", 1), ("3", 3)])
+@pytest.mark.parametrize("error", [
+    tarfile.ReadError("cut short"), OSError("disk full"), ValueError("bad"),
+    subprocess.TimeoutExpired("ssh", 5),
+])
+def test_run_reports_a_local_get_error(worker, monkeypatch, tmp_path, capfd, rc, code, error):
+    monkeypatch.setenv("FAKE_EXEC_RC", rc)
+    monkeypatch.setattr(lr.StaticVm, "get", raising(error))
+    got, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert got == code and f"linux-run: {type(error).__name__}: " in err
+    assert verbs(worker)[-1] == "end"
+
+
+@pytest.mark.parametrize("opts,argv,msg", [
+    ([], [], "run needs a command"),
+    ([], ["-f", "job.sh", "--", "true"], "not both"),
+    (["--image", "Bad Image"], ["--", "true"], "bad image name"),
+    ([], ["-f", "missing.sh"], "missing.sh"),
+])
+def test_run_refuses_before_begin(worker, capfd, opts, argv, msg):
+    code, _, err = run(capfd, *opts, "run", *argv)
+    assert code != 0 and msg in err
+    assert calls(worker) == []
+
+
+def test_run_refuses_a_project_image_before_begin(worker, isolated_config, capfd):
+    project_file(isolated_config, "image = evil/image")
+    code, _, err = run(capfd, "run", "--", "true")
+    assert code == 2 and "which is not allowed" in err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("step", ["put", "exec", "get"])
+def test_run_ends_after_ctrl_c(worker, monkeypatch, tmp_path, capfd, step):
+    monkeypatch.setattr(lr.StaticVm, step, raising(KeyboardInterrupt()))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--dest", str(tmp_path / "out"), "--", "true")
+    assert code == 130 and "linux-run: interrupted" in err
+    assert verbs(worker)[-1] == "end"
+    assert not (worker / "work" / SID).exists()
+
+
+def test_run_ctrl_c_during_begin_has_nothing_to_end(worker, monkeypatch, capfd):
+    monkeypatch.setattr(lr.StaticVm, "begin", raising(KeyboardInterrupt()))
+    code, _, err = run(capfd, "run", "--", "true")
+    assert code == 130 and "linux-run: interrupted" in err and "by hand" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot catch a terminate")
+def test_run_sigterm_ends_the_session(worker, monkeypatch, tmp_path, capfd):
+    def terminated(*args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+        return 0
+
+    def before(signum, frame):  # without `run`'s handler the test fails, not dies
+        pass
+
+    old = signal.signal(signal.SIGTERM, before)
+    try:
+        monkeypatch.setattr(lr.StaticVm, "exec", terminated)
+        code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
+        assert signal.getsignal(signal.SIGTERM) is before
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert code == 130 and "linux-run: interrupted" in err
+    assert verbs(worker)[-1] == "end"
+
+
+@pytest.mark.parametrize("error", [
+    lr.Failure("end failed: boom"), KeyboardInterrupt(), subprocess.TimeoutExpired("ssh", 120),
+    OSError("gone"),
+])
+@pytest.mark.parametrize("rc", [0, 3])
+def test_run_end_failure_only_warns(worker, monkeypatch, tmp_path, capfd, error, rc):
+    monkeypatch.setenv("FAKE_EXEC_RC", str(rc))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(error))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
+    assert code == rc and f"run `end {SID}` by hand" in err
+    assert "interrupted" not in err
+
+
+def test_run_second_ctrl_c_during_end_warns(worker, monkeypatch, tmp_path, capfd):
+    monkeypatch.setattr(lr.StaticVm, "exec", raising(KeyboardInterrupt()))
+    monkeypatch.setattr(lr.StaticVm, "end", raising(KeyboardInterrupt()))
+    code, _, err = run(capfd, "run", "--src", str(tmp_path), "--", "true")
+    assert code == 130 and f"run `end {SID}` by hand" in err and "linux-run: interrupted" in err

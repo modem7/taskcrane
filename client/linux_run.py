@@ -3,8 +3,8 @@
 # Copyright (c) 2026 Alex Lane (modem7)
 """linux-run: send Linux-only work to a stateless worker over ssh.
 
-Five work verbs, one per call, plus `docker`, `doctor` and `install-skill`; the worker
-keeps no state:
+Five work verbs, one per call, plus `run`, `docker`, `doctor` and `install-skill`; the
+worker keeps no state:
 
   begin                      allocate a session, print its id
   put ID [--src DIR]         send a directory in (tar over ssh); .env* files and
@@ -12,6 +12,8 @@ keeps no state:
   [--image I] exec ID ...    run a script or command in a throwaway container
   get ID --dest DIR          bring the session's workdir back
   end ID                     remove the session's containers, images and workdir
+  run [--src D] [--dest D] [-f FILE] [-- CMD]
+                             begin, put, exec, get (with --dest), end
   docker [--src D] [--dest D] -- ARGS
                              begin, put, `docker ARGS` on the worker, get, end
   docker --id ID [--dest D] -- ARGS
@@ -41,6 +43,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -976,7 +979,7 @@ def read_script(args: argparse.Namespace) -> bytes:
         body = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
         return body.replace(b"\r\n", b"\n")  # CRLF would break sh on the worker
     if not args.command:
-        raise Failure("exec needs a command after `--`, or -f FILE (`-` for stdin)")
+        raise Failure(f"{args.verb} needs a command after `--`, or -f FILE (`-` for stdin)")
     return ("set -e\n" + shlex.join(args.command) + "\n").encode()
 
 
@@ -1072,6 +1075,49 @@ def run_docker(backend, args: argparse.Namespace) -> int:
             print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
 
 
+def run_job(backend, args: argparse.Namespace) -> int:
+    """run_steps, with Ctrl-C and (not on Windows) SIGTERM ending the session."""
+    old = None
+    if os.name != "nt":
+        old = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        return run_steps(backend, args)
+    except KeyboardInterrupt:
+        print("linux-run: interrupted", file=sys.stderr)
+        return 130
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+
+
+def run_steps(backend, args: argparse.Namespace) -> int:
+    """begin, put, exec, optional get, end: one throwaway session."""
+    if args.file and args.command:
+        raise Failure("give a command after `--` or -f FILE, not both")
+    image = need_image(args)
+    script = read_script(args)
+    sid = backend.begin()
+    try:
+        backend.put(sid, image, Path(args.src), args.timeout, args.include_secrets)
+        code = backend.exec(sid, image, script, args.timeout)
+        if args.dest:
+            try:
+                backend.get(sid, Path(args.dest), args.timeout)
+            except Failure as exc:
+                print(f"linux-run: {exc}", file=sys.stderr)
+                return code or exc.code
+            except (tarfile.TarError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                print(f"linux-run: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return code or 1
+        return code
+    finally:
+        try:
+            backend.end(sid)
+        except BaseException as exc:  # a second Ctrl-C too: the exit code stands
+            why = exc if isinstance(exc, Failure) else f"end failed: {type(exc).__name__}"
+            print(f"linux-run: {why}; run `end {sid}` by hand", file=sys.stderr)
+
+
 def _seconds(value) -> int | None:
     if value == "":
         return None
@@ -1115,7 +1161,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="container image (default: $LINUX_RUN_IMAGE, else a config file, "
                         f"else {DEFAULT_IMAGE})")
     p.add_argument("--timeout", type=_seconds,
-                   help="seconds for put, exec, docker and get (default: $LINUX_RUN_TIMEOUT, "
+                   help="seconds for each of put, exec, docker and get (default: $LINUX_RUN_TIMEOUT, "
                         f"else a config file, else {DEFAULT_TIMEOUT})")
     sub = p.add_subparsers(dest="verb", required=True)
     sub.add_parser("begin", help="allocate a session and print its id")
@@ -1132,6 +1178,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dest", required=True, help="local directory to extract into")
     s = sub.add_parser("end", help="remove the session, its containers and images")
     s.add_argument("id")
+    s = sub.add_parser("run", help="begin, put, exec, get and end in one call")
+    s.add_argument("--src", default=".", help="directory to send (default .)")
+    s.add_argument("--dest", help="fetch the workdir here afterwards")
+    s.add_argument("--include-secrets", action="store_true", help=secrets_help)
+    s.add_argument("-f", "--file", help="shell script to run (`-` for stdin)")
     s = sub.add_parser("docker", help="run `docker ARGS` on the worker")
     s.add_argument("--id", help="use this session and leave it open (default: a throwaway one)")
     s.add_argument("--src", help="directory to send (default .; not with --id)")
@@ -1185,6 +1236,8 @@ def main(argv: list[str] | None = None) -> int:
         backend = make_backend(args.backend, args.host, args.host_file)
         if args.verb == "docker":
             return run_docker(backend, args)
+        if args.verb == "run":
+            return run_job(backend, args)
         if args.verb == "begin":
             print(backend.begin())
             return 0
