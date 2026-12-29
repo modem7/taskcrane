@@ -97,8 +97,14 @@ def check_id(value: str) -> str:
     return value
 
 
+def show_path(path: Path | str) -> str:
+    """A config file's path for a message: a cloned folder's name may hold
+    control characters, which must not reach the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(path))
+
+
 def bad_in_file(key: str, path: str) -> str:
-    return f"bad value for {key} in {path}"  # never the value: it is file contents
+    return f"bad value for {key} in {show_path(path)}"  # never the value: it is file contents
 
 
 def check_image(value: str, file: str | None = None) -> str:
@@ -110,9 +116,9 @@ def check_image(value: str, file: str | None = None) -> str:
 
 def image_allowed(image: str, patterns: str) -> bool:
     """Whether `project_images` names the image: exact names, or a prefix
-    ending in `*`, separated by commas or newlines."""
+    ending in `*`, separated by commas or whitespace."""
     return any(image.startswith(p[:-1]) if p.endswith("*") else image == p
-               for p in (x.strip() for x in re.split(r"[,\n]", patterns)) if p)
+               for p in re.split(r"[,\s]+", patterns) if p)
 
 
 def need_image(args: argparse.Namespace) -> str:
@@ -163,7 +169,7 @@ def config_exists(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError:
-        raise Failure(f"broken config file {path}: cannot be examined") from None
+        raise Failure(f"broken config file {show_path(path)}: cannot be examined") from None
     return True
 
 
@@ -171,7 +177,7 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
     """The non-empty values of `keys` in one config file, and warnings. No
     message quotes the file: it may hold, or link to, anything."""
     def broken(why: str) -> Failure:
-        return Failure(f"broken config file {path}: {why}")
+        return Failure(f"broken config file {show_path(path)}: {why}")
 
     try:
         if not path.is_file():  # also keeps a FIFO from blocking the open
@@ -211,11 +217,12 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
                 if value:
                     values[key] = value
             elif key in USER_KEYS:
-                warnings.append(f"{path}: {key} cannot be set in a project file; ignored")
+                warnings.append(
+                    f"{show_path(path)}: {key} cannot be set in a project file; ignored")
             else:
                 unknown = True
     if unknown:
-        warnings.append(f"{path}: unknown key or section ignored")
+        warnings.append(f"{show_path(path)}: unknown key or section ignored")
     if "timeout" in values:
         try:
             ok = re.fullmatch(r"[0-9]+", values["timeout"]) and int(values["timeout"]) >= 1
@@ -244,7 +251,8 @@ def resolve_settings(args: argparse.Namespace,
         warnings += found
         if int(values.get("timeout", 0)) > MAX_JOB_SECONDS:
             values["timeout"] = str(MAX_JOB_SECONDS)
-            warnings.append(f"{project}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
+            warnings.append(
+                f"{show_path(project)}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
         files.append((project, values))
     user = user_config_path()
     allowed = ""  # only the user's own file can allow an image
@@ -274,13 +282,14 @@ def resolve_settings(args: argparse.Namespace,
     args.image_refusal = None
     image, source = settings["image"]
     if project and source == str(project):
-        if not IMAGE_RE.match(image):
+        # A `..` part could step out of the prefix that a pattern allows.
+        if not IMAGE_RE.match(image) or ".." in re.split(r"[/:@]", image):
             args.image_refusal = bad_in_file("image", source)
         elif not image_allowed(image, allowed):
             args.image_refusal = (
-                f"project file {project} asks for image {clean(image, 200)}, which is "
+                f"project file {show_path(project)} asks for image {clean(image, 200)}, which is "
                 f"not allowed; if you trust it, add it to project_images under "
-                f"[{CONFIG_SECTION}] in {user or 'your user config file'}, or pass --image")
+                f"[{CONFIG_SECTION}] in {show_path(user or 'your user config file')}, or pass --image")
         if args.image_refusal:
             settings["image"] = Setting(None, source)
     value, source = settings["timeout"]
@@ -559,7 +568,7 @@ def run_doctor(args: argparse.Namespace,
     try:
         image = need_image(args)
     except Failure as exc:
-        add("FAIL", "probe", clean(str(exc), 1000))  # it names two paths
+        add("FAIL", "probe", str(exc))  # already safe to print, and long
         return rows
     sid = None
     try:

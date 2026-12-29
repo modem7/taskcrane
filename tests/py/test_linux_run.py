@@ -1584,6 +1584,9 @@ def test_refused_image_does_not_block_begin_get_end_or_docker_id(
     ("b:1", ["", "  a:1", "  b:1"], True),
     ("c:1", ["a:1, b:1,", "  d:1"], False),
     ("anything:1", ["*"], True),
+    ("b:1", ["a:1 b:1\tc:1"], True),
+    ("c:1", ["a:1 b:1\tc:1"], True),
+    ("d:1", ["a:1 b:1\tc:1"], False),
 ])
 def test_project_image_allow_list(
         session, isolated_config, capfd, image, patterns, allowed):
@@ -1644,3 +1647,45 @@ def test_old_worker_probe_refuses_a_project_image(
     user_file("project_images = evil:1")
     assert run(capfd, "doctor")[0] == 0
     assert calls(worker)[-2]["words"][2] == "evil:1"
+
+
+@pytest.mark.parametrize("image", [
+    "ghcr.io/me/../evil/a", "ghcr.io/me/..", "ghcr.io/me/..:1", "ghcr.io/me/..@sha256:0"])
+@pytest.mark.parametrize("patterns", ["ghcr.io/me/*", "*", None])
+def test_project_image_with_a_parent_component_is_refused(
+        worker, isolated_config, capfd, image, patterns):
+    path = project_file(isolated_config, f"image = {image}")
+    user_file(f"project_images = {patterns or image}")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and f"bad value for image in {path}\n" in err
+    assert calls(worker) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such folder names")
+@pytest.mark.parametrize("lines,code", [
+    (["image = evil:1"], 2),       # refused
+    (["image = -x"], 2),           # bad value
+    (["timeout = x"], 2),          # broken file
+    (["image = ok:1", "host = h"], 0),       # warnings
+    (["image = ok:1", "other = 1"], 0),
+    (["image = ok:1", "timeout = 999999"], 0),
+])
+def test_config_paths_are_shown_without_control_characters(
+        session, tmp_path, monkeypatch, capfd, lines, code):
+    folder = tmp_path / "caf\u00e9 \x1b[31m\n\u202e"
+    project_file(folder, *lines)
+    monkeypatch.chdir(folder)
+    user_file("project_images = ok:1")
+    got, _, err = run(capfd, "exec", SID, "--", "true")
+    assert got == code
+    assert f"{tmp_path}/caf\u00e9 ?[31m??/.linux-run.ini" in err
+    assert "\x1b" not in err and "\u202e" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such folder names")
+def test_user_file_path_is_shown_without_control_characters(
+        worker, isolated_config, tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "\x1b[31m"))
+    project_file(isolated_config, "image = evil:1")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and "?[31m/linux-run/config.ini" in err and "\x1b" not in err
