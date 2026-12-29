@@ -317,6 +317,20 @@ def resolve_settings(args: argparse.Namespace,
     return settings, warnings
 
 
+def safe_program_search() -> None:
+    """On Windows, start programs only from absolute PATH folders: by default it
+    looks in the current folder first, which may hold a planted ssh.exe or
+    git.exe. ssh and git inherit this for the programs they start."""
+    if os.name != "nt":
+        return
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+    # An empty or relative entry leads back to the current folder (`\x` and `C:x`
+    # depend on it too), whatever the variable above says.
+    folders = [d.replace('"', "") for d in os.environ.get("PATH", "").split(";")]
+    os.environ["PATH"] = ";".join(
+        d for d in folders if ntpath.splitdrive(d)[0] and ntpath.isabs(d))
+
+
 class StaticVm:
     """One long-lived worker VM reached through an ssh alias."""
 
@@ -480,6 +494,8 @@ def host_pinned(name: str, files: list[str], left) -> bool | None:
     keygen = shutil.which("ssh-keygen")
     if not keygen:
         return None
+    if os.name == "nt":  # before Python 3.12 which() can answer with the current folder's
+        keygen = "ssh-keygen"
     for kh in files:
         kh = native_path(os.path.expanduser(kh.strip('"')))
         if not os.path.isfile(kh):
@@ -487,7 +503,9 @@ def host_pinned(name: str, files: list[str], left) -> bool | None:
         try:
             r = subprocess.run([keygen, "-F", name, "-f", kh],
                                capture_output=True, timeout=left())
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if os.name == "nt" and isinstance(exc, FileNotFoundError):
+                return None
             continue
         if r.returncode == 0:
             return True
@@ -1119,6 +1137,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    safe_program_search()
     argv = list(sys.argv[1:] if argv is None else argv)
     command: list[str] = []
     if "--" in argv:  # everything after the first `--` is the command to run
