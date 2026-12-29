@@ -1853,8 +1853,9 @@ def test_program_search_on_windows_keeps_only_absolute_folders(monkeypatch):
     monkeypatch.setenv("PATH", ";".join([
         "", ".", "bin", r"..\bin", r"\rooted", "C:", r"C:bin", " ", r"%X%\bin", '""', '"bin"',
         r"C:\Windows", "D:/tools", r'"C:\Program Files\Git\cmd"', r"\\server\share\bin", ""]))
-    # main() must do it before anything runs; --timeout 0 stops it right after.
-    assert lr.main(["--timeout", "0", "doctor"]) == 2
+    # main() must do it before anything runs; --help stops it right after.
+    with pytest.raises(SystemExit):
+        lr.main(["--help"])
     assert os.environ["NoDefaultCurrentDirectoryInExePath"] == "1"
     assert os.environ["PATH"].split(";") == [
         r"C:\Windows", "D:/tools", r"C:\Program Files\Git\cmd", r"\\server\share\bin"]
@@ -1864,7 +1865,8 @@ def test_program_search_elsewhere_is_left_alone(monkeypatch):
     monkeypatch.setattr(lr.os, "name", "posix")
     monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "before")
     monkeypatch.setenv("PATH", ":bin:/usr/bin")
-    assert lr.main(["--timeout", "0", "doctor"]) == 2
+    with pytest.raises(SystemExit):
+        lr.main(["--help"])
     assert os.environ["PATH"] == ":bin:/usr/bin"
     assert os.environ["NoDefaultCurrentDirectoryInExePath"] == "before"
 
