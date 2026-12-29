@@ -4,8 +4,8 @@
 
 Called as: fake_worker_ssh.py [-o OPT ...] -- HOST "VERB ARGS". State lives in
 $FAKE_WORKER_ROOT. No shell, no docker: `docker` records its NUL-separated stdin and `exec` records the script it was given
-and exits with $FAKE_EXEC_RC. `status` prints $FAKE_STATUS (or a healthy default); FAKE_OLD_WORKER makes it an
-unknown verb. $FAKE_FAIL names a verb that fails with $FAKE_STDERR. Every call is appended to calls.jsonl.
+and exits with $FAKE_EXEC_RC; both first write the files named in $FAKE_EXEC_WRITES (separated by spaces). `status` prints $FAKE_STATUS (or a healthy default); FAKE_OLD_WORKER makes it an
+unknown verb. $FAKE_GET_TAR names a file that `get` sends instead of the workdir. $FAKE_FAIL names a verb that fails with $FAKE_STDERR. Every call is appended to calls.jsonl.
 """
 import json
 import os
@@ -49,6 +49,12 @@ def workdir():
     return d
 
 
+def job_writes(d):
+    for name in os.environ.get("FAKE_EXEC_WRITES", "").split():
+        (d / name).parent.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text("from the job")
+
+
 if verb == os.environ.get("FAKE_FAIL"):
     print(os.environ["FAKE_STDERR"], file=sys.stderr)
     sys.exit(2)
@@ -65,6 +71,7 @@ elif verb == "exec":
     d = workdir()
     script = sys.stdin.buffer.read()
     (root / "last-script").write_bytes(script)
+    job_writes(d)
     print("ran:", args[1])
     if len(args) > 2:
         (root / "last-seconds").write_text(args[2])
@@ -73,8 +80,11 @@ elif verb == "docker":
     d = workdir()
     (root / "last-docker").write_bytes(sys.stdin.buffer.read())
     (root / "last-docker-seconds").write_text(args[1] if len(args) > 1 else "")
+    job_writes(d)
     print("docker ran in", d.name)
     sys.exit(int(os.environ.get("FAKE_EXEC_RC", "0")))
+elif verb == "get" and os.environ.get("FAKE_GET_TAR"):  # an archive a test made
+    sys.stdout.buffer.write(Path(os.environ["FAKE_GET_TAR"]).read_bytes())
 elif verb == "get":
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
         tar.add(workdir(), arcname=".")
