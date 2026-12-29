@@ -32,6 +32,7 @@ Standard library only. Nothing in this file names a real host.
 from __future__ import annotations
 
 import argparse
+import configparser
 import io
 import json
 import ntpath
@@ -45,6 +46,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,199}$")
@@ -58,6 +60,11 @@ LINE_BUDGET = 5.0        # `doctor --line` total seconds
 LOW_DISK_MB = 2048
 BACKENDS = ("static-vm",)
 MAX_DEPTH = 64  # path parts in a name `get` accepts
+CONFIG_SECTION = "linux-run"
+PROJECT_FILE = ".linux-run.ini"
+USER_KEYS = ("host", "image", "timeout", "project_images")
+PROJECT_KEYS = ("image", "timeout")
+MAX_CONFIG_BYTES = 64 * 1024
 
 # The ssh command; tests replace it. LINUX_RUN_SSH may name another binary.
 SSH_CMD = [os.environ.get("LINUX_RUN_SSH") or "ssh"]
@@ -101,6 +108,134 @@ def check_host(value: str | None) -> str:
     if not HOST_RE.match(value):
         raise Failure(f"bad host {value!r}")
     return value
+
+
+def user_config_path() -> Path | None:
+    """Where the user's config file lives; None when there is no such place."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        return Path(base) / "linux-run" / "config.ini" if base else None
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(base):
+        try:
+            base = Path.home() / ".config"
+        except RuntimeError:  # no home folder
+            return None
+    return Path(base) / "linux-run" / "config.ini"
+
+
+def find_project_config(start: Path) -> Path | None:
+    """The nearest project file from `start` up to the Git root; outside a Git
+    tree only `start` is looked at."""
+    start = start.resolve()
+    folders = [start, *start.parents]
+    root = next((i for i, d in enumerate(folders) if os.path.lexists(d / ".git")), 0)
+    for folder in folders[:root + 1]:
+        if os.path.lexists(folder / PROJECT_FILE):
+            return folder / PROJECT_FILE
+    return None
+
+
+def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list[str]]:
+    """The non-empty values of `keys` in one config file, and warnings. No
+    message quotes the file: it may hold, or link to, anything."""
+    def broken(why: str) -> Failure:
+        return Failure(f"broken config file {path}: {why}")
+
+    try:
+        if not path.is_file():  # also keeps a FIFO from blocking the open
+            raise broken("not a regular file")
+        with path.open("rb") as f:
+            data = f.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        raise broken("cannot be read") from None
+    if len(data) > MAX_CONFIG_BYTES:
+        raise broken("over 64 KiB")
+    # "" can never be a header, so [DEFAULT] is just another unknown section.
+    parser = configparser.ConfigParser(interpolation=None, default_section="")
+    try:
+        parser.read_string(data.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        raise broken("not UTF-8") from None
+    except configparser.Error:  # its message quotes the line
+        raise broken("not a valid INI file") from None
+
+    values: dict[str, str] = {}
+    warnings: list[str] = []
+    others = [n for n in parser.sections() if n != CONFIG_SECTION]
+    if not parser.has_section(CONFIG_SECTION):
+        if any(parser.options(n) for n in others):
+            raise broken(f"no [{CONFIG_SECTION}] header")
+    else:
+        for key, value in parser.items(CONFIG_SECTION):
+            if key in keys:
+                if value:
+                    values[key] = value
+            elif key in USER_KEYS:
+                warnings.append(f"{path}: {key} cannot be set in a project file; ignored")
+            else:
+                warnings.append(f"{path}: unknown key ignored")
+    if others:
+        warnings.append(f"{path}: unknown section ignored")
+    if "timeout" in values:
+        try:
+            ok = re.fullmatch(r"[0-9]+", values["timeout"]) and int(values["timeout"]) >= 1
+        except ValueError:  # too many digits for int()
+            ok = False
+        if not ok:
+            raise broken("timeout must be a whole number of at least 1")
+    return values, warnings
+
+
+class Setting(NamedTuple):
+    value: str | int | None
+    source: str  # "option", "$LINUX_RUN_X", "default" or the file's path
+
+
+def resolve_settings(args: argparse.Namespace,
+                     cwd: Path) -> tuple[dict[str, Setting], list[str]]:
+    """host, image and timeout, each from the first place that has it: option,
+    environment, project file, user file, default. Empty counts as unset."""
+    warnings: list[str] = []
+    files: list[tuple[Path, dict[str, str]]] = []
+    project = find_project_config(cwd)
+    if project:
+        values, found = read_config(project, PROJECT_KEYS)
+        warnings += found
+        # Not used until there is an allow list: a repository must not be able
+        # to choose the image its files are run in.
+        values.pop("image", None)
+        if int(values.get("timeout", 0)) > MAX_JOB_SECONDS:
+            values["timeout"] = str(MAX_JOB_SECONDS)
+            warnings.append(f"{project}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
+        files.append((project, values))
+    user = user_config_path()
+    if user and os.path.lexists(user):
+        values, found = read_config(user, USER_KEYS)
+        warnings += found
+        files.append((user, values))
+
+    def pick(key: str, default: str | int | None) -> Setting:
+        option = getattr(args, key)
+        if option not in (None, ""):
+            return Setting(option, "option")
+        var = f"LINUX_RUN_{key.upper()}"
+        if os.environ.get(var):
+            return Setting(os.environ[var], f"${var}")
+        for path, values in files:
+            if key in values:
+                return Setting(values[key], str(path))
+        return Setting(default, "default")
+
+    settings = {"host": pick("host", None),
+                "image": pick("image", DEFAULT_IMAGE),
+                "timeout": pick("timeout", DEFAULT_TIMEOUT)}
+    value, source = settings["timeout"]
+    try:
+        settings["timeout"] = Setting(int(value), source)
+    except ValueError:  # only the environment variable is still unchecked
+        raise Failure(f"{source}: not a number of seconds: {value!r}") from None
+    return settings, warnings
 
 
 class StaticVm:
@@ -772,7 +907,9 @@ def run_docker(backend, args: argparse.Namespace) -> int:
             print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
 
 
-def _seconds(value) -> int:
+def _seconds(value) -> int | None:
+    if value == "":
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -801,14 +938,14 @@ def install_skill(dest: str | None, force: bool) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="linux-run", description=__doc__.split("\n\n")[0])
-    p.add_argument("--host", default=os.environ.get("LINUX_RUN_HOST"),
+    # No defaults here: resolve_settings fills what is not given.
+    p.add_argument("--host",
                    help="worker ssh alias (default: $LINUX_RUN_HOST)")
     p.add_argument("--backend", default=os.environ.get("LINUX_RUN_BACKEND", "static-vm"),
                    help="backend name (default: static-vm)")
-    p.add_argument("--image", default=os.environ.get("LINUX_RUN_IMAGE", DEFAULT_IMAGE),
+    p.add_argument("--image",
                    help=f"container image (default: $LINUX_RUN_IMAGE or {DEFAULT_IMAGE})")
     p.add_argument("--timeout", type=_seconds,
-                   default=os.environ.get("LINUX_RUN_TIMEOUT", DEFAULT_TIMEOUT),
                    help=f"seconds for put, exec, docker and get (default {DEFAULT_TIMEOUT})")
     sub = p.add_subparsers(dest="verb", required=True)
     sub.add_parser("begin", help="allocate a session and print its id")
@@ -850,12 +987,17 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.command = command
     try:
+        if args.verb == "install-skill":  # reads no config
+            return install_skill(args.dest, args.force)
+        settings, warnings = resolve_settings(args, Path.cwd())
+        for warning in warnings:
+            print(f"linux-run: warning: {warning}", file=sys.stderr)
+        args.host, args.image, args.timeout = (
+            settings[key].value for key in ("host", "image", "timeout"))
         if args.timeout < 1:
             raise Failure("--timeout must be at least 1")
         if args.verb == "doctor":
             return doctor(args)
-        if args.verb == "install-skill":
-            return install_skill(args.dest, args.force)
         backend = make_backend(args.backend, args.host)
         if args.verb == "docker":
             return run_docker(backend, args)
