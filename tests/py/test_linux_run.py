@@ -2144,6 +2144,21 @@ def test_run_says_why_end_failed(worker, monkeypatch, tmp_path, capfd, error, sh
     assert shown in err and "secret-host" not in err
 
 
+@pytest.mark.parametrize("flags", [[], ["--json"]])
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_session_id_is_on_stderr_before_put(worker, monkeypatch, tmp_path, capfd, verb, flags):
+    seen = []  # what a caller has if the client is killed during `put`
+
+    def put(*args, **kwargs):
+        seen.append(capfd.readouterr())
+        return 0
+
+    monkeypatch.setattr(lr.StaticVm, "put", put)
+    command = ["true"] if verb == "run" else ["images"]
+    assert run(capfd, verb, *flags, "--src", str(tmp_path), "--", *command)[0] == 0
+    assert seen[0].err == f"linux-run: session {SID}\n" and seen[0].out == ""
+
+
 # --- --only and --changed ---------------------------------------------------------
 
 def sha(text: str) -> bytes:
