@@ -40,7 +40,8 @@
 #                      by its docker calls) and workdir
 #   status             read-only health report, key=value lines (version=8;
 #                      firstboot=done|running|failed|incomplete;
-#                      egress=blocked|open|down)
+#                      egress=blocked|open|down; release=x.y.z when the
+#                      installer recorded one)
 # Jobs are kept off the local network by taskcrane-egress, which runs as root.
 # This shell cannot load its rules; it refuses work when they are not there.
 # One `docker` build or run has a session to itself; `exec` and `put` calls can
@@ -64,6 +65,8 @@ ROOT="$HOME/work"
 MARKER=/var/lib/taskcrane/install-done
 FAILED_MARKER=/var/lib/taskcrane/install-failed
 RUNNING_FLAG=/run/taskcrane-install.running
+# The release that install.sh installed.
+RELEASE_FILE=/var/lib/taskcrane/release
 STATUS_VERSION=8
 EGRESS_FILE=/etc/taskcrane/egress
 # taskcrane-egress always drops what is sent here while its rules are loaded.
@@ -851,9 +854,12 @@ end)
     rm -f -- "${ROOT:?}/${id:?}.lock" "${ROOT:?}/${id:?}.used" "${ROOT:?}/${id:?}.iid"
     ;;
 status)
-    # Read-only and quick (docker gets 2 s at most). version rises when a key
-    # is added or its meaning changes, so a client can tell old workers apart.
+    # Read-only and quick (docker gets 2 s at most). version rises when the
+    # meaning of a key changes, so a client can tell old workers apart. A new
+    # key that a client can do without, such as release, does not raise it.
     echo "version=$STATUS_VERSION"
+    release=$(cat "$RELEASE_FILE" 2>/dev/null || true)
+    [[ ! $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || echo "release=$release"
     # running: install.sh is running now (flag is in /run, so a reboot
     # clears it); failed: it exited with an error; incomplete: neither (it
     # never started, or was interrupted by a reboot).

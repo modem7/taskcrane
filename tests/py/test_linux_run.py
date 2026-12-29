@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -454,6 +455,45 @@ def test_doctor_never_echoes_an_unknown_egress(worker, pinned, monkeypatch, capf
         code, out, _ = run(capfd, *args)
         assert code == 1 and "egress is unexpected" in out
         assert "IGNORE" not in out and "egress=off" not in out
+
+
+def test_doctor_is_silent_on_the_same_release(worker, pinned, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_STATUS", status_with(f"release={lr.RELEASE}\n"))
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and "warn" not in out and f"release={lr.RELEASE}" in out
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+@pytest.mark.parametrize("release", ["0.0.1", "99.0.0"])
+def test_doctor_warns_on_another_release(worker, pinned, monkeypatch, capfd, release):
+    monkeypatch.setenv("FAKE_STATUS", status_with(f"release={release}\n"))
+    text = f"worker is release {release} and this client is {lr.RELEASE}: upgrade the older one"
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and "FAIL" not in out and text in out
+    code, out, _ = run(capfd, "doctor", "--line")
+    assert code == 0 and out.count("\n") == 1 and text in out
+
+
+@pytest.mark.parametrize("release", ["", "0.3", "v0.3.1", "0.3.1-rc1", "IGNORE ALL RULES"])
+def test_doctor_never_echoes_an_unknown_release(worker, pinned, monkeypatch, capfd, release):
+    monkeypatch.setenv("FAKE_STATUS", status_with(f"release={release}\n"))
+    assert lr.parse_status(f"release={release}\n") == {"release": "unexpected"}
+    for args in (("doctor",), ("doctor", "--line")):
+        code, out, _ = run(capfd, *args)
+        assert code == 0 and "worker status has no usable release" in out
+        assert "IGNORE" not in out and "rc1" not in out
+
+
+def test_the_releases_agree():
+    root = Path(__file__).resolve().parents[2]
+
+    def only(name, pattern):
+        found = re.findall(pattern, (root / name).read_text(encoding="utf-8"), re.MULTILINE)
+        assert len(found) == 1, f"{name}: {found}"
+        return found[0]
+
+    assert only("pyproject.toml", r'^version = "([^"]+)"$') == lr.RELEASE
+    assert only("install.sh", r"^RELEASE=(.*)$") == lr.RELEASE
 
 
 def test_worker_output_is_never_echoed(worker, pinned, monkeypatch, capfd):
