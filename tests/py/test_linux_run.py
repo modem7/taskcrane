@@ -1358,8 +1358,8 @@ def test_unknown_keys_and_sections_warn_without_quoting(
     path = make(*lines) if make else project_file(isolated_config, *lines)
     code, out, err = run(capfd, "exec", SID, "--", "true")
     assert code == 0 and "ran: ubuntu:24.04" in out
-    assert f"{path}: unknown key" in err and f"{path}: unknown section" in err
-    assert "s3cret" not in err
+    assert err.count(f"{path}: unknown key or section ignored") == 1
+    assert err.count("warning:") == 1 and "s3cret" not in err
 
 
 @pytest.mark.parametrize("content", [
@@ -1440,3 +1440,104 @@ def test_user_config_path_ignores_a_relative_xdg_folder(monkeypatch):
 def test_user_config_path_needs_appdata_on_windows(monkeypatch):
     monkeypatch.delenv("APPDATA")
     assert lr.user_config_path() is None
+
+
+@pytest.mark.parametrize("line", ["a" + " " * 65000 + "b", "#" + "x" * 1024])
+def test_a_long_line_is_refused_before_parsing(worker, monkeypatch, capfd, line):
+    path = user_file(line)
+
+    def parse(*args, **kwargs):
+        raise AssertionError("parsed")
+
+    monkeypatch.setattr(lr.configparser.ConfigParser, "read_string", parse)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and f"{path}: a line is over 1024 characters" in err
+    assert calls(worker) == []
+
+
+def test_a_line_of_1024_characters_is_read(session, capfd):
+    path = lr.user_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"[linux-run]\r\n#" + b"x" * 1023 + b"\r\nimage = debian:12\r\n")
+    assert exec_words(capfd, session)[2] == "debian:12"
+
+
+@pytest.mark.parametrize("argv", [
+    ["begin"], ["doctor"], ["doctor", "--line"], ["doctor", "--line", "--json"],
+])
+def test_bad_host_from_a_file_is_not_echoed(worker, monkeypatch, capfd, argv):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    path = user_file("host = s3cret host")
+    code, out, err = run(capfd, *argv)
+    assert code != 0 and "s3cret" not in out + err
+    if "--json" not in argv:  # JSON escapes a Windows path
+        assert f"bad value for host in {path}" in out + err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("argv", [
+    ["put", SID], ["exec", SID, "--", "true"], ["docker", "--", "images"],
+])
+def test_bad_image_from_a_file_is_not_echoed(worker, capfd, argv):
+    if argv[0] != "docker":
+        run(capfd, "begin")
+    path = user_file("image = S3cret")
+    code, out, err = run(capfd, *argv)
+    assert code == 2 and f"bad value for image in {path}" in err
+    assert "S3cret" not in out + err
+    expected = ["begin", "end"] if argv[0] == "docker" else ["begin"]
+    assert [c["words"][0] for c in calls(worker)] == expected
+
+
+def test_bad_image_from_a_file_does_not_block_other_verbs(session, capfd):
+    user_file("image = S3cret")
+    assert run(capfd, "end", SID)[0] == 0
+
+
+def test_old_worker_probe_does_not_send_a_bad_image_from_a_file(
+        worker, pinned, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    path = user_file("image = S3cret")
+    code, out, err = run(capfd, "doctor")
+    assert code == 1 and f"bad value for image in {path}" in out
+    assert "S3cret" not in out + err
+    assert [c["words"][0] for c in calls(worker)] == ["status", "begin", "end"]
+
+
+@pytest.mark.parametrize("key,message", [
+    ("HOST", "bad host 's3cret value'"), ("IMAGE", "bad image name 's3cret value'"),
+])
+def test_bad_value_from_the_environment_keeps_its_message(
+        session, monkeypatch, capfd, key, message):
+    user_file("host = host-b", "image = debian:12")
+    monkeypatch.setenv(f"LINUX_RUN_{key}", "s3cret value")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and message in err
+
+
+@pytest.mark.parametrize("content", [b"s3cret = 1\n", b"[other]\ns3cret = 1\n"])
+def test_missing_header_has_its_own_message(worker, capfd, content):
+    path = lr.user_config_path()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and f"{path}: no [linux-run] header" in err
+    assert "s3cret" not in err
+
+
+@pytest.mark.parametrize("where", ["user", "project"])
+def test_file_that_cannot_be_examined_is_broken(
+        worker, isolated_config, monkeypatch, capfd, where):
+    path = (user_file() if where == "user"
+            else project_file(isolated_config.resolve()))
+    real = os.lstat
+
+    def refuse(target, *args, **kwargs):
+        if str(target) == str(path):
+            raise PermissionError(13, "denied")
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(lr.os, "lstat", refuse)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and f"{path}: cannot be examined" in err
+    assert calls(worker) == []

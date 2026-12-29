@@ -65,6 +65,7 @@ PROJECT_FILE = ".linux-run.ini"
 USER_KEYS = ("host", "image", "timeout", "project_images")
 PROJECT_KEYS = ("image", "timeout")
 MAX_CONFIG_BYTES = 64 * 1024
+MAX_CONFIG_LINE = 1024  # configparser takes seconds on a very long line
 
 # The ssh command; tests replace it. LINUX_RUN_SSH may name another binary.
 SSH_CMD = [os.environ.get("LINUX_RUN_SSH") or "ssh"]
@@ -96,17 +97,22 @@ def check_id(value: str) -> str:
     return value
 
 
-def check_image(value: str) -> str:
+def bad_in_file(key: str, path: str) -> str:
+    return f"bad value for {key} in {path}"  # never the value: it is file contents
+
+
+def check_image(value: str, file: str | None = None) -> str:
+    """`file` is the config file the value came from, if it came from one."""
     if not IMAGE_RE.match(value):
-        raise Failure(f"bad image name {value!r}")
+        raise Failure(bad_in_file("image", file) if file else f"bad image name {value!r}")
     return value
 
 
-def check_host(value: str | None) -> str:
+def check_host(value: str | None, file: str | None = None) -> str:
     if not value:
         raise Failure("no worker: pass --host or set LINUX_RUN_HOST")
     if not HOST_RE.match(value):
-        raise Failure(f"bad host {value!r}")
+        raise Failure(bad_in_file("host", file) if file else f"bad host {value!r}")
     return value
 
 
@@ -131,9 +137,20 @@ def find_project_config(start: Path) -> Path | None:
     folders = [start, *start.parents]
     root = next((i for i, d in enumerate(folders) if os.path.lexists(d / ".git")), 0)
     for folder in folders[:root + 1]:
-        if os.path.lexists(folder / PROJECT_FILE):
+        if config_exists(folder / PROJECT_FILE):
             return folder / PROJECT_FILE
     return None
+
+
+def config_exists(path: Path) -> bool:
+    """False only when there is certainly no such file."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        raise Failure(f"broken config file {path}: cannot be examined") from None
+    return True
 
 
 def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list[str]]:
@@ -154,15 +171,23 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
     # "" can never be a header, so [DEFAULT] is just another unknown section.
     parser = configparser.ConfigParser(interpolation=None, default_section="")
     try:
-        parser.read_string(data.decode("utf-8-sig"))
+        text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise broken("not UTF-8") from None
+    # Split as configparser does, on "\n" only.
+    if any(len(line.removesuffix("\r")) > MAX_CONFIG_LINE for line in text.split("\n")):
+        raise broken(f"a line is over {MAX_CONFIG_LINE} characters")
+    try:
+        parser.read_string(text)
+    except configparser.MissingSectionHeaderError:
+        raise broken(f"no [{CONFIG_SECTION}] header") from None
     except configparser.Error:  # its message quotes the line
         raise broken("not a valid INI file") from None
 
     values: dict[str, str] = {}
     warnings: list[str] = []
     others = [n for n in parser.sections() if n != CONFIG_SECTION]
+    unknown = bool(others)
     if not parser.has_section(CONFIG_SECTION):
         if any(parser.options(n) for n in others):
             raise broken(f"no [{CONFIG_SECTION}] header")
@@ -174,9 +199,9 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
             elif key in USER_KEYS:
                 warnings.append(f"{path}: {key} cannot be set in a project file; ignored")
             else:
-                warnings.append(f"{path}: unknown key ignored")
-    if others:
-        warnings.append(f"{path}: unknown section ignored")
+                unknown = True
+    if unknown:
+        warnings.append(f"{path}: unknown key or section ignored")
     if "timeout" in values:
         try:
             ok = re.fullmatch(r"[0-9]+", values["timeout"]) and int(values["timeout"]) >= 1
@@ -210,7 +235,7 @@ def resolve_settings(args: argparse.Namespace,
             warnings.append(f"{project}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
         files.append((project, values))
     user = user_config_path()
-    if user and os.path.lexists(user):
+    if user and config_exists(user):
         values, found = read_config(user, USER_KEYS)
         warnings += found
         files.append((user, values))
@@ -416,7 +441,8 @@ def host_pinned(name: str, files: list[str], left) -> bool | None:
 
 
 def run_doctor(host: str | None, line: bool, image: str,
-               budget: float | None = None) -> list[tuple[str, str, str]]:
+               budget: float | None = None, host_file: str | None = None,
+               image_file: str | None = None) -> list[tuple[str, str, str]]:
     """Run the checks in order, stopping at the first one that fails.
     Returns (state, name, detail) rows; state is ok, warn or FAIL."""
     rows: list[tuple[str, str, str]] = []
@@ -432,7 +458,8 @@ def run_doctor(host: str | None, line: bool, image: str,
         add("FAIL", "host", "LINUX_RUN_HOST is not set (pass --host)")
         return rows
     if not HOST_RE.match(host):
-        add("FAIL", "host", f"bad host {host!r}")
+        add("FAIL", "host",
+            bad_in_file("host", host_file) if host_file else f"bad host {host!r}")
         return rows
     add("ok", "host", host)
     try:
@@ -504,6 +531,8 @@ def run_doctor(host: str | None, line: bool, image: str,
     sid = None
     try:
         sid = backend.begin()
+        if image_file:
+            check_image(image, image_file)
         code = backend.exec(sid, image, b"echo linux-run-doctor\n", 90)
         add("ok" if code == 0 else "FAIL", "probe", f"exec exit {code}")
     except (Failure, subprocess.TimeoutExpired, OSError) as exc:
@@ -519,12 +548,18 @@ def run_doctor(host: str | None, line: bool, image: str,
 
 def doctor(args: argparse.Namespace) -> int:
     rows = run_doctor(args.host, args.line, args.image,
-                      LINE_BUDGET if args.line else None)
+                      LINE_BUDGET if args.line else None,
+                      args.host_file, args.image_file)
     bad = [r for r in rows if r[0] != "ok"]
     if args.line:
         if bad:
             state, name, detail = bad[0]
-            text = f"linux-run worker {clean(args.host or '(unset)', 60)}: {clean(detail)}"
+            host = args.host or "(unset)"
+            if args.host_file and not HOST_RE.match(host):
+                host = "(from config)"
+            # A config path may be long; the other messages keep the usual limit.
+            limit = 1000 if args.host_file or args.image_file else 120
+            text = f"linux-run worker {clean(host, 60)}: {clean(detail, limit)}"
             print(hook_json(text) if args.json else text)
         return 0 if not any(r[0] == "FAIL" for r in rows) else 1
     for state, name, detail in rows:
@@ -541,10 +576,10 @@ def hook_json(line: str) -> str:
     })
 
 
-def make_backend(name: str, host: str) -> StaticVm:
+def make_backend(name: str, host: str, host_file: str | None = None) -> StaticVm:
     if name not in BACKENDS:
         raise Failure(f"unknown backend {name!r}; available: {', '.join(BACKENDS)}")
-    return StaticVm(check_host(host))
+    return StaticVm(check_host(host, host_file))
 
 
 def is_secret(parts: tuple[str, ...]) -> bool:
@@ -894,7 +929,7 @@ def run_docker(backend, args: argparse.Namespace) -> int:
         return code
     sid = backend.begin()
     try:
-        backend.put(sid, check_image(args.image), Path(args.src or "."),
+        backend.put(sid, check_image(args.image, args.image_file), Path(args.src or "."),
                     args.timeout, args.include_secrets)
         code = backend.docker(sid, argv, args.timeout)
         if args.dest:
@@ -994,11 +1029,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"linux-run: warning: {warning}", file=sys.stderr)
         args.host, args.image, args.timeout = (
             settings[key].value for key in ("host", "image", "timeout"))
+        # The config file a value came from, so that it is never echoed.
+        args.host_file, args.image_file = (
+            None if src in ("option", "default") or src.startswith("$") else src
+            for src in (settings["host"].source, settings["image"].source))
         if args.timeout < 1:
             raise Failure("--timeout must be at least 1")
         if args.verb == "doctor":
             return doctor(args)
-        backend = make_backend(args.backend, args.host)
+        backend = make_backend(args.backend, args.host, args.host_file)
         if args.verb == "docker":
             return run_docker(backend, args)
         if args.verb == "begin":
@@ -1006,14 +1045,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         sid = check_id(args.id)
         if args.verb == "put":
-            size = backend.put(sid, check_image(args.image),
+            size = backend.put(sid, check_image(args.image, args.image_file),
                                Path(args.src), args.timeout,
                                args.include_secrets)
             print(f"sent {size} bytes", file=sys.stderr)
         elif args.verb == "exec":
             if args.file and args.command:
                 raise Failure("give a command after `--` or -f FILE, not both")
-            return backend.exec(sid, check_image(args.image),
+            return backend.exec(sid, check_image(args.image, args.image_file),
                                 read_script(args), args.timeout)
         elif args.verb == "get":
             count = backend.get(sid, Path(args.dest), args.timeout)
