@@ -12,7 +12,7 @@ A throwaway Linux box for Claude Code, over SSH. No Linux or Docker needed on yo
 
 Your coding agent sends a project to a Linux machine you own, runs a command there in a throwaway container and brings the output back. Ending the session removes its files, containers and built images. The worker holds no secrets and needs no model credentials.
 
-This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it and there is no uninstaller.
+This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it. It can [upgrade and uninstall](#upgrade-and-uninstall) a worker, though not in v0.3.1 or earlier.
 
 ## How it works
 
@@ -173,6 +173,29 @@ To keep the two variables, add the `export` lines to your shell profile.
 ```sh
 linux-run install-skill
 ```
+
+## Upgrade and uninstall
+
+`--upgrade` and `--uninstall` are not in v0.3.1 or earlier.
+
+**Upgrade the worker.** On the worker, get the new release and run its installer, with its tag for `vX.Y.Z`:
+
+```sh
+git clone --branch vX.Y.Z https://github.com/modem7/taskcrane taskcrane-vX.Y.Z
+sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
+```
+
+It needs a finished install, and no `--key`. Your keys, the filter setting, the allow list and the images you added stay, and rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+
+**Uninstall the worker.** On the worker, from a release that has the option:
+
+```sh
+sudo ./install.sh --uninstall
+```
+
+It stops running jobs and removes the `worker` account with its home, images and build cache, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists. The apt packages stay; it lists them. If it fails, run it again.
+
+**Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`.
 
 ## Config file
 

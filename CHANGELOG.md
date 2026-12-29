@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Settings can come from a user config file (`~/.config/linux-run/config.ini`, on Windows `%APPDATA%\linux-run\config.ini`) and, for `image` and `timeout`, from a project's `.linux-run.ini`. A project's image must be listed in `project_images` in the user file.
 - `linux-run doctor` shows each setting and where it came from.
+- `install.sh --upgrade` brings an installed worker to the new release, with the latest rootless Docker, and keeps its keys, network settings and added images.
+- `install.sh --uninstall` removes a worker. The apt packages stay.
+- The worker's `status` reports its release, and `linux-run doctor` warns when it differs from the client's.
 
 ### Changed
 

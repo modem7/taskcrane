@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 Alex Lane (modem7)
 
-# Installs a worker on this machine and runs a job on it over ssh, with the
-# client. It runs install.sh with sudo, so it changes the machine: it is for a
-# throwaway one, such as a GitHub Actions Ubuntu runner, and refuses to start
-# unless CI=true. Run: bash tests/e2e.sh
+# Installs v0.1.0 on this machine, upgrades it to this checkout and uninstalls
+# it; then installs this checkout, runs jobs on it over ssh with the client, and
+# uninstalls it again. It runs install.sh with sudo, so it changes the machine:
+# it is for a throwaway one, such as a GitHub Actions Ubuntu runner, and
+# refuses to start unless CI=true. Run: bash tests/e2e.sh
 set -euo pipefail
 
 die() {
@@ -37,11 +38,132 @@ docker_log() {
 grep '^XDG_' /etc/environment || true
 sudo sed -i '/^XDG_/d' /etc/environment
 
-# Twice: a second run must not fail or write the key again.
-sudo "$root/install.sh" --key "$tmp/key.pub" || { docker_log; die "install failed"; }
-sudo "$root/install.sh" --key "$tmp/key.pub"
-lines=$(wc -l </etc/ssh/authorized_keys.d/worker)
-[ "$lines" -eq 1 ] || die "want 1 key line after two installs, got $lines"
+# A normal Ubuntu lets only programs with an AppArmor profile make user
+# namespaces; GitHub's runner images turn that off.
+restrict=kernel.apparmor_restrict_unprivileged_userns
+sudo sysctl -w "$restrict=1"
+
+worker_docker() {
+    local uid
+    uid=$(id -u worker)
+    (cd / && sudo runuser -u worker -- env HOME=/home/worker \
+        DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
+        /home/worker/bin/docker "$@")
+}
+containers() { worker_docker ps -aq --filter label=taskcrane-session; }
+as_worker() { (cd / && sudo runuser -u worker -- "$@"); }
+
+# --- Uninstall ----------------------------------------------------------------
+
+PACKAGES=()
+eval "$(sed -n '/^PACKAGES=(/,/)$/p' "$root/install.sh")"
+[ "${#PACKAGES[@]}" -gt 0 ] || die "no package list in install.sh"
+
+# Sets the ids of worker, which cannot be asked for after the uninstall.
+note_worker() {
+    old_uid=$(id -u worker)
+    old_gid=$(id -g worker)
+    read -r sub_first sub_count < <(awk -F: '$1 == "worker" { print $2, $3 }' /etc/subuid)
+    read -r subg_first subg_count < <(awk -F: '$1 == "worker" { print $2, $3 }' /etc/subgid)
+}
+# Files of worker, or of the subordinate ids that its containers use.
+owned_by_worker() {
+    # A file of another program may vanish while find looks at it.
+    sudo find /tmp /var /run /etc /usr/local /home -xdev \( \
+        -uid "$old_uid" -o -gid "$old_gid" \
+        -o -uid "+$((sub_first - 1))" -uid "-$((sub_first + sub_count))" \
+        -o -gid "+$((subg_first - 1))" -gid "-$((subg_first + subg_count))" \) -print || true
+}
+worker_processes() {
+    ps -e -o pid=,ruid=,euid=,suid=,fsuid=,args= |
+        awk -v uid="$old_uid" -v first="$sub_first" -v count="$sub_count" \
+            '{ for (i = 2; i <= 5; i++) if ($i == uid || ($i >= first && $i < first + count)) { print; next } }'
+}
+profile_loaded() {
+    sudo grep -F '/home/worker/bin/rootlesskit ' /sys/kernel/security/apparmor/profiles >/dev/null
+}
+
+# Uninstalls while a job runs, and checks that only the apt packages are left.
+uninstall_and_check() {
+    local session job path left unit pkg out
+    note_worker
+    # So that the checks below can fail.
+    profile_loaded || die "the AppArmor profile is not loaded before the uninstall"
+    [ -n "$(owned_by_worker)" ] || die "no file of worker is found before the uninstall"
+
+    session=$(client begin)
+    client exec "$session" -- sleep 600 >/dev/null 2>&1 &
+    job=$!
+    for _ in $(seq 1 60); do
+        [ -z "$(containers)" ] || break
+        sleep 1
+    done
+    [ -n "$(containers)" ] || die "the job to uninstall under did not start"
+    # A process of a subordinate uid that Docker's own stop does not reach.
+    sudo setpriv --reuid="$sub_first" --regid="$subg_first" --clear-groups sleep 601 >/dev/null 2>&1 &
+    for _ in $(seq 1 10); do
+        left=$(worker_processes)
+        [[ $left != *'sleep 601'* ]] || break
+        sleep 1
+    done
+    [[ $left == *'sleep 601'* ]] || die "no process of a subordinate uid to test with"
+    if command -v crontab >/dev/null; then echo '@reboot true' | sudo crontab -u worker -; fi
+
+    sudo "$root/install.sh" --uninstall || die "uninstall failed"
+    wait "$job" || true
+
+    left=$(worker_processes)
+    [ -z "$left" ] || die "processes left after uninstall: $left"
+    # logind removes this a little after the user's last process.
+    for _ in $(seq 1 60); do
+        [ -e "/run/user/$old_uid" ] || break
+        sleep 1
+    done
+    if getent passwd worker >/dev/null; then die "the account is left after uninstall"; fi
+    if getent group worker >/dev/null; then die "the group is left after uninstall"; fi
+    if grep -E "^(worker|$old_uid):" /etc/subuid /etc/subgid; then die "subordinate ids are left after uninstall"; fi
+    for path in /home/worker "/run/user/$old_uid" \
+        /etc/ssh/authorized_keys.d/worker /etc/ssh/authorized_keys.d/worker.new \
+        /etc/ssh/sshd_config.d/99-taskcrane.conf \
+        /usr/local/bin/taskcrane-shell /usr/local/bin/taskcrane-reap /usr/local/sbin/taskcrane-egress \
+        /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer \
+        /etc/systemd/system/taskcrane-egress.service /etc/systemd/system/taskcrane-egress-watch.service \
+        /etc/systemd/system/multi-user.target.wants/taskcrane-egress.service \
+        /etc/systemd/system/multi-user.target.wants/taskcrane-egress-watch.service \
+        "/etc/systemd/system/user@$old_uid.service.d" \
+        /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit \
+        /etc/taskcrane /var/lib/taskcrane \
+        /var/lib/systemd/linger/worker /var/spool/cron/crontabs/worker \
+        /run/taskcrane-egress.lock /run/taskcrane-install.lock /run/taskcrane-install.running; do
+        # With sudo: not every folder on the way can be read without it.
+        if sudo test -e "$path" || sudo test -L "$path"; then die "$path is left after uninstall"; fi
+    done
+    if profile_loaded; then die "the AppArmor profile is still loaded after uninstall"; fi
+    out=$(sudo nft list tables)
+    [[ $out != *taskcrane* ]] || die "the nft table is left after uninstall"
+    left=$(systemctl list-unit-files --no-legend 'taskcrane*' || true)
+    [ -z "$left" ] || die "units left after uninstall: $left"
+    for unit in taskcrane-egress.service taskcrane-egress-watch.service "user@$old_uid.service"; do
+        if systemctl is-active --quiet "$unit"; then die "$unit still runs after uninstall"; fi
+    done
+    left=$(owned_by_worker)
+    [ -z "$left" ] || die "files of worker's ids left after uninstall: $left"
+    for pkg in "${PACKAGES[@]}"; do
+        [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg")" = installed ] ||
+            die "uninstall removed the package $pkg"
+    done
+    sudo /usr/sbin/sshd -t || die "sshd's settings are broken after uninstall"
+
+    out=$(sudo "$root/install.sh" --uninstall) || die "a second uninstall failed"
+    [[ $out == *'nothing to uninstall'* ]] || die "a second uninstall: $out"
+}
+
+# --- Upgrade from the first release -------------------------------------------
+
+git -C "$root" fetch --depth 1 https://github.com/modem7/taskcrane tag v0.1.0
+mkdir "$tmp/old"
+git -C "$root" archive v0.1.0 | tar -x -C "$tmp/old"
+sudo "$tmp/old/install.sh" --key "$tmp/key.pub" --allow-lan || { docker_log; die "install of v0.1.0 failed"; }
 
 # install.sh reloads sshd but does not start it.
 sudo systemctl start ssh.service
@@ -65,8 +187,49 @@ export LINUX_RUN_SSH=$tmp/ssh LINUX_RUN_HOST=tc
 unset LINUX_RUN_BACKEND LINUX_RUN_IMAGE LINUX_RUN_TIMEOUT
 client() { python3 "$root/client/linux_run.py" "$@"; }
 
+# What an owner adds, which an upgrade has to keep.
+echo busybox:1.37 | sudo tee -a /etc/taskcrane/images >/dev/null
+echo 192.0.2.7 | sudo tee -a /etc/taskcrane/egress-allow >/dev/null
+cp /etc/ssh/authorized_keys.d/worker "$tmp/keys.before"
+cp /etc/taskcrane/images "$tmp/images.before"
+cp /etc/taskcrane/egress-allow "$tmp/allow.before"
+# When the file was made: a download keeps the time of its content.
+dockerd_made() { sudo stat -c %z /home/worker/bin/dockerd; }
+made=$(dockerd_made)
+status=$("$tmp/ssh" tc status)
+if grep '^release=' <<<"$status"; then die "v0.1.0 reports a release, so the upgrade check proves nothing"; fi
+
+sudo "$root/install.sh" --upgrade || { docker_log; die "upgrade failed"; }
+cmp "$tmp/keys.before" /etc/ssh/authorized_keys.d/worker || die "upgrade changed the key file"
+cmp "$tmp/images.before" /etc/taskcrane/images || die "upgrade changed the image list"
+cmp "$tmp/allow.before" /etc/taskcrane/egress-allow || die "upgrade changed the allow list"
+[ "$(cat /etc/taskcrane/egress)" = open ] || die "upgrade turned the filter on"
+[ "$(dockerd_made)" != "$made" ] || die "upgrade did not reinstall rootless Docker"
+release=$(sed -n 's/^RELEASE=//p' "$root/install.sh")
+status=$("$tmp/ssh" tc status)
+echo "$status"
+for line in "release=$release" firstboot=done docker=ok egress=open; do
+    grep -xF "$line" <<<"$status" >/dev/null || die "status after the upgrade lacks $line"
+done
+worker_docker image inspect busybox:1.37 >/dev/null || die "upgrade did not pull the owner's image"
+
 mkdir "$tmp/src"
 echo sent >"$tmp/src/in.txt"
+id=$(client begin)
+client put "$id" --src "$tmp/src"
+[ "$(client exec "$id" -- cat in.txt)" = sent ] || die "no job runs after the upgrade"
+client end "$id"
+
+uninstall_and_check
+
+# --- A fresh install of this checkout -----------------------------------------
+
+# Twice: a second run must not fail or write the key again.
+sudo "$root/install.sh" --key "$tmp/key.pub" || { docker_log; die "install failed"; }
+sudo "$root/install.sh" --key "$tmp/key.pub"
+lines=$(wc -l </etc/ssh/authorized_keys.d/worker)
+[ "$lines" -eq 1 ] || die "want 1 key line after two installs, got $lines"
+
 id=$(client begin)
 client put "$id" --src "$tmp/src"
 client exec "$id" -- sh -c 'cat in.txt >out.txt'
@@ -82,12 +245,6 @@ grep -F 'job exceeded 5s and was killed' "$tmp/err" >/dev/null || die "timed-out
 
 # The killed job's container must be gone before "end" removes by label.
 uid=$(id -u worker)
-worker_docker() {
-    (cd / && sudo runuser -u worker -- env HOME=/home/worker \
-        DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
-        /home/worker/bin/docker "$@")
-}
-containers() { worker_docker ps -aq --filter label=taskcrane-session; }
 left=$(containers)
 [ -z "$left" ] || die "container left after a timeout: $left"
 
@@ -100,7 +257,6 @@ if grep -F 'was killed' "$tmp/err" >/dev/null; then die "job exiting 137 reporte
 
 # --- The network filter -------------------------------------------------------
 
-as_worker() { (cd / && sudo runuser -u worker -- "$@"); }
 # Loaded rules make this send fail with exactly this error.
 canary() { as_worker bash -c 'echo x >/dev/udp/127.255.255.254/9' 2>&1; }
 [[ $(canary || true) == *'Operation not permitted'* ]] || die "the filter is not loaded"
@@ -490,4 +646,8 @@ left=$(containers)
 [ -z "$left" ] || die "session containers left after end: $left"
 
 client doctor
+
+# This one is filtered, so there is a table to delete.
+sudo nft list table inet taskcrane >/dev/null || die "no nft table before the last uninstall"
+uninstall_and_check
 echo "e2e: all checks passed"
