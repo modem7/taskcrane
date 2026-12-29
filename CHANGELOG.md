@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Fixed
 
 - `run`, and `docker` without `--id`, print the session id on stderr as soon as the session starts, so that you can `end` it by hand if the client is killed. stdout and `--json` output are unchanged.
@@ -73,6 +75,7 @@ The first published release.
 
 - Relicensed from MIT to AGPL-3.0-or-later, with attribution terms in `NOTICE`. Versions before the change remain available under MIT.
 
+[0.6.1]: https://github.com/modem7/taskcrane/releases/tag/v0.6.1
 [0.6.0]: https://github.com/modem7/taskcrane/releases/tag/v0.6.0
 [0.5.0]: https://github.com/modem7/taskcrane/releases/tag/v0.5.0
 [0.4.0]: https://github.com/modem7/taskcrane/releases/tag/v0.4.0
