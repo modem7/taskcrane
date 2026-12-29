@@ -108,6 +108,20 @@ def check_image(value: str, file: str | None = None) -> str:
     return value
 
 
+def image_allowed(image: str, patterns: str) -> bool:
+    """Whether `project_images` names the image: exact names, or a prefix
+    ending in `*`, separated by commas or newlines."""
+    return any(image.startswith(p[:-1]) if p.endswith("*") else image == p
+               for p in (x.strip() for x in re.split(r"[,\n]", patterns)) if p)
+
+
+def need_image(args: argparse.Namespace) -> str:
+    """The image for a call that uses one, or the reason it may not be used."""
+    if args.image_refusal:
+        raise Failure(args.image_refusal)
+    return check_image(args.image, args.image_file)
+
+
 def check_host(value: str | None, file: str | None = None) -> str:
     if not value:
         raise Failure("no worker: pass --host or set LINUX_RUN_HOST")
@@ -220,24 +234,24 @@ class Setting(NamedTuple):
 def resolve_settings(args: argparse.Namespace,
                      cwd: Path) -> tuple[dict[str, Setting], list[str]]:
     """host, image and timeout, each from the first place that has it: option,
-    environment, project file, user file, default. Empty counts as unset."""
+    environment, project file, user file, default. Empty counts as unset.
+    Sets `args.image_refusal` when the project file's image may not be used."""
     warnings: list[str] = []
     files: list[tuple[Path, dict[str, str]]] = []
     project = find_project_config(cwd)
     if project:
         values, found = read_config(project, PROJECT_KEYS)
         warnings += found
-        # Not used until there is an allow list: a repository must not be able
-        # to choose the image its files are run in.
-        values.pop("image", None)
         if int(values.get("timeout", 0)) > MAX_JOB_SECONDS:
             values["timeout"] = str(MAX_JOB_SECONDS)
             warnings.append(f"{project}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
         files.append((project, values))
     user = user_config_path()
+    allowed = ""  # only the user's own file can allow an image
     if user and config_exists(user):
         values, found = read_config(user, USER_KEYS)
         warnings += found
+        allowed = values.get("project_images", "")
         files.append((user, values))
 
     def pick(key: str, default: str | int | None) -> Setting:
@@ -255,6 +269,20 @@ def resolve_settings(args: argparse.Namespace,
     settings = {"host": pick("host", None),
                 "image": pick("image", DEFAULT_IMAGE),
                 "timeout": pick("timeout", DEFAULT_TIMEOUT)}
+    # A repository must not choose the image its files are run in. A refusal
+    # stops the calls that need an image; it never falls back to another one.
+    args.image_refusal = None
+    image, source = settings["image"]
+    if project and source == str(project):
+        if not IMAGE_RE.match(image):
+            args.image_refusal = bad_in_file("image", source)
+        elif not image_allowed(image, allowed):
+            args.image_refusal = (
+                f"project file {project} asks for image {clean(image, 200)}, which is "
+                f"not allowed; if you trust it, add it to project_images under "
+                f"[{CONFIG_SECTION}] in {user or 'your user config file'}, or pass --image")
+        if args.image_refusal:
+            settings["image"] = Setting(None, source)
     value, source = settings["timeout"]
     try:
         settings["timeout"] = Setting(int(value), source)
@@ -440,11 +468,11 @@ def host_pinned(name: str, files: list[str], left) -> bool | None:
     return False
 
 
-def run_doctor(host: str | None, line: bool, image: str,
-               budget: float | None = None, host_file: str | None = None,
-               image_file: str | None = None) -> list[tuple[str, str, str]]:
+def run_doctor(args: argparse.Namespace,
+               budget: float | None = None) -> list[tuple[str, str, str]]:
     """Run the checks in order, stopping at the first one that fails.
     Returns (state, name, detail) rows; state is ok, warn or FAIL."""
+    host, line, host_file = args.host, args.line, args.host_file
     rows: list[tuple[str, str, str]] = []
     end = time.monotonic() + (budget if budget is not None else 120.0)
 
@@ -528,11 +556,14 @@ def run_doctor(host: str | None, line: bool, image: str,
         return rows
     add("warn", "health", "old worker without a status verb: probing with a "
         "throwaway session; re-run install.sh on it to get status")
+    try:
+        image = need_image(args)
+    except Failure as exc:
+        add("FAIL", "probe", clean(str(exc), 1000))  # it names two paths
+        return rows
     sid = None
     try:
         sid = backend.begin()
-        if image_file:
-            check_image(image, image_file)
         code = backend.exec(sid, image, b"echo linux-run-doctor\n", 90)
         add("ok" if code == 0 else "FAIL", "probe", f"exec exit {code}")
     except (Failure, subprocess.TimeoutExpired, OSError) as exc:
@@ -547,9 +578,7 @@ def run_doctor(host: str | None, line: bool, image: str,
 
 
 def doctor(args: argparse.Namespace) -> int:
-    rows = run_doctor(args.host, args.line, args.image,
-                      LINE_BUDGET if args.line else None,
-                      args.host_file, args.image_file)
+    rows = run_doctor(args, LINE_BUDGET if args.line else None)
     bad = [r for r in rows if r[0] != "ok"]
     if args.line:
         if bad:
@@ -927,9 +956,10 @@ def run_docker(backend, args: argparse.Namespace) -> int:
         if args.dest:
             backend.get(sid, Path(args.dest), args.timeout)
         return code
+    image = need_image(args)
     sid = backend.begin()
     try:
-        backend.put(sid, check_image(args.image, args.image_file), Path(args.src or "."),
+        backend.put(sid, image, Path(args.src or "."),
                     args.timeout, args.include_secrets)
         code = backend.docker(sid, argv, args.timeout)
         if args.dest:
@@ -1045,14 +1075,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         sid = check_id(args.id)
         if args.verb == "put":
-            size = backend.put(sid, check_image(args.image, args.image_file),
-                               Path(args.src), args.timeout,
+            size = backend.put(sid, need_image(args), Path(args.src), args.timeout,
                                args.include_secrets)
             print(f"sent {size} bytes", file=sys.stderr)
         elif args.verb == "exec":
             if args.file and args.command:
                 raise Failure("give a command after `--` or -f FILE, not both")
-            return backend.exec(sid, check_image(args.image, args.image_file),
+            return backend.exec(sid, need_image(args),
                                 read_script(args), args.timeout)
         elif args.verb == "get":
             count = backend.get(sid, Path(args.dest), args.timeout)

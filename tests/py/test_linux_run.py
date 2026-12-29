@@ -1259,24 +1259,21 @@ def test_user_file_replaces_environment(session, monkeypatch, capfd):
 
 
 @pytest.mark.parametrize("key,index,values,default", [
-    # A project image is ignored until there is an allow list.
-    ("image", 2, ["img:option", "img:env", "img:user", "img:user"], "ubuntu:24.04"),
+    ("image", 2, ["img:option", "img:env", "img:project", "img:user"], "ubuntu:24.04"),
     ("timeout", 3, ["11", "22", "33", "44"], "600"),
 ])
 def test_precedence_option_env_project_user_default(
         session, isolated_config, monkeypatch, capfd, key, index, values, default):
     var = f"LINUX_RUN_{key.upper()}"
-    project_value = "img:project" if key == "image" else values[2]
-    user_value = values[3]
     monkeypatch.setenv(var, values[1])
-    project = project_file(isolated_config, f"{key} = {project_value}")
-    user = user_file(f"{key} = {user_value}")
+    project = project_file(isolated_config, f"{key} = {values[2]}")
+    user = user_file(f"{key} = {values[3]}", "project_images = img:project")
     assert exec_words(capfd, session, f"--{key}", values[0])[index] == values[0]
     assert exec_words(capfd, session)[index] == values[1]
     monkeypatch.delenv(var)
     assert exec_words(capfd, session)[index] == values[2]
     project.unlink()
-    assert exec_words(capfd, session)[index] == user_value
+    assert exec_words(capfd, session)[index] == values[3]
     user.unlink()
     assert exec_words(capfd, session)[index] == default
 
@@ -1485,7 +1482,7 @@ def test_bad_image_from_a_file_is_not_echoed(worker, capfd, argv):
     code, out, err = run(capfd, *argv)
     assert code == 2 and f"bad value for image in {path}" in err
     assert "S3cret" not in out + err
-    expected = ["begin", "end"] if argv[0] == "docker" else ["begin"]
+    expected = [] if argv[0] == "docker" else ["begin"]
     assert [c["words"][0] for c in calls(worker)] == expected
 
 
@@ -1501,7 +1498,7 @@ def test_old_worker_probe_does_not_send_a_bad_image_from_a_file(
     code, out, err = run(capfd, "doctor")
     assert code == 1 and f"bad value for image in {path}" in out
     assert "S3cret" not in out + err
-    assert [c["words"][0] for c in calls(worker)] == ["status", "begin", "end"]
+    assert [c["words"][0] for c in calls(worker)] == ["status"]
 
 
 @pytest.mark.parametrize("key,message", [
@@ -1541,3 +1538,109 @@ def test_file_that_cannot_be_examined_is_broken(
     code, _, err = run(capfd, "begin")
     assert code == 2 and f"{path}: cannot be examined" in err
     assert calls(worker) == []
+
+
+def refusal(project: Path, image: str) -> str:
+    return (f"project file {project} asks for image {image}, which is not allowed; "
+            f"if you trust it, add it to project_images under [linux-run] in "
+            f"{lr.user_config_path()}, or pass --image")
+
+
+IMAGE_CALLS = [["put", SID], ["exec", SID, "--", "true"], ["docker", "--", "build", "."]]
+
+
+@pytest.mark.parametrize("argv", IMAGE_CALLS)
+@pytest.mark.parametrize("user", [None, "image = debian:12", "project_images =",
+                                  "project_images = other:1"])
+def test_project_image_refused_by_default(worker, isolated_config, capfd, argv, user):
+    path = project_file(isolated_config, "image = evil:1")
+    if user:
+        user_file(user)
+    code, _, err = run(capfd, *argv)
+    assert code == 2 and refusal(path, "evil:1") in err
+    assert calls(worker) == []
+
+
+def test_refused_image_does_not_block_begin_get_end_or_docker_id(
+        worker, isolated_config, tmp_path, capfd):
+    project_file(isolated_config, "image = evil:1")
+    for argv in (["begin"], ["docker", "--id", SID, "--", "images"],
+                 ["get", SID, "--dest", str(tmp_path / "out")], ["end", SID]):
+        code, _, err = run(capfd, *argv)
+        assert code == 0, err
+    assert [c["words"][0] for c in calls(worker)] == ["begin", "docker", "get", "end"]
+
+
+@pytest.mark.parametrize("image,patterns,allowed", [
+    ("ghcr.io/me/a", ["ghcr.io/me/a"], True),
+    ("ghcr.io/me/a:latest", ["ghcr.io/me/a"], False),
+    ("ghcr.io/me/a", ["ghcr.io/me/a:latest"], False),
+    ("ghcr.io/me/a:1", ["ghcr.io/me/*"], True),
+    ("ghcr.io/me-evil/a", ["ghcr.io/me/*"], False),
+    ("evil/ghcr.io/me/a", ["ghcr.io/me/*"], False),
+    ("ghcr.io/me/a", ["ghcr.io/*/a"], False),  # * only counts at the end
+    ("ghcr.io/me/a", ["ghcr.io/me/?"], False),
+    ("b:1", ["a:1, b:1,"], True),
+    ("b:1", ["", "  a:1", "  b:1"], True),
+    ("c:1", ["a:1, b:1,", "  d:1"], False),
+    ("anything:1", ["*"], True),
+])
+def test_project_image_allow_list(
+        session, isolated_config, capfd, image, patterns, allowed):
+    path = project_file(isolated_config, f"image = {image}")
+    user_file("project_images = " + patterns[0], *patterns[1:])
+    if allowed:
+        assert exec_words(capfd, session)[2] == image
+    else:
+        code, _, err = run(capfd, "exec", SID, "--", "true")
+        assert code == 2 and refusal(path, image) in err
+        assert len(calls(session)) == 1  # only the fixture's begin
+
+
+def test_option_or_environment_beats_a_refused_image(
+        session, isolated_config, monkeypatch, capfd):
+    project_file(isolated_config, "image = evil:1")
+    assert exec_words(capfd, session, "--image", "img:option")[2] == "img:option"
+    monkeypatch.setenv("LINUX_RUN_IMAGE", "img:env")
+    assert exec_words(capfd, session)[2] == "img:env"
+
+
+@pytest.mark.parametrize("argv", IMAGE_CALLS)
+@pytest.mark.parametrize("patterns", ["", "*"])
+@pytest.mark.parametrize("image", ["-x", "S3cret\x1b[31m"])
+def test_allowed_project_image_still_checked_as_an_image_name(
+        worker, isolated_config, capfd, argv, patterns, image):
+    path = project_file(isolated_config, f"image = {image}")
+    user_file(f"project_images = {patterns}")
+    code, out, err = run(capfd, *argv)
+    assert code == 2 and f"bad value for image in {path}\n" in err
+    assert "S3cret" not in out + err
+    assert calls(worker) == []
+
+
+def test_project_file_cannot_allow_its_own_image(worker, isolated_config, capfd):
+    path = project_file(isolated_config, "image = evil:1", "project_images = *")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 2 and refusal(path, "evil:1") in err
+    assert calls(worker) == []
+
+
+def test_refused_image_leaves_no_value_in_the_settings(isolated_config):
+    path = project_file(isolated_config, "image = evil:1")
+    user_file("image = debian:12")
+    args = lr.build_parser().parse_args(["begin"])
+    settings, _ = lr.resolve_settings(args, isolated_config)
+    assert settings["image"] == (None, str(path))
+    assert args.image_refusal == refusal(path, "evil:1")
+
+
+def test_old_worker_probe_refuses_a_project_image(
+        worker, pinned, isolated_config, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    path = project_file(isolated_config, "image = evil:1")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 1 and refusal(path, "evil:1") in out  # not cut short
+    assert [c["words"][0] for c in calls(worker)] == ["status"]
+    user_file("project_images = evil:1")
+    assert run(capfd, "doctor")[0] == 0
+    assert calls(worker)[-2]["words"][2] == "evil:1"
