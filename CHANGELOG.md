@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- A Claude Code plugin that holds the skill and the client: `claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.6.0"`. The skill is `taskcrane:linux-run`. If you used `install-skill`, delete `~/.claude/skills/linux-run` after installing the plugin.
+
 ## [0.5.0] - 2026-12-29
 
 ### Changed

@@ -21,7 +21,7 @@ If the user asks what linux-run can do, or what the options are, answer with thi
 | You want to | Ask for something like | Command or option |
 |---|---|---|
 | Check the worker works | "Is the Linux worker OK?" | `doctor` |
-| Install or refresh this skill | "Update the linux-run skill" | `install-skill`; `--force` replaces changed files, `--dest` picks the folder |
+| Install or refresh this skill | "Update the linux-run skill" | `install-skill`; `--force` replaces changed files, `--dest` picks the folder. If this skill came from the Claude Code plugin, do not run it: `claude plugin marketplace remove taskcrane`, then `claude plugin install taskcrane --marketplace "modem7/taskcrane#vX.Y.Z"` |
 | Run tests or a command on Linux | "Run the tests on Linux" | `begin`, `put`, `exec`, `end` |
 | Run a longer script | "Run this script on the worker" | `exec -f script.sh` |
 | Build or run a Docker image | "Check the Dockerfile builds" | `docker -- build .` |

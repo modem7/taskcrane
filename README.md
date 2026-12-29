@@ -104,7 +104,25 @@ linux-run end $id
 [Environment]::SetEnvironmentVariable("LINUX_RUN_IMAGE", "ghcr.io/modem7/tooling-linux-worker:0.3.0", "User")
 ```
 
-**5. Give it to Claude Code.** This copies the client and its skill into `~/.claude/skills/linux-run`:
+**5. Give it to Claude Code.** Install it as a plugin or with `install-skill`, not both: with both, Claude Code lists the skill twice.
+
+The plugin carries the skill and its own copy of the client, and needs Claude Code 2.1.275 or later:
+
+```powershell
+claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.6.0"
+```
+
+The skill is `taskcrane:linux-run`. If you ran `install-skill` before, delete `~/.claude/skills/linux-run`. To upgrade, remove the marketplace (this uninstalls the plugin too), then install with the new tag:
+
+```powershell
+claude plugin marketplace remove taskcrane
+```
+
+```powershell
+claude plugin install taskcrane --marketplace "modem7/taskcrane#vX.Y.Z"
+```
+
+Or without the plugin, this copies the client and its skill into `~/.claude/skills/linux-run`:
 
 ```powershell
 linux-run install-skill
@@ -112,7 +130,7 @@ linux-run install-skill
 
 [`client/SKILL.md`](client/SKILL.md) lists every command and option. For other agents, see [Other agents](#other-agents).
 
-After you upgrade the client (`uv tool install --force` or `pipx install --force`, with the new tag), run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
+If you used `install-skill`: after you upgrade the client (`uv tool install --force` or `pipx install --force`, with the new tag), run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
 
 ## Quick start (Linux)
 
@@ -170,7 +188,13 @@ linux-run end "$id"
 
 To keep the two variables, add the `export` lines to your shell profile.
 
-**5. Give it to Claude Code:**
+**5. Give it to Claude Code**, as a plugin or with `install-skill`, not both. The notes on each, and how to upgrade the plugin, are in [step 5 for Windows](#quick-start-windows).
+
+```sh
+claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.6.0"
+```
+
+Or without the plugin:
 
 ```sh
 linux-run install-skill
@@ -199,7 +223,7 @@ sudo ./install.sh --uninstall
 
 It stops running jobs and removes the `worker` account with its home, images and build cache, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists. The apt packages stay; it lists them. If it fails, run it again.
 
-**Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`.
+**Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`. For the plugin, run `claude plugin marketplace remove taskcrane`.
 
 ## Config file
 
