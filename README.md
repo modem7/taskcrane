@@ -97,6 +97,12 @@ linux-run exec $id -- cat hello.txt
 linux-run end $id
 ```
 
+`run` does the last four lines in one call and always ends the session (it is not in v0.5.0 or earlier):
+
+```powershell
+linux-run run --src . -- cat hello.txt
+```
+
 `doctor` names the first check that fails. The image is one the installer has already pulled, with common build and test tools; without `LINUX_RUN_IMAGE` (or `image` in a [config file](#config-file)) jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
 
 ```powershell
@@ -166,6 +172,12 @@ id=$(linux-run begin)
 linux-run put "$id" --src .
 linux-run exec "$id" -- cat hello.txt
 linux-run end "$id"
+```
+
+`run` does the last four lines in one call and always ends the session (it is not in v0.5.0 or earlier):
+
+```sh
+linux-run run --src . -- cat hello.txt
 ```
 
 To keep the two variables, add the `export` lines to your shell profile.
@@ -241,6 +253,10 @@ Any agent that can run commands can use the worker. Install the client as in ste
 When a task needs Linux or Docker and this machine cannot run it, use the Taskcrane worker.
 The client is the `linux-run` command.
 
+For one command, `linux-run run --src . -- <command>` does all five steps below and always
+removes the session. Add `--dest <folder outside the project>` to fetch results, and `--changed`
+to fetch only new and changed files. `run` is not in v0.5.0 or earlier: use the steps.
+
 1. `linux-run begin` prints a session id.
 2. `linux-run put <id> --src .` sends the project.
 3. `linux-run exec <id> -- <command>` runs one command in a throwaway container.
@@ -259,7 +275,7 @@ Jobs have internet access but no local network access unless the worker's owner 
 If a job needs a local host, ask; do not work around the block. The worker is not a sandbox
 for untrusted code, and check what `get` brings back before running it.
 
-`exec` exits with the command's code; 124 means the time limit was hit (raise it with
+`exec` and `run` exit with the command's code; 124 means the time limit was hit (raise it with
 `linux-run --timeout <seconds> exec ...`), and 255 can be ssh or the command.
 Run `linux-run doctor` if a call fails. For other options and limits,
 read https://github.com/modem7/taskcrane/blob/v0.5.0/client/SKILL.md.
