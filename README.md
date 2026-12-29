@@ -118,7 +118,7 @@ The plugin carries the skill and its own copy of the client, so Claude Code does
 claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.6.0"
 ```
 
-The skill is `taskcrane:linux-run`. If you ran `install-skill` before, delete `~/.claude/skills/linux-run`. To upgrade, remove the marketplace (this uninstalls the plugin too), then install with the new tag. If you also have the `linux-run` command, upgrade it too:
+The skill is `taskcrane:linux-run`. If you ran `install-skill` before, delete `~/.claude/skills/linux-run`. To upgrade, remove the marketplace (this uninstalls the plugin too), then install with the new tag:
 
 ```powershell
 claude plugin marketplace remove taskcrane
@@ -136,7 +136,7 @@ linux-run install-skill
 
 [`client/SKILL.md`](client/SKILL.md) lists every command and option. For other agents, see [Other agents](#other-agents).
 
-If you used `install-skill`: after you upgrade the client (`uv tool install --force` or `pipx install --force`, with the new tag), run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
+If you have the `linux-run` command, upgrade it with `uv tool install --force` or `pipx install --force` and the new tag, whether or not you use the plugin. If you used `install-skill`, then run `linux-run install-skill --force` to refresh the skill. It replaces your changes to those two files.
 
 ## Quick start (Linux)
 
