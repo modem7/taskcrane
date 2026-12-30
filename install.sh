@@ -466,7 +466,10 @@ install_docker() {
 
     # Each session has a network of its own, and Docker's own address ranges are enough
     # for 30. These are enough for 255. A file that is there already is the owner's.
-    if as_worker test -e "$daemon" || as_worker test -L "$daemon"; then
+    # So is a pool in a flag, and dockerd does not start with one in both places.
+    if grep -q '^[^#;]*--default-address-pool' <<<"$(as_worker systemctl --user cat docker.service 2>/dev/null || true)"; then
+        warn "docker.service sets --default-address-pool, so $daemon was left as it is; jobs of new sessions fail once that pool is used up"
+    elif as_worker test -e "$daemon" || as_worker test -L "$daemon"; then
         as_worker grep -qs '"default-address-pools"' "$daemon" ||
             warn "$daemon was kept and sets no \"default-address-pools\", so jobs of new sessions fail once about 30 sessions are open"
     else

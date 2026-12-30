@@ -319,7 +319,10 @@ wants "upgrade without the account" 1 "install it first"
 # An upgrade takes dockerd away, or Docker's installer would do nothing.
 docker='as_worker() {
     log as_worker "$@"
-    case "$1" in rm|test|grep|cat|mkdir|tee|mv) command "$@" ;; esac
+    case "$*" in
+        "systemctl --user cat docker.service") command cat "$WORKER_HOME"/.config/systemd/user/docker.service{,.d/*.conf} ;;
+        rm\ *|test\ *|grep\ *|cat\ *|mkdir\ *|tee\ *|mv\ *) command "$@" ;;
+    esac
 }
 wait_for_socket() { :; }; pgrep() { [[ $* != *detach* ]]; }; uid=1001; install_docker'
 for mode in install upgrade; do
@@ -391,6 +394,18 @@ for mode in install upgrade; do
     pool_run "$mode"
     [ ! -e "${daemon%/*}/missing" ] || fail "pool, $mode: wrote through a link"
     [[ $out == *"warning: $daemon"* ]] || fail "pool, $mode: no warning for a link: $out"
+    # dockerd does not start with a pool in a flag and in the file.
+    rm -f "$daemon"
+    override=$R/home/worker/.config/systemd/user/docker.service.d/override.conf
+    printf '%s\n' '[Service]' 'ExecStart=' \
+        'ExecStart=/home/worker/bin/dockerd-rootless.sh --default-address-pool base=10.9.0.0/16,size=24' >"$override"
+    pool_run "$mode"
+    [ ! -e "$daemon" ] || fail "pool, $mode: written next to the owner's flag"
+    [ "$(restarts)" -eq 0 ] || fail "pool, $mode: restarted Docker for the owner's flag"
+    [[ $out == *"warning: "*"--default-address-pool"* ]] || fail "pool, $mode: no warning for the flag: $out"
+    echo '# no --default-address-pool here' >"$override"
+    pool_run "$mode"
+    [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode: took a comment for the flag"
 done
 
 # A first install, and one that finds a unit but no dockerd: Docker's installer leaves a

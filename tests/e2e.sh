@@ -360,11 +360,15 @@ done
 [ -n "$name" ] || die "the service of session A did not start"
 address=$(worker_docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
 [[ $address == 10.201.* ]] || die "the service of session A has the address '$address'"
-# Another job of A reaches it, so the checks below can fail.
-for host in "$address" "$name"; do
-    client --image "$image" exec "$a" -- curl -fsS -o /dev/null --retry 10 --retry-connrefused --max-time 30 \
-        "http://$host:8098/" || die "a job of the same session cannot reach $host"
-done
+# Another job of A reaches it, before and after the checks below, so they can fail.
+same_session() { # WHEN
+    local host
+    for host in "$address" "$name"; do
+        client --image "$image" exec "$a" -- curl -fsS -o /dev/null --retry 10 --retry-connrefused --max-time 30 \
+            "http://$host:8098/" || die "$1: a job of the same session cannot reach $host"
+    done
+}
+same_session "before the other session tried"
 apart() { # CLIENT-ARGS...: how a job of B starts
     local rc=0
     "$@" curl -fsS -o /dev/null --max-time 10 "http://$address:8098/" || rc=$?
@@ -379,6 +383,7 @@ apart client --image "$image" exec "$b" --
 apart client docker --id "$b" -- run "$image"
 apart client docker --id "$b" -- run --network bridge "$image"
 apart client docker --id "$b" -- run --network default --net bridge "$image"
+same_session "after the other session tried"
 # docker run is on a session's network too: names, the internet and the filter.
 client docker --id "$b" -- run "$image" curl -fsS -o /dev/null --max-time 20 https://github.com ||
     die "docker run cannot reach the internet"
