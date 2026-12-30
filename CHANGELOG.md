@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Added
 
 - An opt-in dependency cache: a folder on the worker for each project, at `/cache` in `exec` and `run` jobs, with the cache variables of pip, uv and npm set, so that a repeat job does not download everything again. Turn it on with `--cache` on `begin` or `run`, `LINUX_RUN_CACHE`, or `cache = yes` in your own config file; a project file can only turn it off. It needs a worker upgraded to this release: an older one runs the job without it and warns.
@@ -15,6 +17,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `run --c`, until now short for `--changed`, is refused as ambiguous, since `run` also has `--cache`.
 - A `cache =` value in a config file, or a `LINUX_RUN_CACHE`, that is not yes or no is an error that stops every command that reads it, `end` included.
+
+### Fixed
+
+- An `ssh` built without GSSAPI no longer prints `Unsupported option "gssapidelegatecredentials"` on every call. The client now turns Kerberos delegation off with `-k`.
 
 ## [0.6.2] - 2026-12-30
 
@@ -98,6 +104,7 @@ The first published release.
 
 - Relicensed from MIT to AGPL-3.0-or-later, with attribution terms in `NOTICE`. Versions before the change remain available under MIT.
 
+[0.7.0]: https://github.com/modem7/taskcrane/releases/tag/v0.7.0
 [0.6.2]: https://github.com/modem7/taskcrane/releases/tag/v0.6.2
 [0.6.1]: https://github.com/modem7/taskcrane/releases/tag/v0.6.1
 [0.6.0]: https://github.com/modem7/taskcrane/releases/tag/v0.6.0

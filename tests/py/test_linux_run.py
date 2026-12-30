@@ -288,9 +288,9 @@ def test_bad_timeout_env_is_a_clean_error(worker, monkeypatch, capfd):
 def test_ssh_options_block_tty_and_forwarding(worker, capfd):
     run(capfd, "begin")
     opts = calls(worker)[0]["opts"]
-    assert "-T" in opts
+    assert "-T" in opts and "-k" in opts
     assert {"ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "RequestTTY=no",
-            "GSSAPIDelegateCredentials=no", "UpdateHostKeys=no"} <= set(opts)
+            "UpdateHostKeys=no"} <= set(opts)
 
 
 def test_non_git_dir_warns_and_skips_dot_git(tmp_path, capfd):
