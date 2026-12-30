@@ -53,6 +53,15 @@ worker_docker() {
         /home/worker/bin/docker "$@")
 }
 containers() { worker_docker ps -aq --filter label=taskcrane-session; }
+networks() { worker_docker network ls -q --filter "label=taskcrane-session${1:+=$1}"; } # [SESSION]
+# A session's network comes from the pool that install.sh gives Docker, which has
+# room for many more than Docker's own.
+in_pool() { # SESSION WHEN
+    local subnet
+    subnet=$(worker_docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "tc-$1") ||
+        die "$2: the session has no network"
+    [[ $subnet == 10.201.*/24 ]] || die "$2: the session's network is $subnet"
+}
 as_worker() { (cd / && sudo runuser -u worker -- "$@"); }
 
 # --- Uninstall ----------------------------------------------------------------
@@ -203,6 +212,8 @@ cp /etc/taskcrane/egress-allow "$tmp/allow.before"
 # When the file was made: a download keeps the time of its content.
 dockerd_made() { sudo stat -c %z /home/worker/bin/dockerd; }
 made=$(dockerd_made)
+# A session that goes on after the upgrade.
+old_session=$("$tmp/ssh" tc begin)
 status=$("$tmp/ssh" tc status)
 if grep '^release=' <<<"$status"; then die "v0.1.0 reports a release, so the upgrade check proves nothing"; fi
 
@@ -225,7 +236,13 @@ echo sent >"$tmp/src/in.txt"
 id=$(client begin)
 client put "$id" --src "$tmp/src"
 [ "$(client exec "$id" -- cat in.txt)" = sent ] || die "no job runs after the upgrade"
+in_pool "$id" "after the upgrade"
 client end "$id"
+client put "$old_session" --src "$tmp/src"
+[ "$(client exec "$old_session" -- cat in.txt)" = sent ] || die "no job runs in a session of v0.1.0"
+client end "$old_session"
+left=$(networks)
+[ -z "$left" ] || die "networks left after end: $left"
 
 uninstall_and_check
 
@@ -326,6 +343,82 @@ lan_refused() {
 fetch https://github.com || die "a job cannot reach the internet"
 lan_refused "after the install"
 
+# --- A network for each session -----------------------------------------------
+
+in_pool "$id" "after the install"
+volumes_before=$(worker_docker volume ls -q | sort)
+a=$(client begin)
+b=$(client begin)
+# A job of A serves a page, on no published port.
+client --image "$image" exec "$a" -- python3 -m http.server 8098 >/dev/null 2>&1 &
+service=$!
+for _ in $(seq 1 60); do
+    name=$(worker_docker ps --filter "label=taskcrane-session=$a" --format '{{.Names}}')
+    [ -z "$name" ] || break
+    sleep 1
+done
+[ -n "$name" ] || die "the service of session A did not start"
+address=$(worker_docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
+[[ $address == 10.201.* ]] || die "the service of session A has the address '$address'"
+# Another job of A reaches it, before and after the checks below, so they can fail.
+same_session() { # WHEN
+    local host
+    for host in "$address" "$name"; do
+        client --image "$image" exec "$a" -- curl -fsS -o /dev/null --retry 10 --retry-connrefused --max-time 30 \
+            "http://$host:8098/" || die "$1: a job of the same session cannot reach $host"
+    done
+}
+same_session "before the other session tried"
+apart() { # CLIENT-ARGS...: how a job of B starts
+    local rc=0
+    "$@" curl -fsS -o /dev/null --max-time 10 "http://$address:8098/" || rc=$?
+    # No answer, or no way there.
+    [[ $rc -eq 28 || $rc -eq 7 ]] || die "$*: a job fetching from another session: want curl exit 28 or 7, got $rc"
+    rc=0
+    "$@" curl -fsS -o /dev/null --max-time 10 "http://$name:8098/" || rc=$?
+    # No such name, or no answer.
+    [[ $rc -eq 6 || $rc -eq 28 ]] || die "$*: a job fetching from another session by name: want curl exit 6 or 28, got $rc"
+}
+apart client --image "$image" exec "$b" --
+apart client docker --id "$b" -- run "$image"
+apart client docker --id "$b" -- run --network bridge "$image"
+apart client docker --id "$b" -- run --network default --net bridge "$image"
+same_session "after the other session tried"
+# docker run is on a session's network too: names, the internet and the filter.
+client docker --id "$b" -- run "$image" curl -fsS -o /dev/null --max-time 20 https://github.com ||
+    die "docker run cannot reach the internet"
+rc=0
+client docker --id "$b" -- run "$image" curl -fsS -o /dev/null --max-time 10 http://10.99.0.2:8099/ || rc=$?
+[ "$rc" -eq 28 ] || die "docker run fetching from the local network: want curl exit 28, got $rc"
+[ "$(client docker --id "$b" -- run --network none "$image" ls /sys/class/net)" = lo ] ||
+    die "docker run --network none has a network"
+
+# "end" while jobs still run: no container, network or volume stays.
+mkdir "$tmp/volume"
+printf 'FROM ubuntu:24.04\nVOLUME /data\n' >"$tmp/volume/Dockerfile"
+client put "$b" --src "$tmp/volume"
+client docker --id "$b" -- build -t tc-e2e-volume .
+client docker --id "$b" -- run tc-e2e-volume true
+[ "$(worker_docker volume ls -q | sort)" = "$volumes_before" ] || die "docker run left a volume"
+client --image tc-e2e-volume exec "$b" -- sleep 300 >/dev/null 2>&1 &
+sleeper=$!
+for _ in $(seq 1 60); do
+    [ "$(worker_docker volume ls -q | sort)" = "$volumes_before" ] || break
+    sleep 1
+done
+[ "$(worker_docker volume ls -q | sort)" != "$volumes_before" ] || die "no volume to test end with"
+[ -n "$(networks "$a")" ] && [ -n "$(networks "$b")" ] || die "no networks to test end with"
+client end "$a"
+client end "$b"
+wait "$service" "$sleeper" || true
+for session in "$a" "$b"; do
+    left=$(networks "$session")
+    [ -z "$left" ] || die "network left after end: $left"
+    left=$(worker_docker ps -aq --filter "label=taskcrane-session=$session")
+    [ -z "$left" ] || die "container left after end: $left"
+done
+[ "$(worker_docker volume ls -q | sort)" = "$volumes_before" ] || die "a volume is left after end"
+
 # dockerd fetches an ADD itself, so it must not see this machine's loopback.
 # The first build shows that such a build works at all.
 add_build() { # URL
@@ -349,7 +442,7 @@ grep -F 'publish on 127.0.0.1 only' "$tmp/err" >/dev/null || die "docker run -p 
 
 # --- Docker sessions ----------------------------------------------------------
 
-# One session's image is refused in another, and outlives that other's end. The
+# One session's image is not there for another, and outlives that other's end. The
 # second session's first docker run comes before the build, so to its "end" the
 # image is a new one.
 mkdir "$tmp/app"
@@ -359,18 +452,94 @@ b=$(client begin)
 client docker --id "$b" -- run ubuntu:24.04 true
 client put "$a" --src "$tmp/app"
 client docker --id "$a" -- build -t tc-e2e-app .
-other_refused() { # CLIENT-ARGS...
+# 125 as for any image that is not on this machine and not in a registry.
+other_lacks() { # CLIENT-ARGS...
     local rc=0
-    client "$@" 2>"$tmp/err" || rc=$?
-    cat "$tmp/err" >&2
-    [ "$rc" -eq 2 ] || die "$*: want exit 2, got $rc"
-    grep -F 'belongs to another session' "$tmp/err" >/dev/null || die "$*: no message"
+    client "$@" || rc=$?
+    [ "$rc" -eq 125 ] || die "$*: want exit 125, got $rc"
 }
-other_refused docker --id "$b" -- run tc-e2e-app true
-other_refused --image tc-e2e-app exec "$b" -- true
+other_lacks docker --id "$b" -- run tc-e2e-app true
+other_lacks --image tc-e2e-app exec "$b" -- true
 client end "$b"
 [ "$(client docker --id "$a" -- run tc-e2e-app cat /built)" = built ] ||
     die "the image is gone after another session's end"
+
+# Two sessions give the same names, and a build finds only its own session's images. One
+# of the names is not as docker takes it inside a path. A stage with the name of an image
+# is still the stage.
+b=$(client begin)
+mkdir "$tmp/own"
+own_build() { # SESSION DOCKERFILE-TEXT BUILD-ARGS...: sets rc, output in $tmp/err
+    printf '%b' "$2" >"$tmp/own/Dockerfile"
+    client put "$1" --src "$tmp/own"
+    rc=0
+    client docker --id "$1" -- build --progress plain "${@:3}" . >"$tmp/err" 2>&1 || rc=$?
+    cat "$tmp/err" >&2
+}
+names=(tc-e2e-own tc-e2e-own:1.0 localhost:5000/tc-e2e-own:1)
+for session in "$a" "$b"; do
+    own_build "$session" "FROM ubuntu:24.04\nRUN echo $session >/own\n" -t "${names[0]}" -t "${names[1]}" -t "${names[2]}"
+    [ "$rc" -eq 0 ] || die "a build with names of its own failed ($rc)"
+done
+for session in "$a" "$b"; do
+    for name in "${names[@]}" docker.io/library/tc-e2e-own:latest; do
+        [ "$(client docker --id "$session" -- run "$name" cat /own)" = "$session" ] || die "run $name: not the session's own"
+        [ "$(client --image "$name" exec "$session" -- cat /own)" = "$session" ] || die "exec $name: not the session's own"
+        own_build "$session" "FROM $name\nRUN grep -x $session /own\nCOPY --from=$name /own /copied\n" --no-cache
+        [ "$rc" -eq 0 ] || die "a build FROM $name: not the session's own ($rc)"
+    done
+done
+client --image tc-e2e-own put "$a" --src "$tmp/own" || die "put with a session's own image failed"
+own_build "$a" 'FROM ubuntu:24.04 AS TC-e2e-own\nRUN echo stage >/own\nFROM tc-e2e-own\nRUN grep -x stage /own\n' --no-cache
+[ "$rc" -eq 0 ] || die "an image took the place of a stage of the same name"
+# A stage may have the name of the image that it comes from, when that has another tag.
+own_build "$a" "FROM tc-e2e-own:1.0 AS tc-e2e-own\nRUN grep -x $a /own && echo stage >/own\nFROM tc-e2e-own\nRUN grep -x stage /own\n" --no-cache
+[ "$rc" -eq 0 ] || die "a stage with the name of its image: not the session's own ($rc)"
+# The image's ID in FROM, for its own session only.
+own_id=$(client docker --id "$a" -- images -q --no-trunc tc-e2e-own:1.0)
+[[ $own_id == sha256:* ]] || die "no ID of the session's own image: $own_id"
+for name in tc-e2e-own:1.0 tc-e2e-own docker.io/library/tc-e2e-own:1.0; do
+    own_build "$a" "FROM $name@$own_id\nRUN grep -x $a /own\n" --no-cache
+    [ "$rc" -eq 0 ] || die "a build FROM $name@$own_id: not the session's own ($rc)"
+    own_build "$b" "FROM $name@$own_id\nRUN grep -x $a /own\n" --no-cache
+    [ "$rc" -ne 0 ] || die "a build FROM $name@$own_id got another session's image"
+done
+# A name that only docker's tag would refuse does not break the builds after it.
+rc=0
+client docker --id "$a" -- build -t ghcr.io//tc-e2e-own . 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 2 ] || die "a tag with an empty part: want exit 2, got $rc"
+# Nor does a name that looks like an ID.
+hex=$(printf 'b%.0s' {1..64})
+own_build "$a" "FROM ubuntu:24.04\nRUN echo $a >/own\n" -t "$hex:latest"
+[ "$rc" -eq 0 ] || die "a build with a name like an ID failed ($rc)"
+own_build "$a" "FROM $hex:latest\nRUN grep -x $a /own\n" --no-cache
+[ "$rc" -eq 0 ] || die "a build FROM a name like an ID: not the session's own ($rc)"
+for line in 'FROM tc-e2e-app' 'FROM scratch\nCOPY --from=tc-e2e-app /built /'; do
+    own_build "$b" "$line\n"
+    [ "$rc" -ne 0 ] || die "$line: a build got another session's image"
+    if ! grep -F 'load metadata for docker.io/library/tc-e2e-app:latest' "$tmp/err" >/dev/null ||
+        ! grep -F 'repository does not exist' "$tmp/err" >/dev/null; then
+        die "$line: failed, but not for want of the image"
+    fi
+    own_build "$a" "$line\n"
+    [ "$rc" -eq 0 ] || die "$line: a build did not find its session's image ($rc)"
+done
+[ "$(client docker --id "$a" -- images -q tc-e2e-own:1.0 | wc -l)" -eq 1 ] || die "docker images does not find a session's own name"
+[ -z "$(client docker --id "$b" -- images -q tc-e2e-app)" ] || die "docker images shows another session's image"
+client docker --id "$b" -- run tc-e2e-own sleep 300 >/dev/null 2>&1 &
+sleeper=$!
+for _ in $(seq 1 30); do
+    left=$(client docker --id "$b" -- ps -q --filter ancestor=tc-e2e-own)
+    [ -z "$left" ] || break
+    sleep 1
+done
+[ -n "$left" ] || die "docker ps does not find a container by the session's own image name"
+client end "$b"
+wait "$sleeper" || true
+left=$(worker_docker images --format '{{.Repository}}:{{.Tag}}' | grep -F "tc.invalid/$b/") || true
+[ -z "$left" ] || die "names left after end: $left"
+[ "$(client docker --id "$a" -- run localhost:5000/tc-e2e-own:1 cat /own)" = "$a" ] || die "the names went with another session's"
 
 # The limits of docker run, read inside the container. Capabilities stay at
 # Docker's default, so the effective set is not empty.
@@ -411,8 +580,10 @@ for v in $(env | sed -n 's/^\(BUILDKIT_FRONTEND_OPT_[0-9]*\)=label:taskcrane-ses
 done
 exec /bin/dockerfile-frontend
 EOF
-client put "$f" --src "$tmp/frontend"
-client docker --id "$f" -- build -t tc-e2e-frontend:1 .
+# BuildKit loads it by its public name, which no session can give.
+client put "$g" --src "$tmp/frontend"
+client docker --id "$g" -- build -t tc-e2e-frontend:1 .
+worker_docker tag "tc.invalid/$g/n/tc-e2e-frontend:1" tc-e2e-frontend:1
 # The worker's own shell without the flag, to show that each form below does start
 # an external frontend, so that the checks for one can fail.
 unflagged=$(mktemp)
@@ -437,7 +608,7 @@ frontend_build() { # flagged|unflagged FIRST-LINE BUILD-ARGS...: sets rc, output
 # docker names each frontend that it loads.
 loaded() { sed -n 's#^.*resolve image config for docker-image://\([^ ]*\).*#\1#p' "$tmp/err" | sort -u; }
 external() { loaded | grep -vxF "docker.io/$pin" >/dev/null; }
-is_ours() { [ "$(worker_docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' tc-e2e-foreign)" = "$f" ]; }
+is_ours() { [ "$(worker_docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' "tc.invalid/$f/n/tc-e2e-foreign")" = "$f" ]; }
 syntax_ignored() { # FIRST-LINE
     frontend_build flagged "$1"
     [ "$(loaded)" = "docker.io/$pin" ] || die "$1: loaded another frontend than the pinned one: $(loaded)"
@@ -451,7 +622,7 @@ for first in '# syntax=tc-e2e-frontend:1' '#\0302\0240syntax=tc-e2e-frontend:1';
     # The backstop: what it makes does not get a name, or stay.
     [ "$rc" -eq 2 ] || die "a build that lost its label: want exit 2, got $rc"
     grep -F "does not carry this session's label" "$tmp/err" >/dev/null || die "a build that lost its label: no message"
-    if worker_docker image inspect tc-e2e-foreign >/dev/null 2>&1; then die "a build that lost its label has a name"; fi
+    if worker_docker image inspect "tc.invalid/$f/n/tc-e2e-foreign" >/dev/null 2>&1; then die "a build that lost its label has a name"; fi
     [ "$(worker_docker images -a -q --no-trunc | sort -u)" = "$images_before" ] ||
         die "a build that lost its label left an image"
 done
@@ -495,6 +666,27 @@ cat "$tmp/err" >&2
 syntax_ignored '# syntax=docker/dockerfile:1'
 [ "$rc" -eq 0 ] || die "a build beside an image ${pin%@*} failed ($rc)"
 is_ours || die "a session's image ${pin%@*} was used as the frontend"
+
+# --- Cache mounts -------------------------------------------------------------
+
+# A cache mount with an id belongs to the session: what one leaves in it another does
+# not get, also when it asks for the same name. No --no-cache here: that empties the
+# mounts. The commands differ, so that no step comes from the layer cache.
+a=$(client begin)
+b=$(client begin)
+mkdir "$tmp/mount"
+mount_build() { # SESSION COMMAND BUILD-ARGS...
+    printf 'FROM ubuntu:24.04\nRUN --mount=type=cache,id=tc-e2e,target=/c %s\n' "$2" >"$tmp/mount/Dockerfile"
+    client put "$1" --src "$tmp/mount"
+    client docker --id "$1" -- build "${@:3}" .
+}
+mount_build "$a" 'touch /c/marker' || die "a build with a cache mount failed"
+mount_build "$a" 'test -e /c/marker' || die "a session's cache mount does not last"
+mount_build "$b" 'test ! -e /c/marker' || die "a build got another session's cache mount"
+mount_build "$b" 'test ! -e /c/marker # again' --build-arg "BUILDKIT_CACHE_MOUNT_NS=$a" ||
+    die "a build got another session's cache mount by its name"
+client end "$a"
+client end "$b"
 
 # --- Files that docker build reads on the worker ------------------------------
 
@@ -562,7 +754,7 @@ frontend_build flagged '' -t tc-e2e-second:v1
 [ "$rc" -eq 0 ] || die "a build with two tags failed ($rc)"
 for name in tc-e2e-foreign tc-e2e-second:v1; do
     [ "$(client docker --id "$f" -- run "$name" cat /built)" = foreign ] || die "$name does not run"
-    other_refused docker --id "$g" -- run "$name" true
+    other_lacks docker --id "$g" -- run "$name" true
 done
 # A run is by image ID; the pull options still work.
 client docker --id "$f" -- run --rm --pull always --platform linux/386 busybox:1.37 true ||
@@ -575,7 +767,7 @@ client docker --id "$f" -- run --pull never tc-e2e-absent true || rc=$?
 printf 'FROM scratch\nCOPY Dockerfile /\n' >"$tmp/app/Dockerfile"
 client put "$f" --src "$tmp/app"
 client docker --id "$f" -- build --platform linux/arm64 -t tc-e2e-arm . || die "a build for arm64 failed"
-worker_docker image inspect tc-e2e-arm >/dev/null || die "the arm64 build has no name"
+worker_docker image inspect "tc.invalid/$f/n/tc-e2e-arm" >/dev/null || die "the arm64 build has no name"
 # A name that docker cannot take is refused before the work is done.
 rc=0
 client docker --id "$f" -- build -t 'Not:A:Name' . 2>"$tmp/err" || rc=$?
@@ -583,9 +775,8 @@ cat "$tmp/err" >&2
 [ "$rc" -eq 2 ] || die "an invalid tag: want exit 2, got $rc"
 client end "$f"
 client end "$g"
-for name in "${pin%@*}" tc-e2e-frontend:1 tc-e2e-foreign tc-e2e-second:v1 tc-e2e-arm; do
-    if worker_docker image inspect "$name" >/dev/null 2>&1; then die "$name is left after end"; fi
-done
+left=$(worker_docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^(tc-e2e-|tc\.invalid/($f|$g)/)") || true
+[ -z "$left" ] || die "names left after end: $left"
 
 # A build without a tag: `docker images` hides its image without -a.
 u=$(client begin)
@@ -609,6 +800,7 @@ worker_docker image inspect "$forged" >/dev/null || die "no image with a made-up
 # Too new for the 7-day prune, so only the low-disk one removes it.
 plain=$(printf 'FROM ubuntu:24.04\nLABEL e2e=plain\n' | worker_docker build --quiet -)
 worker_docker image inspect "$plain" >/dev/null || die "no unused image to test with"
+worker_docker network create --label taskcrane-session=0123456789abcdef tc-e2e-orphan >/dev/null
 (cd / && sudo runuser -u worker -- env HOME=/home/worker MIN_FREE_MB=999999999 \
     /usr/local/bin/taskcrane-reap) 2>"$tmp/err" || { cat "$tmp/err" >&2; die "the reaper failed"; }
 cat "$tmp/err" >&2
@@ -618,6 +810,8 @@ worker_docker image inspect "$kept" >/dev/null || die "the reaper removed an ope
 if worker_docker image inspect "$forged" >/dev/null 2>&1; then die "an image with a made-up label is left"; fi
 if worker_docker image inspect "$plain" >/dev/null 2>&1; then die "the reaper left an unused image on a low disk"; fi
 worker_docker image inspect "$(head -n 1 /etc/taskcrane/images)" >/dev/null || die "the job image is not back"
+if worker_docker network inspect tc-e2e-orphan >/dev/null 2>&1; then die "the reaper left an ended session's network"; fi
+[ -n "$(networks "$id")" ] || die "the reaper removed an open session's network"
 client end "$r"
 
 # The switch: open, then blocked again by a run without the flag.
@@ -662,6 +856,8 @@ echo "$status"
 grep -xF 'work_dirs=0' <<<"$status" >/dev/null || die "work directory left after end"
 left=$(containers)
 [ -z "$left" ] || die "session containers left after end: $left"
+left=$(networks)
+[ -z "$left" ] || die "session networks left after end: $left"
 
 # --- The owner's limits -------------------------------------------------------
 

@@ -4,8 +4,8 @@
 
 # Removes what a crashed or hung session left behind: labelled containers
 # (running ones too) older than MAX_HOURS (default 12), workdirs of sessions not
-# used for that long, and the images, lock files and image lists of sessions that
-# are gone. Then keeps the disk in check: old unused images, the build cache above
+# used for that long, and the networks, images, lock files and image lists of sessions
+# that are gone. Then keeps the disk in check: old unused images, the build cache above
 # CACHE_MAX (default 10GB), and, with less than MIN_FREE_MB (default 10240) free,
 # every unused image and all build cache. Open sessions' builds are kept. A
 # project's dependency cache goes when it is over its limit, or when the disk is that
@@ -205,10 +205,18 @@ done
 
 # From here on the workdir says whether a session is there, not a file's age: a
 # session makes it first and loses it first. ID.ending: `end` still reads the list.
-for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.cid "$ROOT"/*.used "$ROOT"/*.cache; do
+for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.cid "$ROOT"/*.used "$ROOT"/*.cache "$ROOT"/*.names; do
     session=${file%.*}
     [ -d "$session" ] || [ -d "$session.ending" ] || rm -f -- "$file"
 done
+
+# Networks too. One that a container still uses stays for the next run.
+docker network ls --filter "label=taskcrane-session" --format '{{.ID}} {{.Label "taskcrane-session"}}' |
+    while read -r network owner; do
+        if [[ ! ($owner =~ ^[0-9a-f]{16}$ && -d $ROOT/$owner) ]]; then
+            docker network rm "$network" >/dev/null 2>&1 || true
+        fi
+    done || echo "taskcrane-reap: could not list the sessions' networks" >&2
 
 # Labelled images that no live session owns: an ended session's, or a pulled one
 # that carries our label with a made-up value, which the prunes below would

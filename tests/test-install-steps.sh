@@ -317,7 +317,13 @@ box "$upgrade"
 wants "upgrade without the account" 1 "install it first"
 
 # An upgrade takes dockerd away, or Docker's installer would do nothing.
-docker='as_worker() { log as_worker "$@"; [ "$1" != rm ] || command "$@"; }
+docker='as_worker() {
+    log as_worker "$@"
+    case "$*" in
+        "systemctl --user cat docker.service") command cat "$WORKER_HOME"/.config/systemd/user/docker.service{,.d/*.conf} ;;
+        rm\ *|test\ *|grep\ *|cat\ *|mkdir\ *|tee\ *|mv\ *) command "$@" ;;
+    esac
+}
 wait_for_socket() { :; }; pgrep() { [[ $* != *detach* ]]; }; uid=1001; install_docker'
 for mode in install upgrade; do
     installed
@@ -328,10 +334,91 @@ for mode in install upgrade; do
     box "mode=$mode; $docker"
     wants "Docker, $mode" 0 "installing rootless Docker"
     if [ "$mode" = upgrade ]; then
-        in_order "Docker, upgrade" "stop docker.service" "bin/dockerd" "get.docker.com" "enable --now docker.service"
+        in_order "Docker, upgrade" "stop docker.service" "bin/dockerd" "daemon-reload" "get.docker.com" \
+            "enable --now docker.service"
     elif grep -E 'stop docker|bin/dockerd|get\.docker' "$tmp/calls"; then
         fail "Docker, install: replaced a Docker that is there"
     fi
+done
+
+# --- Docker's address pool ----------------------------------------------------
+
+daemon=$R/home/worker/.config/docker/daemon.json
+pool='{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
+# Docker's installer starts Docker itself. Its unit allows 3 starts in 60 seconds, so a
+# restart on top of that made an upgrade soon after an install fail.
+restarts() { grep -c 'as_worker systemctl --user restart docker.service' "$tmp/calls" || true; }
+pool_run() { # MODE: over a worker whose other settings are up to date
+    : >"$tmp/calls"
+    box "mode=$1; $docker"
+    [ "$rc" -eq 0 ] || fail "Docker's pool, $1 (rc $rc): $out"
+}
+for mode in install upgrade; do
+    installed
+    mkdir -p "$R/home/worker/bin" "$R/home/worker/.config/systemd/user"
+    : >"$R/home/worker/.config/systemd/user/docker.service"
+    printf '#!/bin/sh\n' >"$R/home/worker/bin/dockerd"
+    chmod +x "$R/home/worker/bin/dockerd"
+    pool_run install
+    rm -f "$daemon"
+    # As an older version left it: everything but the pool.
+    pool_run "$mode"
+    [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode: $(cat "$daemon")"
+    if [ "$mode" = upgrade ]; then
+        [ "$(restarts)" -eq 0 ] || fail "pool, upgrade: restarted the Docker that its installer had just started"
+        in_order "pool, upgrade" "daemon.json" "stop docker.service" "get.docker.com"
+    else
+        [ "$(restarts)" -eq 1 ] || fail "pool, install: Docker was restarted $(restarts) times, not once"
+        in_order "pool, install" "daemon.json" "restart docker.service"
+    fi
+    [[ $out != *warning* ]] || fail "pool, $mode: $out"
+    [ "$(ls -A "${daemon%/*}")" = daemon.json ] || fail "pool, $mode: left $(ls -A "${daemon%/*}")"
+    # The next run finds it and stops no job for it.
+    pool_run install
+    [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode, again: $(cat "$daemon")"
+    [ "$(restarts)" -eq 0 ] || fail "pool, $mode, again: restarted Docker"
+    [[ $out != *warning* ]] || fail "pool, $mode, again: $out"
+    # The owner's own file stays, with a word on what it lacks.
+    for text in '{"debug":true}' '' '{"default-address-pools":[{"base":"10.9.0.0/16","size":24}]}'; do
+        echo "$text" >"$daemon"
+        pool_run "$mode"
+        [ "$(cat "$daemon")" = "$text" ] || fail "pool, $mode: changed the owner's file: $(cat "$daemon")"
+        [ "$(restarts)" -eq 0 ] || fail "pool, $mode: restarted Docker for the owner's file"
+        case "$text" in
+            *pools*) [[ $out != *warning* ]] || fail "pool, $mode: warned of the owner's own pool: $out" ;;
+            *) [[ $out == *"warning: $daemon"* ]] || fail "pool, $mode: no warning for \"$text\": $out" ;;
+        esac
+    done
+    # Nothing is written through a link that leads nowhere.
+    ln -sfn missing "$daemon"
+    pool_run "$mode"
+    [ ! -e "${daemon%/*}/missing" ] || fail "pool, $mode: wrote through a link"
+    [[ $out == *"warning: $daemon"* ]] || fail "pool, $mode: no warning for a link: $out"
+    # dockerd does not start with a pool in a flag and in the file.
+    rm -f "$daemon"
+    override=$R/home/worker/.config/systemd/user/docker.service.d/override.conf
+    printf '%s\n' '[Service]' 'ExecStart=' \
+        'ExecStart=/home/worker/bin/dockerd-rootless.sh --default-address-pool base=10.9.0.0/16,size=24' >"$override"
+    pool_run "$mode"
+    [ ! -e "$daemon" ] || fail "pool, $mode: written next to the owner's flag"
+    [ "$(restarts)" -eq 0 ] || fail "pool, $mode: restarted Docker for the owner's flag"
+    [[ $out == *"warning: "*"--default-address-pool"* ]] || fail "pool, $mode: no warning for the flag: $out"
+    echo '# no --default-address-pool here' >"$override"
+    pool_run "$mode"
+    [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode: took a comment for the flag"
+done
+
+# A first install, and one that finds a unit but no dockerd: Docker's installer leaves a
+# running Docker as it is, so that has to stop before the new settings can count.
+for unit in no yes; do
+    installed
+    mkdir -p "$R/home/worker/.config/systemd/user"
+    [ "$unit" = no ] || : >"$R/home/worker/.config/systemd/user/docker.service"
+    pool_run install
+    in_order "Docker, unit: $unit" "taskcrane.conf" "daemon.json" "daemon-reload" "get.docker.com" \
+        "enable --now docker.service"
+    [ "$(restarts)" -eq 0 ] || fail "Docker, unit: $unit: restarted the Docker that its installer had just started"
+    [ "$unit" = no ] || in_order "Docker, no dockerd" "stop docker.service" "get.docker.com"
 done
 
 # --- Uninstall ----------------------------------------------------------------

@@ -12,7 +12,8 @@ the worker keeps no state, except the dependency caches that you ask for:
   [--image I] exec ID ...    run a script or command in a throwaway container
   get ID --dest DIR          bring the session's workdir back; --only PATTERN and
                              --changed pick files (also in run and docker)
-  end ID                     remove the session's containers, images and workdir
+  end ID                     remove the session's containers, network, images and
+                             workdir
   run [--cache] [--src D] [--dest D] [-f FILE] [-- CMD]
                              begin, put, exec, get (with --dest), end
   docker [--src D] [--dest D] -- ARGS
@@ -1538,7 +1539,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--src", help="with --changed: the directory to compare with")
     add_selection(s)
     add_json(s)
-    s = sub.add_parser("end", help="remove the session, its containers and images")
+    s = sub.add_parser("end", help="remove the session, its containers, network and images")
     s.add_argument("id")
     s = sub.add_parser("run", help="begin, put, exec, get and end in one call")
     s.add_argument("--src", default=".", help="directory to send (default .)")

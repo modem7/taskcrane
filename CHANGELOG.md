@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+The worker changes need a worker upgraded with `install.sh --upgrade`.
+
+### Changed
+
+- `exec` and `docker run` jobs are on a network of their session's own instead of Docker's default one. The installer gives Docker the address range `10.201.0.0/16` for these, enough for about 255 open sessions, unless a `daemon.json` or a `--default-address-pool` flag is there already (Docker's own ranges are enough for about 30). Jobs of new sessions are refused when the range is used up.
+- The first run of the installer over an older worker restarts Docker when it adds that range, with `--key` too, so running jobs stop.
+- A name given with `docker build -t` is the session's own. `docker images` shows it as `tc.invalid/...`; `run`, `exec`, `put`, `FROM` and `COPY --from` find it by the name given. A name that another session uses is no longer refused.
+- A new `tc.invalid/` name is refused, and so is a `-t` value that is not a valid name, before the build.
+- `RUN --mount=type=cache` folders are the session's own: they start empty, and a step with a mount that has no `id` is built again in each new session.
+
+### Security
+
+- Job code of one session could reach a service that another's job ran, and could give an image a name that another's `FROM` used. Both are closed for `exec` and `docker run` jobs and for names given with `-t`. What sessions still share is in the [threat model](docs/threat-model.md).
+
 ## [0.8.0] - 2026-12-30
 
 The worker changes need a worker upgraded with `install.sh --upgrade`.

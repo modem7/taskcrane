@@ -57,7 +57,8 @@ usage() {
 usage: sudo ./install.sh --key <public-key-file> [--allow-lan] [--cache-max-gb N]
        sudo ./install.sh --upgrade [--cache-max-gb N]
        sudo ./install.sh --uninstall
-  --key        the public ssh key that may use the worker
+  --key        the public ssh key that may use the worker. Over an older
+               worker it can restart Docker once, which stops running jobs.
   --allow-lan  let jobs reach the local network. Without it they cannot; a
                later --key run without it turns the filter back on.
   --cache-max-gb
@@ -443,6 +444,7 @@ wait_for_socket() { # PATH
 install_docker() {
     local units=$WORKER_HOME/.config/systemd/user
     local conf=$units/docker.service.d/taskcrane.conf want changed=0
+    local daemon=$WORKER_HOME/.config/docker/daemon.json
     say "installing rootless Docker for worker"
 
     # Keep the user manager running with no login, so Docker starts at boot.
@@ -463,18 +465,34 @@ install_docker() {
         changed=1
     fi
 
-    # Docker's installer does nothing while there is a dockerd. Without one the
-    # step below runs it, also in a later run if this one stops here.
-    if [ "$mode" = upgrade ]; then
-        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service; fi
-        as_worker rm -f "$WORKER_HOME/bin/dockerd"
+    # Each session has a network of its own, and Docker's own address ranges are enough
+    # for 30. These are enough for 255. A file that is there already is the owner's.
+    # So is a pool in a flag, and dockerd does not start with one in both places.
+    if grep -q '^[^#;]*--default-address-pool' <<<"$(as_worker systemctl --user cat docker.service 2>/dev/null || true)"; then
+        warn "docker.service sets --default-address-pool, so $daemon was left as it is; jobs of new sessions fail once that pool is used up"
+    elif as_worker test -e "$daemon" || as_worker test -L "$daemon"; then
+        as_worker grep -qs '"default-address-pools"' "$daemon" ||
+            warn "$daemon was kept and sets no \"default-address-pools\", so jobs of new sessions fail once about 30 sessions are open"
+    else
+        as_worker mkdir -p "${daemon%/*}"
+        as_worker tee "$daemon.new" >/dev/null \
+            <<<'{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
+        as_worker mv -f "$daemon.new" "$daemon"
+        changed=1
     fi
 
-    # Docker's own installer (binaries go to ~/bin). It writes the unit last, so
-    # without a unit an earlier run stopped half way: start over.
-    if [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
+    # Docker's own installer (binaries go to ~/bin). It does nothing while there is a
+    # dockerd, so an upgrade takes that away; a later run then goes on from here if this
+    # one stops. It writes the unit last, so without a unit an earlier run stopped half
+    # way: start over.
+    if [ "$mode" = upgrade ] || [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
+        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service; fi
         as_worker rm -f "$WORKER_HOME/bin/dockerd"
+        # It starts Docker, and with the settings above: it reloads only for a unit that it
+        # wrote. No restart after that: the unit allows 3 starts in 60 seconds.
+        as_worker systemctl --user daemon-reload
         as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh'
+        changed=0
     fi
     as_worker systemctl --user daemon-reload
     if [ "$changed" -eq 1 ]; then as_worker systemctl --user restart docker.service; fi

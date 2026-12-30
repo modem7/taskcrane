@@ -22,7 +22,7 @@ On your PC, your agent runs the client (`client/linux_run.py`), which talks to t
 
 ![Architecture. On your PC, a coding agent runs linux_run.py, which holds the SSH key and calls taskcrane-shell on the worker. The shell manages one work folder per session and drives rootless Docker, which starts throwaway job containers that mount that folder. Their traffic passes the taskcrane-egress filter: the internet is allowed, the local network is dropped unless you allow it. The worker holds no secrets and no model credentials.](docs/architecture.svg)
 
-![One job. begin returns a session id; put sends the project, which is unpacked in a container with no network; exec or docker runs the work and returns output and exit code; get returns the work folder; end removes the session's containers, the images its docker calls built or pulled, and the work folder. The worker's job images, the Docker build cache and any dependency cache stay.](docs/job-sequence.svg)
+![One job. begin returns a session id; put sends the project, which is unpacked in a container with no network; exec or docker runs the work and returns output and exit code; get returns the work folder; end removes the session's containers and network, the images its docker calls built or pulled, and the work folder. The worker's job images, the Docker build cache and any dependency cache stay.](docs/job-sequence.svg)
 
 ## What you need
 
@@ -360,7 +360,7 @@ Jobs can reach the internet, and the worker's name servers on port 53. While the
 - broadcast and multicast
 - anything over IPv6
 
-While the filter is on, `docker run -p` can publish only on loopback (`-p 127.0.0.1:8080:80`): the filter covers what jobs send, not connections coming in to a published port.
+While the filter is on, `docker run -p` can publish only on loopback (`-p 127.0.0.1:8080:80`): the filter covers what jobs send, not connections coming in to a published port. With the filter off, a published port can be reached by jobs of other [sessions](#sessions) too.
 
 If other parts of your network use public IPv4 addresses and sit behind a router, the filter does not know them: block those in your firewall. A router that answers on its own public address from inside your network is not covered either.
 
@@ -374,7 +374,7 @@ If the filter should be on and its rules are not loaded, the worker refuses `put
 sudo systemctl restart taskcrane-egress
 ```
 
-**Turn the filter off.** Run the installer with `--allow-lan`. A later run with `--key` but without `--allow-lan` turns the filter back on; `--upgrade` keeps the setting.
+**Turn the filter off.** Run the installer with `--allow-lan`. A later run with `--key` but without `--allow-lan` turns the filter back on; `--upgrade` keeps the setting. With the filter off, a [session's network](#sessions) can hide a host of yours that has an address in `10.201.0.0/16`; the same goes for such an address in `egress-allow`.
 
 ```sh
 sudo ./install.sh --key <public-key-file> --allow-lan
@@ -446,7 +446,9 @@ Write one `key=value` on each line, without spaces around `=` and without a comm
 
 ## Sessions
 
-Work happens in a session: `begin` makes one with its own work folder, `end` removes the folder, the session's containers and the images it built or pulled. An hourly clean-up removes containers older than 12 hours, sessions not used for that long, and images built by sessions that are gone.
+A session's own network, image names and cache mounts are not in v0.8.0 or earlier.
+
+Work happens in a session: `begin` makes one with its own work folder, `end` removes the folder, the session's containers, its network and the images it built or pulled. An hourly clean-up removes containers older than 12 hours, sessions not used for that long, and the networks and built images of sessions that are gone.
 
 **Disk space.** The same clean-up removes unused images built more than 7 days ago (not those open sessions built) and caps the Docker build cache at 10 GB. With less than 10 GB free it removes every unused image, all build cache and the [dependency caches](#dependency-cache) that no job uses, then pulls the job images again; images that open sessions built are kept. To change the limits, set `CACHE_MAX` (such as `20GB`) or `MIN_FREE_MB` (in MB) with `sudo systemctl --global edit taskcrane-reap.service`, then run `sudo systemctl --user -M worker@ daemon-reload` (`CACHE_MAX` is for the build cache only: the dependency cache's limit is `--cache-max-gb`):
 
@@ -461,9 +463,18 @@ Environment=CACHE_MAX=20GB MIN_FREE_MB=20480
 
 **Containers.** A job's container is removed when its call ends. If a call ends abnormally, a stopped container can stay until the session's next `docker run` or `docker build`, `end` or the hourly clean-up. A session that only uses `exec` keeps it until `end` or the clean-up.
 
-**What a session sees.** `docker ps` and `docker images` list only the session's own containers and the images it built, and `docker logs` reads only its own containers. A session cannot run an image that another live session built, or build over its name. What an ended session left under a name is never run.
+**What a session sees.** `docker ps` and `docker images` list only the session's own containers and the images it built, and `docker logs` reads only its own containers. A session cannot run an image that another live session built.
 
-This keeps sessions from getting in each other's way; it does not protect them from each other. A Dockerfile's `FROM name` uses whatever image has that name on the worker, another session's included. So a session can build an image under a public name that is not on the worker yet, such as `python:3.12`, and while that session is open, another session's `docker build` with `FROM python:3.12` uses that image instead of the real one.
+**A network for each session.** `exec` and `docker run` jobs are on a network of their session's own (or on none, with `--network none`): they reach each other, not another session's. `docker build` is not. The installer gives Docker the range `10.201.0.0/16` for these networks, in `~worker/.config/docker/daemon.json`; a file that is there already is kept, as is a pool set with `--default-address-pool` in `docker.service`. The installer's range is enough for about 255 open sessions, Docker's own for about 30. After that, jobs of new sessions are refused until a session ends. The first run of the installer over an older worker, with `--key` too, restarts Docker once when it adds the file, so running jobs stop.
+
+**Image names.** A name that a build gives with `-t` is the session's own, so two sessions can use the same one. `run`, `exec`, `put` and a build's `FROM` and `COPY --from` find the session's image by that name, before any other. `docker images` shows it as `tc.invalid/...`: go on using the name you gave (`run`, `exec`, `put` and `-t` refuse a `tc.invalid/` name). A build cannot take the name of a job image, or of an image on the worker that no session built (unless the session gave that name before), and a `-t` value that is not a valid name is refused before the build. The name of another session's image gets you the registry's image of that name, or an error if there is none.
+
+- `docker run --pull always` runs the registry's image that time; a later `run` uses yours again.
+- `docker build --pull` asks the registry for every image, your own names included.
+- A build stage with the name of your `latest` image stays the stage. In that Dockerfile, `name:latest` is not your image either.
+- A name with capitals in its registry host works in `run` only. One with `_` in a host with a dot works in `run`, `exec` and `put` but not in `FROM`. Neither does a `docker.io/` name whose next part looks like a host, such as `docker.io/my.org/app`.
+
+**This is not a security boundary.** Sessions still share the build's layer cache and the default network that build steps run on (whether one build can reach another has not been tried), and with the filter off, published ports. A Dockerfile that knows another session's id can name its `tc.invalid/` images.
 
 **Use one worker per person.** Share a worker only between people who trust each other.
 
@@ -473,7 +484,7 @@ The [threat model](docs/threat-model.md) lists what is and is not protected.
 
 **Build policies.** `docker build` refuses a project that has a buildx policy beside its Dockerfile (`Dockerfile.rego`, or the Dockerfile's own name with `.rego`): buildx reads that file outside any container. A `.dockerignore` may not be a link that leads out of the project.
 
-**Build cache.** All sessions share one build cache, and `end` does not empty it. Another session's build can reuse your layers and `RUN --mount=type=cache` folders, so keep secrets out of both.
+**Build cache.** All sessions share one layer cache, and `end` does not empty it: another session's build can reuse your layers, so keep secrets out of them. A `RUN --mount=type=cache` folder is the session's own. No other session gets it, but its data stays on the worker until the build cache is pruned. It starts empty in a new session, and a step with a mount that has no `id` is built again there. A step whose mount has an `id` can still come from the layer cache, with what it made from another session's folder. `build --no-cache` empties the session's mounts that it uses.
 
 **Image pulls.** `put` and `exec` pull an image with no tag or `:latest` each time, so you get the current release. If the pull fails or takes too long (2 minutes, or half of the job's remaining time if that is less), they use the copy on the worker. Any other tag or digest is pulled only when it is missing.
 

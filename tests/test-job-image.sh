@@ -29,6 +29,8 @@ cat >"$tmp/bin/docker" <<'STUB'
 #!/bin/bash
 case "$1" in
     image)
+        # The session gave no names to images.
+        [[ $* != *' tc.invalid/'* ]] || exit 1
         [[ $* != *'{{.Id}}'* ]] || { echo sha256:1; exit 0; }
         [ -s "$HOME/pulled" ] || printf '%s\n' "${STUB_LABEL:-}" ;;
     pull)

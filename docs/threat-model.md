@@ -2,7 +2,7 @@
 
 What Taskcrane protects, what it does not, and which gaps are planned to be closed. It describes release 0.8.0.
 
-In short: Taskcrane keeps a job off your local network and keeps your coding agent's SSH key from being a login on the worker. It is **not** a security sandbox for code you do not trust, and it does not separate the sessions of one worker from each other.
+In short: Taskcrane keeps a job off your local network and keeps your coding agent's SSH key from being a login on the worker. It is **not** a security sandbox for code you do not trust, and what separates the sessions of one worker is not a boundary.
 
 Each protection below names the code that enforces it and, where there is one, the test. A protection holds against the actor its table is about, and not necessarily against others.
 
@@ -32,7 +32,7 @@ Each protection below names the code that enforces it and, where there is one, t
 2. **Key holder to worker account.** The key reaches one program, `taskcrane-shell`, as the unprivileged user `worker`.
 3. **Container to worker.** Rootless Docker is the only thing between job code and the worker's files.
 4. **Worker to network**, filtered by rules that root owns.
-5. **Session to session.** This is bookkeeping that stops accidents, **not a boundary**.
+5. **Session to session.** A session's job code is kept from another's network, image names and cache mounts. This is **not a boundary**, and nothing separates sessions from a key holder.
 
 The worker's administrator, its root user and its hypervisor are trusted. So is your PC and its SSH configuration.
 
@@ -63,6 +63,14 @@ The worker's administrator, its root user and its hypervisor are trusted. So is 
 
 These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of them can remove them, and Taskcrane adds no second layer.
 
+### A session, from the job code of another
+
+| Protection | Enforced by (`worker/taskcrane-shell`) | Tested by |
+|---|---|---|
+| `exec` and `docker run` containers are on their session's own network, or on none. `end` and the clean-up remove it | `session_network`, `check_run_args`; `worker/taskcrane-reap` | `tests/e2e.sh`, "A network for each session"; `tests/test-docker-filter.sh`, `tests/test-reap-disk.sh` |
+| A name given with `-t` is the session's own: another's `put`, `exec`, `docker run` and `FROM` do not find it by that name. `put`, `exec` and `docker run` run no image that another live session built | `name_image`, `find_image`, `set_contexts`, `resolve_image` | `tests/e2e.sh`, "Docker sessions"; `tests/test-docker-filter.sh` |
+| What a build leaves in a cache mount only its session gets | `BUILDKIT_CACHE_MOUNT_NS`, set after the client's options | `tests/e2e.sh`, "Cache mounts"; `tests/test-docker-filter.sh` |
+
 ### Your PC, from a hostile worker or job
 
 | Protection | Enforced by (`client/linux_run.py`) | Tested by (`tests/py/test_linux_run.py`) |
@@ -92,16 +100,17 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Public addresses of your own that are not on the worker's subnets are not blocked, nor is a router answering on its public address.
 - Only the main routing table is read for local subnets.
 - The filter is checked when a call starts. A running job stays up if something else removes the rules, and the rules are reloaded by the next address or route change, not by that removal.
-- `--allow-lan` turns the filter off for every job, and lets jobs publish ports to your network. `egress-allow` opens the addresses it lists, to every job.
+- `--allow-lan` turns the filter off for every job, and lets jobs publish ports to your network. `egress-allow` opens the addresses it lists, to every job. A session's network can hide a host of yours in `10.201.0.0/16` that either would open.
 
 **Sessions and people**
 
 Anyone with the key has the whole worker. Use one worker for each person.
 
 - All sessions run as one user on one Docker.
-- All sessions' containers share Docker's default network, so a job can connect to a service that another session's job is running, such as a test database, on any port, published or not. It may be able to intercept traffic too, because `docker run` keeps the `NET_RAW` capability. This follows from Docker's defaults and has not been tried on a worker. `docker run --network none` keeps a container off that network, with no internet either.
-- A Dockerfile's `FROM name` can be served by another session's image of that name, including a public name that is not on the worker yet.
-- The build cache, `RUN --mount=type=cache` folders included, is shared and outlives sessions. Another build can read it or be fed from it.
+- With the filter off, a port that a job publishes can be reached by jobs of other sessions. With it on, ports are published on loopback only.
+- The steps of all sessions' builds run on Docker's default network. Whether one build can reach another has not been tried.
+- The layer cache is shared and outlives sessions. Another build can reuse your layers or be fed from them, a step that used a cache mount with an `id` included. What a build left in a cache mount also stays on the worker until the build cache is pruned, though no new session gets it.
+- A Dockerfile can use another session's image by its `tc.invalid/` name, if it knows that session's id, 64 random bits.
 
 **If a job escapes its container**
 
@@ -111,7 +120,8 @@ Do not upgrade a compromised worker; make a new one.
 
 **Availability**
 
-- No limit on disk, on the number of sessions or on calls at once. The clean-up runs hourly.
+- No limit on disk or on calls at once. The clean-up runs hourly.
+- Each session with a job takes a network. The installer's address range is enough for about 255, Docker's own, which a kept `daemon.json` may leave, for about 30. After that, jobs of new sessions are refused.
 - The memory, CPU and process limits are for each container, so jobs together can take the whole machine. A CPU limit only slows a job, and a process limit makes forks fail; neither stops it.
 - `docker build` has no memory or CPU limit unless the owner sets `build_memory` or `build_cpus`, and its steps have no process limit. That cap (`cap_builds`; `tests/test-docker-filter.sh`, `tests/e2e.sh`) is shared by all builds and the Docker daemons: one session's build can make another's fail, and running out under it can affect running jobs. `worker` sets it on its own systemd manager, so it holds nothing against a job that escapes its container.
 - The dependency cache's size limit is applied after a job and hourly, so a job can go far over it while it runs.
@@ -145,10 +155,8 @@ Do not upgrade a compromised worker; make a new one.
 
 | Gap | Recommendation |
 |---|---|
-| No limit on disk, sessions or all jobs together; builds unlimited unless the owner caps them | Accept |
-| Shared image names serve another session's image to `FROM` | M9: close |
-| Shared build cache | M9: close, or offer a build without the shared cache |
-| Shared network between sessions | M9: give each session its own network |
+| No limit on disk or on all jobs together; builds unlimited unless the owner caps them | Accept |
+| Shared layer cache, shared network for build steps, published ports with the filter off, another session's images to whoever knows its id | Accept |
 | Protections with no test (see the tables above) | M9: add tests |
 | No record of blocked network attempts | M9: optional log |
 | `worker`'s folder first on `PATH`, at upgrade too | M9: use system paths for system programs. This does not contain an escape |
@@ -184,7 +192,7 @@ The cache must not promise more than the sessions section above allows.
 
 1. "Other projects cannot read or write it" can be promised against job code only, never against a key holder.
 2. The worker, not the job, decides which cache a container gets and where it is mounted. No client option may name a volume or a path. Which project a session belongs to is the key holder's word.
-3. A cache must not travel through the shared build cache or a shared image name.
+3. A cache must not travel through the shared build cache or an image.
 4. What a job left in a cache is untrusted input to the next job of that project.
 5. It is opt-in, has a size cap, can be cleared, and uninstall removes it.
 
