@@ -70,6 +70,21 @@ for mode in --upgrade --uninstall; do
 done
 check "--upgrade and --uninstall" 2 "--uninstall does not go with --upgrade" --upgrade --uninstall
 check "--uninstall and --upgrade" 2 "--upgrade does not go with --uninstall" --uninstall --upgrade
+for n in 1 5 10 99999; do
+    check "--cache-max-gb $n" 1 "run it as root" --key "$tmp/good" --cache-max-gb "$n"
+done
+check "--cache-max-gb before the key" 1 "run it as root" --cache-max-gb 10 --key "$tmp/good"
+check "--cache-max-gb after --upgrade" 1 "run it as root" --upgrade --cache-max-gb 10
+check "--cache-max-gb before --upgrade" 1 "run it as root" --cache-max-gb 10 --upgrade
+check "--cache-max-gb alone" 2 "--key is required" --cache-max-gb 10
+check "--cache-max-gb without a value" 2 "--cache-max-gb needs" --key "$tmp/good" --cache-max-gb
+for n in '' 0 05 -1 +5 1.5 100000 10G ten ' 5' '5 ' $'5\n6' --upgrade; do
+    check "--cache-max-gb '$n'" 2 "--cache-max-gb needs" --key "$tmp/good" --cache-max-gb "$n"
+done
+check "--cache-max-gb=10" 2 "unknown argument" --key "$tmp/good" --cache-max-gb=10
+check "--uninstall with --cache-max-gb" 2 "--uninstall does not go with --cache-max-gb" --uninstall --cache-max-gb 10
+check "--cache-max-gb before --uninstall" 2 "--uninstall does not go with --cache-max-gb" --cache-max-gb 10 --uninstall
+check "help on --cache-max-gb" 0 "[--cache-max-gb N]" --help
 check "good key" 1 "run it as root" --key "$tmp/good"
 check "good key, Windows line ending" 1 "run it as root" --key "$tmp/crlf"
 check "good key, no final newline" 1 "run it as root" --key "$tmp/no-newline"

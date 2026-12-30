@@ -3,8 +3,8 @@
 # Copyright (c) 2026 Alex Lane (modem7)
 
 # Turns a fresh Ubuntu or Debian machine into a Taskcrane worker. Run it as root:
-#   sudo ./install.sh --key <public-key-file> [--allow-lan]
-#   sudo ./install.sh --upgrade
+#   sudo ./install.sh --key <public-key-file> [--allow-lan] [--cache-max-gb N]
+#   sudo ./install.sh --upgrade [--cache-max-gb N]
 #   sudo ./install.sh --uninstall
 # It is meant for a machine or VM used for nothing else. It creates the user
 # "worker", limits that user's ssh login to taskcrane-shell, installs rootless
@@ -40,6 +40,7 @@ ACCOUNT_COMMENT="taskcrane worker"
 STATE=/var/lib/taskcrane
 RUNNING=/run/taskcrane-install.running
 IMAGE_LIST=/etc/taskcrane/images
+CACHE_MAX_FILE=/etc/taskcrane/cache-max
 KEY_FILE=/etc/ssh/authorized_keys.d/worker
 DROP_IN=/etc/ssh/sshd_config.d/99-taskcrane.conf
 WORKER_HOME=/home/worker
@@ -52,12 +53,15 @@ warn() { echo "install.sh: warning: $*" >&2; }
 die() { echo "install.sh: $*" >&2; exit 1; }
 usage() {
     cat <<'EOT'
-usage: sudo ./install.sh --key <public-key-file> [--allow-lan]
-       sudo ./install.sh --upgrade
+usage: sudo ./install.sh --key <public-key-file> [--allow-lan] [--cache-max-gb N]
+       sudo ./install.sh --upgrade [--cache-max-gb N]
        sudo ./install.sh --uninstall
   --key        the public ssh key that may use the worker
   --allow-lan  let jobs reach the local network. Without it they cannot; a
                later --key run without it turns the filter back on.
+  --cache-max-gb
+               the largest size of one project's dependency cache, in GB (5 if
+               never given). A later run without it keeps the setting.
   --upgrade    bring an installed worker to this release, with the latest
                rootless Docker. Keys, network settings and added images stay.
                Running jobs stop.
@@ -99,6 +103,8 @@ read_keys() {
 
 egress=blocked
 mode=install
+# Empty: the file stays as it is, and without one the worker's limit is 5 GB.
+cache_max_gb=
 parse_args() {
     local key_file='' other=''
     while [ $# -gt 0 ]; do
@@ -110,6 +116,12 @@ parse_args() {
             --allow-lan)
                 egress=open other=$1
                 shift ;;
+            --cache-max-gb)
+                # What taskcrane-shell and taskcrane-reap accept.
+                [[ ${2:-} =~ ^[1-9][0-9]{0,4}$ ]] ||
+                    bad_args "--cache-max-gb needs a whole number of GB from 1 to 99999"
+                cache_max_gb=$2
+                shift 2 ;;
             --upgrade|--uninstall)
                 [ "$mode" = install ] || [ "--$mode" = "$1" ] ||
                     bad_args "$1 does not go with --$mode"
@@ -123,6 +135,8 @@ parse_args() {
     done
     if [ "$mode" != install ]; then
         [ -z "$other" ] || bad_args "--$mode does not go with $other"
+        [ "$mode" != uninstall ] || [ -z "$cache_max_gb" ] ||
+            bad_args "--uninstall does not go with --cache-max-gb"
         return 0
     fi
     [ -n "$key_file" ] || bad_args "--key is required"
@@ -262,6 +276,10 @@ install_files() {
     install -d -m 755 /etc/systemd/user /etc/modules-load.d /etc/taskcrane
     install -m 644 "$src/taskcrane-reap.service" "$src/taskcrane-reap.timer" /etc/systemd/user/
     install -m 644 "$src/nf_tables.conf" /etc/modules-load.d/taskcrane.conf
+    if [ -n "$cache_max_gb" ]; then
+        echo "$cache_max_gb" >"$CACHE_MAX_FILE.new"
+        mv -f "$CACHE_MAX_FILE.new" "$CACHE_MAX_FILE"
+    fi
     # Images the worker keeps pulled, also read by the shell and the reaper. A
     # list that is there already may have been edited, so it stays.
     [ -f "$IMAGE_LIST" ] || printf '%s\n' "$JOB_IMAGE" "$BASE_IMAGE" >"$IMAGE_LIST"
