@@ -495,7 +495,7 @@ class StaticVm:
 
 
 STATUS_ENUMS = {"firstboot": {"done", "incomplete", "running", "failed"}, "docker": {"ok", "down"},
-                "egress": {"blocked", "open", "down"}}
+                "egress": {"blocked", "open", "down"}, "limits": {"ok", "off"}}
 STATUS_NUMBERS = {"version", "disk_free_mb", "work_dirs", "cache_max_gb"}
 
 
@@ -547,6 +547,12 @@ def health_problems(st: dict[str, str]) -> list[tuple[str, str]]:
                               "worker refuses jobs; restart taskcrane-egress on it"))
     elif st.get("egress") == "unexpected":
         found.append(("FAIL", "egress is unexpected on the worker"))
+    # Absent on an older worker, and while docker is down.
+    if st.get("limits") == "off":
+        found.append(("warn", "the worker cannot apply resource limits (memory, CPU or "
+                              "processes): jobs may run without them or be refused"))
+    elif st.get("limits") == "unexpected":
+        found.append(("warn", "limits is unexpected on the worker"))
     # Absent on an older worker: nothing to compare with.
     release = st.get("release")
     if release == "unexpected":

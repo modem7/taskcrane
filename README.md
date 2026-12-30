@@ -227,7 +227,7 @@ sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
 
 [Behind a proxy](#behind-a-proxy), use `sudo --preserve-env=http_proxy,https_proxy,no_proxy`.
 
-It needs a finished install, and no `--key`. Your keys, the filter setting, the cache limit, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+It needs a finished install, and no `--key`. Your keys, the filter setting, the cache limit, the limits file, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
 
 **Uninstall the worker.** On the worker, from a release that has the option:
 
@@ -235,7 +235,7 @@ It needs a finished install, and no `--key`. Your keys, the filter setting, the 
 sudo ./install.sh --uninstall
 ```
 
-It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists. The apt packages stay; it lists them. If it fails, run it again.
+It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists and your limits file. The apt packages stay; it lists them. If it fails, run it again.
 
 **Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`. For the plugin, run `claude plugin marketplace remove taskcrane`.
 
@@ -403,6 +403,47 @@ Or run the installer with `--allow-lan`, which turns the filter off.
 
 Docker itself gets no proxy setting, so image pulls may fail on a machine that can only get out through the proxy.
 
+## Resource limits
+
+The limits file, the limits on `put` containers and the out-of-memory messages are not in v0.7.0 or earlier.
+
+By default each `exec`, `docker run` and `put` container gets at most 4 GB of memory (plus as much swap, if the worker has swap), 4 CPUs (fewer if the worker has fewer) and 512 processes. A job may run for 600 seconds, or for as long as the client asks, up to 7200. `docker build` has no memory or CPU limit.
+
+The worker's owner can change this in `/etc/taskcrane/limits`, on the worker:
+
+```sh
+sudo nano /etc/taskcrane/limits
+```
+
+| Key | What it limits | Default | Value |
+|---|---|---|---|
+| `memory` | Memory of one job | `4g` | A size such as `512m` or `8g`, at least `6m` |
+| `cpus` | CPUs of one job | `4` | At least `0.01`. More than the worker has counts as all of them |
+| `pids` | Processes and threads of one job | `512` | A whole number |
+| `max_seconds` | Longest time of one job | `7200` | A whole number of seconds. It only lowers: more than `7200` has no effect |
+| `build_memory` | Memory of all builds together | none | A size, at least `512m` |
+| `build_cpus` | CPUs of all builds together | none | At least `0.01` |
+
+Write one `key=value` on each line, without spaces around `=` and without a comment after it, and each key once. Blank lines and lines that start with `#` are skipped. The installer writes the file with every line commented out, `--upgrade` keeps your changes and `--uninstall` removes it. A change counts from the next job. A line that is not valid, or a file that cannot be read, stops `put`, `exec`, `docker build` and `docker run`, with a message that names it, until it is corrected.
+
+`docker run --memory` and `--cpus` may ask for less than the limit, not more. A `--cpus` below `0.01` is raised to `0.01`.
+
+**What happens at a limit:**
+
+- **Memory:** the kernel kills processes of the job. A failed `exec` or `docker run` then says `taskcrane-shell: the job ran out of memory (limit 4g)`, and keeps its exit code. The message is best effort: it is missed now and then, a job that succeeds all the same says nothing, and neither does `put`.
+- **CPUs** only slow a job, and at the **process** limit starting another process fails. Neither stops the job.
+- **Time:** the job is killed, with exit status 124. For `put`, `max_seconds` does not limit the wait for another call of the session or the pull of a newer image.
+
+**Builds** have no limit of their own, only one cap that all builds share, and only once you set `build_memory` or `build_cpus`. It does not cover `exec` or `docker run` containers, and it has no process limit.
+
+- It also covers the Docker daemons, with what they do for other jobs. Leave memory for them: when it runs out, any build can fail, and running jobs can be affected.
+- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if a cap you set has no effect.
+- The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again.
+- After you remove a build key, the next build sets "no limit" on `app.slice`. That hides a limit of your own on `app.slice` until the user manager restarts, for example at a reboot.
+- A failed build says `the build ran out of memory (limit 8g, shared by all builds)` when a process under the cap was killed for want of memory while it ran, which another build can have caused. This message is best effort too.
+
+`linux-run doctor` warns if the worker's Docker cannot limit memory, CPU or processes: jobs may then run without these limits or be refused.
+
 ## Sessions
 
 Work happens in a session: `begin` makes one with its own work folder, `end` removes the folder, the session's containers and the images it built or pulled. An hourly clean-up removes containers older than 12 hours, sessions not used for that long, and images built by sessions that are gone.
@@ -416,7 +457,9 @@ Environment=CACHE_MAX=20GB MIN_FREE_MB=20480
 
 **One Docker build or run at a time.** While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit status 124 when it runs out; `put` waits at most 2 minutes). Two calls are exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work. Several `exec` and `put` calls can run side by side. `docker ps`, `docker images` and `docker logs` never wait, so you can read the logs of a run that is still going; they may show a run or build half done. Other sessions are not held up.
 
-**Limits.** `exec` and `docker run` get at most 4 GB of memory, 4 CPUs (fewer if the worker has fewer) and 512 processes, and cannot gain new privileges. `docker run` may ask for less memory or CPU, not more. It keeps Docker's default capabilities; `exec` has none. `docker build` has no memory or CPU limit.
+**Limits.** `exec` and `docker run` cannot gain new privileges, and get the memory, CPU and process [limits](#resource-limits) of the worker. `docker run` keeps Docker's default capabilities; `exec` has none.
+
+**Containers.** A job's container is removed when its call ends. If a call ends abnormally, a stopped container can stay until the session's next `docker run` or `docker build`, `end` or the hourly clean-up. A session that only uses `exec` keeps it until `end` or the clean-up.
 
 **What a session sees.** `docker ps` and `docker images` list only the session's own containers and the images it built, and `docker logs` reads only its own containers. A session cannot run an image that another live session built, or build over its name. What an ended session left under a name is never run.
 

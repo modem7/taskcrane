@@ -18,11 +18,15 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#"
     -e "s#^RELEASE_FILE=.*#RELEASE_FILE=$tmp/installed-release#"
     -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#"
+    -e "s#^LIMITS_FILE=.*#LIMITS_FILE=$tmp/etc/limits#"
+    -e "s#^BUILD_CAP_FILE=.*#BUILD_CAP_FILE=$tmp/build-cap#"
+    -e "s#^BUILD_CGROUP=.*#BUILD_CGROUP=$tmp/cgroup#"
     -e "s#^KB_PER_GB=.*#KB_PER_GB=100#"
     -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
-    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#")
+    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#"
+    -e "s#^OOM_SECONDS=.*#OOM_SECONDS=2#")
 sed "${stubbed[@]}" "$src" >"$shell"
 sed "${stubbed[@]}" "${src%-shell}-reap" >"$reap"
 printf 'ubuntu:24.04\nghcr.io/example/job:v1\n' >"$tmp/images"
@@ -39,7 +43,7 @@ ln -s b/c/d "$tmp/work/$id/a"
 # after it, with its session label in it; running containers are in "running".
 # With HOLD=x a run or build (or the command in HOLD_ON) says started.x and goes
 # on once release.x is there. The command in HANG never answers.
-mkdir "$tmp/img" "$tmp/ctr"
+mkdir "$tmp/img" "$tmp/ctr" "$tmp/cgroup"
 : >"$tmp/running"
 : >"$tmp/labelled"
 : >"$tmp/all"
@@ -70,8 +74,15 @@ case "$1 ${2:-}" in
         label=$(cat "$HOME/ctr/${*: -1}") || exit 1
         echo "cid-${*: -1} $label"
         exit 0 ;;
+    "inspect -f")
+        [[ $* != *OOMKilled* ]] || echo "${OOM:-false}"
+        [ -z "${INSPECT_FAILS:-}" ] || exit 1
+        exit 0 ;;
 esac
 case "$1" in
+    info)
+        echo "${INFO-29.0.0|systemd|true|true|true}"
+        exit "${INFO_FAILS:-0}" ;;
     ps) cat "$HOME/running" ;;
     logs) echo RAN ;;
     rmi)
@@ -98,10 +109,16 @@ case "$1" in
         [ -z "${TAG_FAILS:-}" ] || exit 1
         cp "$HOME/img/$3" "$HOME/img/$4" ;;
     run|build)
+        # The container's ID in the --cidfile, which must not be there yet.
+        if [[ "$*" =~ --cidfile\ ([^ ]+) ]]; then
+            [ ! -e "${BASH_REMATCH[1]}" ] || { echo "container ID file found" >&2; exit 125; }
+            printf %s "${CID-$(printf 'c%.0s' {1..64})}" >"${BASH_REMATCH[1]}"
+        fi
         # A build leaves an image, labelled as asked unless BUILT_LABEL says
         # otherwise, and its ID in the --iidfile.
         if [ "$1" = build ]; then
-            [ -z "${BUILD_FAILS:-}" ] || exit 1
+            [ -z "${EVENTS:-}" ] || printf '%b' "$EVENTS" >"$HOME/cgroup/memory.events"
+            [ -z "${BUILD_FAILS:-}" ] || exit "$BUILD_FAILS"
             iid=${BUILT_ID-sha256:$(printf 'b%.0s' {1..64})}
             label=${3#*=}
             echo "${BUILT_LABEL-$label}" >"$HOME/img/$iid"
@@ -113,6 +130,28 @@ case "$1" in
         [ "$BUILDX_GIT_INFO$BUILDX_GIT_LABELS${DOCKER_BUILDKIT:-}" = falsefalse1 ] && echo RAN ;;
 esac
 STUB
+# Logs its arguments and what it needs to reach the user manager. Then the kernel has the
+# limits, after APPLY_LATE seconds, but none in a file that IGNORED names.
+cat >"$tmp/bin/systemctl" <<'STUB'
+#!/bin/bash
+echo "systemctl $*" >>"$HOME/calls"
+echo "$XDG_RUNTIME_DIR $DBUS_SESSION_BUS_ADDRESS" >"$HOME/manager"
+[ -z "${SYSTEMCTL_HANGS:-}" ] || exec sleep 60
+[ -z "${SYSTEMCTL_FAILS:-}" ] || exit "$SYSTEMCTL_FAILS"
+apply() {
+    sleep "${APPLY_LATE:-0}"
+    for a in "$@"; do
+        case "$a" in
+            MemoryMax=*) file=memory.max value=${a#*=} ;;
+            CPUQuota=*) file=cpu.max value="${a#*=} 100000" ;;
+            *) continue ;;
+        esac
+        [[ $value != infinity && $value != ' '* ]] || value=max
+        [ "$file" = "${IGNORED:-}" ] || echo "$value" >"$HOME/cgroup/$file"
+    done
+}
+if [ -n "${APPLY_LATE:-}" ]; then apply "$@" >/dev/null 2>&1 & else apply "$@"; fi
+STUB
 printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
 # Stands in for the shell that sends the probe. The send fails with the text in
 # the probe file; empty: it works.
@@ -120,7 +159,7 @@ printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
 printf '#!/bin/sh\n[ -s "$3" ] || exit 0\ncat "$3" >&2\nexit 1\n' >"$tmp/probe-shell"
 # A "bash" that a job or a stray install might put first on PATH: not used.
 printf '#!/bin/sh\necho "Operation not permitted" >&2\nexit 1\n' >"$tmp/bin/bash"
-chmod +x "$tmp/bin/docker" "$tmp/bin/nproc" "$tmp/bin/bash" "$tmp/probe-shell"
+chmod +x "$tmp/bin/docker" "$tmp/bin/systemctl" "$tmp/bin/nproc" "$tmp/bin/bash" "$tmp/probe-shell"
 
 # What the probe meets: rules loaded (blocked) or anything else (down).
 loaded() { echo 'bash: line 1: echo: write error: Operation not permitted' >"$tmp/probe"; }
@@ -353,6 +392,30 @@ every_verb runs
 reports blocked
 # The release is reported only from a file that holds one.
 [[ $out != *release=* ]] || fail "status: a release without a release file: $out"
+# Whether docker can keep a job to its limits. A docker that is down, or answers with
+# an error (its command can then still succeed, with empty values), says nothing.
+says_docker() { # INFO LINE...: status has exactly these lines on docker and limits
+    INFO=$1 run_verb status
+    [[ $rc -eq 0 && $(grep -E '^(docker|limits)=' <<<"$out") == "$(printf '%s\n' "${@:2}")" ]] ||
+        fail "status with '$1' (rc $rc), wanted ${*:2}: $out"
+}
+says_docker '29.0.0|systemd|true|true|true' docker=ok limits=ok
+says_docker '29.0.0|cgroupfs|true|true|true' docker=ok limits=ok
+says_docker '29.0.0|none|false|false|false' docker=ok limits=off
+says_docker '29.0.0|none|true|true|true' docker=ok limits=off
+says_docker '29.0.0|systemd|false|true|true' docker=ok limits=off
+says_docker '29.0.0|systemd|true|false|true' docker=ok limits=off
+says_docker '29.0.0|systemd|true|true|false' docker=ok limits=off
+says_docker '||false|false|false' docker=down
+# A docker without one of the fields prints what comes before it, and fails.
+for info in '29.0.0|' '29.0.0|systemd|' '29.0.0|systemd|true|true|'; do
+    INFO_FAILS=1 says_docker "$info" docker=ok
+done
+INFO_FAILS=1 says_docker '' docker=down
+says_docker '' docker=down
+begun=$SECONDS
+HANG=info says_docker '' docker=down
+[ $((SECONDS - begun)) -lt 5 ] || fail "status waited $((SECONDS - begun))s for docker"
 echo 1.20.3 >"$tmp/installed-release"
 reports blocked
 [[ $'\n'$out$'\n' == *$'\nrelease=1.20.3\n'* ]] || fail "status: wanted release=1.20.3: $out"
@@ -587,7 +650,7 @@ check allow run pulled
 # What runs is the image that was checked, by its ID, whatever becomes of the name.
 : >"$tmp/calls"
 runs "docker $id 30" run --rm mine sh -c 'echo x'
-grep -q '^run .* --pull never --rm id-of-mine sh -c echo x$' "$tmp/calls" || fail "run did not use the ID"
+grep -q '^run .* --pull never id-of-mine sh -c echo x$' "$tmp/calls" || fail "run did not use the ID"
 runs "docker $id 30" run -it -- mine a
 grep -q '^run .* --pull never -it -- id-of-mine a$' "$tmp/calls" || fail "run -- did not use the ID"
 runs "put $id mine"
@@ -658,7 +721,7 @@ check allow run new
 
 : >"$tmp/calls"
 runs "docker $id 30" run --rm img
-called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never --rm id-of-img"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never id-of-img"
 for value in 4g 4G 4gb 4GiB 4096m 1.5g 512m 4294967296 .5g; do
     check allow run --memory "$value" img
     check allow run "-m$value" img
@@ -675,12 +738,450 @@ for value in 64 4.01 0 0.0 -1 1e9 x ''; do
     check deny run --cpus "$value" img
     check deny run "--cpus=$value" img
 done
+# --cpus has a floor of 0.01: less is raised to that. The rest passes as it is.
+floor() { # WANT ARGS...: docker gets WANT for the client's ARGS
+    : >"$tmp/calls"
+    runs "docker $id 30" run "${@:2}" img
+    called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never $1 id-of-img"
+}
+for value in 0.000001 0.009 .001; do
+    floor "--cpus 0.01" --cpus "$value"
+    floor "--cpus 0.01" "--cpus=$value"
+done
+for value in 0.01 1.5; do
+    floor "--cpus $value" --cpus "$value"
+    floor "--cpus=$value" "--cpus=$value"
+done
+floor "--cpus 2 --cpus 0.01" --cpus 2 --cpus 0.001 --rm
+# No other option for CPU time.
+for name in --cpu-quota --cpu-period --cpu-shares --cpu-rt-runtime --cpuset-cpus -c; do
+    check deny run "$name" 1000 img
+    check deny run "$name=1000" img
+done
 check allow run img --memory 8g --cpus 64
 printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
 : >"$tmp/calls"
 check allow run --cpus 2 img
-called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
 check deny run --cpus 3 img
+
+# --- The owner's limits file --------------------------------------------------
+
+mkdir "$tmp/etc"
+limits_file=$tmp/etc/limits
+limits() { printf '%s\n' "$@" >"$limits_file"; }
+# Every job verb gets these limits. For put they come after --cap-drop.
+gives() { # MEMORY CPUS PIDS
+    local want="--security-opt no-new-privileges --memory $1 --cpus $2 --pids-limit $3" verb
+    for verb in put exec run; do
+        : >"$tmp/calls"
+        case "$verb" in
+            run) runs "docker $id 30" run img ;;
+            *) runs "$verb $id img" ;;
+        esac
+        grep -q -- "^run .*$want " "$tmp/calls" ||
+            fail "$verb: wanted $want with \"$(cat "$limits_file" 2>/dev/null)\": $(grep '^run' "$tmp/calls")"
+    done
+}
+# A file that is not valid stops the jobs, and nothing else.
+bad_limits() { # TEXT
+    local verb
+    : >"$tmp/calls"
+    says "taskcrane-shell: $1" "put $id img"
+    says "taskcrane-shell: $1" "exec $id img"
+    says "taskcrane-shell: $1" "docker $id 30" run img
+    says "taskcrane-shell: $1" "docker $id 30" build .
+    [ ! -s "$tmp/calls" ] || fail "a job with bad limits used docker: $(cat "$tmp/calls")"
+    for verb in ps images; do
+        run_verb "docker $id 30" "$verb"
+        [ "$rc" -eq 0 ] || fail "$verb with bad limits (rc $rc): $out"
+    done
+    runs "docker $id 30" logs mine
+}
+bad_line() { # LINE
+    limits "$1"
+    bad_limits "bad line in $limits_file: $1"
+}
+
+# nproc says 2, then 8.
+gives 4g 2 512
+printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
+gives 4g 4 512
+: >"$limits_file"
+gives 4g 4 512
+limits '# memory=1g' '' '#cpus=1' '   '
+gives 4g 4 512
+limits memory=1536m
+gives 1536m 4 512
+limits memory=6m
+gives 6m 4 512
+limits memory=16GiB
+gives 16GiB 4 512
+limits cpus=1.5
+gives 4g 1.5 512
+limits cpus=0.01
+gives 4g 0.01 512
+limits cpus=6
+gives 4g 6 512
+limits cpus=64
+gives 4g 8 512
+limits cpus=8.5
+gives 4g 8 512
+limits pids=9999999
+gives 4g 4 9999999
+# As an editor on Windows leaves it, with spaces at the end, without the last newline.
+printf 'memory=1g\r\n\r\n# x\r\ncpus=2 \t\r\npids=99' >"$limits_file"
+gives 1g 2 99
+printf 'pids=99\r' >"$limits_file"
+gives 4g 4 99
+printf 'pids=99\nmemory=9x' >"$limits_file"
+bad_limits "bad line in $limits_file: memory=9x"
+
+for line in memory memory= =1g =  'memory =1g' 'memory= 1g' ' memory=1g' ' # x' Memory=1g swap=1g \
+    build_memory= build_memory=0 build_memory=511m build_memory=536870911 build_memory=8192p build_memory=x \
+    build_memory=infinity build_cpus= build_cpus=0 build_cpus=0.009 build_cpus=-1 build_cpus=x build_cpus=50% \
+    memory=5m memory=5.9m memory=6291455 memory=0 memory=-1 memory=1e9 memory=x memory=8192p 'memory=1g # x' \
+    cpus=0 cpus=0.0 cpus=0.000009 cpus=0.009 cpus=. cpus=-1 cpus=1e1 cpus=x cpus=1,5 'cpus=1 --privileged' \
+    pids=0 pids=-1 pids=1.5 pids=012 pids=10000000 \
+    max_seconds=0 max_seconds=-1 max_seconds=1.5 max_seconds=060 max_seconds=1000000 max_seconds=5m '*' "\$(touch x)"; do
+    bad_line "$line"
+done
+limits pids=5 memory=1g pids=6
+bad_limits "bad line in $limits_file: pids=6"
+limits pids=5 pids=5
+bad_limits "bad line in $limits_file: pids=5"
+run_verb "status"
+[[ $rc -eq 0 && $out == *version=8* ]] || fail "status with bad limits (rc $rc): $out"
+run_verb begin
+[ "$rc" -eq 0 ] || fail "begin with bad limits (rc $rc): $out"
+new=$out
+HOME=$tmp SSH_ORIGINAL_COMMAND="get $new" bash "$shell" </dev/null 2>&1 | tar -t >/dev/null ||
+    fail "get with bad limits"
+run_verb "end $new"
+[ "$rc" -eq 0 ] || fail "end with bad limits (rc $rc): $out"
+run_verb "cache-clear all"
+[ "$rc" -eq 0 ] || fail "cache-clear with bad limits (rc $rc): $out"
+
+# There, but not to be read: never the defaults.
+limits memory=1g
+chmod 000 "$limits_file"
+# Root can read it all the same, unless it has no capabilities.
+[ -r "$limits_file" ] || bad_limits "cannot read $limits_file"
+chmod 644 "$limits_file"
+chmod 000 "$tmp/etc"
+[ -x "$tmp/etc" ] || bad_limits "cannot read $limits_file"
+chmod 755 "$tmp/etc"
+rm "$limits_file"
+mkdir "$limits_file"
+bad_limits "cannot read $limits_file"
+rmdir "$limits_file"
+ln -s missing "$limits_file"
+bad_limits "cannot read $limits_file"
+rm "$limits_file"
+# A link to a file is as good as the file.
+echo pids=7 >"$tmp/etc/real"
+ln -s real "$limits_file"
+gives 4g 4 7
+rm "$limits_file"
+
+# A client may ask for less than the owner's value, not for more.
+limits memory=1g cpus=1.5
+for value in 1g 1024m 512m; do check allow run --memory "$value" img; done
+for value in 1.1g 1025m 1073741825 4g; do check deny run --memory "$value" img; done
+says 'at most 1g' "docker $id 30" run --memory 2g img
+for value in 1.5 1; do check allow run --cpus "$value" img; done
+says 'at most 1.5' "docker $id 30" run --cpus 1.6 img
+limits memory=8g cpus=64
+check allow run --memory 8g --cpus 8 img
+says 'at most 8g' "docker $id 30" run --memory 8193m img
+says 'at most 8' "docker $id 30" run --cpus 9 img
+
+# max_seconds only lowers, for each of the verbs that have a limit.
+limits max_seconds=5
+start m1 "exec $id img 30"
+start m2 "exec $id img"
+start m3 "put $id img"
+for name in m1 m2 m3; do appears "$tmp/started.$name"; done
+sleep 6
+for name in m1 m2 m3; do
+    [ -e "$tmp/rc.$name" ] || sleep 3
+    finish "$name"
+    [[ $rc -eq 124 && $out == *'exceeded 5s'* && $out != *RAN* ]] || fail "$name: not stopped by max_seconds (rc $rc): $out"
+done
+start m4 "docker $id 7200" run img
+appears "$tmp/started.m4"
+sleep 7
+finish m4
+[[ $rc -eq 124 && $out == *'exceeded 5s'* && $out != *RAN* ]] || fail "m4: not stopped by max_seconds (rc $rc): $out"
+# What docker's timeout gets says how long a call may take.
+cat >"$tmp/bin/timeout" <<'STUB'
+#!/bin/bash
+[[ $* != *' docker run '* ]] || echo "$3" >"$HOME/timeout"
+exec /usr/bin/timeout "$@"
+STUB
+chmod +x "$tmp/bin/timeout"
+allows() { # MAX SECONDS VERB-LINE [ARGS...]: with max_seconds=MAX it gets SECONDS
+    local got
+    limits "max_seconds=$1"
+    [ -n "$1" ] || rm "$limits_file"
+    runs "${@:3}"
+    got=$(cat "$tmp/timeout")
+    # Up to 2 s go to what comes before.
+    [[ $got -le $2 && $got -ge $(($2 - 2)) ]] || fail "max_seconds=$1: $3 got ${got}s, want $2"
+}
+for max in '' 7200 999999; do
+    allows "$max" 600 "exec $id img"
+    allows "$max" 7200 "exec $id img 9999"
+    allows "$max" 7200 "put $id img"
+    allows "$max" 7200 "docker $id 7200" run img
+done
+allows 300 300 "exec $id img"
+allows 300 60 "exec $id img 60"
+allows 1000 600 "exec $id img"
+allows 1000 1000 "exec $id img 7200"
+allows 300 300 "put $id img"
+allows 300 300 "docker $id" run img
+rm "$tmp/bin/timeout" "$limits_file"
+printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
+
+# --- Out of memory ------------------------------------------------------------
+
+# Containers run without --rm, so that docker can be asked why one ended; put, which
+# does not ask, keeps it. Each is then removed with its anonymous volumes.
+cid=$(printf 'c%.0s' {1..64})
+# Where the first such call is, from the job itself on.
+at() { sed -n '/^\(run\|build\) /,$p' "$tmp/calls" | grep -n -- "$1" | head -n 1 | cut -d: -f1 || true; }
+# The container is asked about first and removed after that, and no file is left.
+oom_said() { # STATUS LIMIT VERB-LINE [ARGS...]
+    local asked removed
+    : >"$tmp/calls"
+    JOB_FAILS=$1 OOM=true run_verb "${@:3}"
+    [[ $rc -eq $1 && $out == "taskcrane-shell: the job ran out of memory (limit $2)" ]] ||
+        fail "$3 ${*:4}: wanted status $1 and the limit $2 (rc $rc): $out"
+    asked=$(at '^inspect -f {{.State.OOMKilled}} ') removed=$(at "$removal")
+    [[ -n $asked && -n $removed && $asked -lt $removed ]] || fail "$3: wrong order: $(cat "$tmp/calls")"
+    [ ! -e "$tmp/work/$id.cid" ] || fail "$3 left its container ID file"
+}
+not_said() { # STATUS VERB-LINE [ARGS...]
+    : >"$tmp/calls"
+    run_verb "${@:2}"
+    [[ $rc -eq $1 && $out != *memory* ]] || fail "$2 ${*:3}: wanted status $1 and no word on memory (rc $rc): $out"
+    [ -n "$(at "$removal")" ] || fail "$2 left its container: $(cat "$tmp/calls")"
+}
+asks_not() { [ -z "$(at '^inspect')" ] || fail "asked about a job that $1: $(cat "$tmp/calls")"; }
+echo "$cid" >"$tmp/running" # what docker run's clean-up finds
+for line in "exec $id img" "docker $id 30"; do
+    words=() removal='^rm -f -v tc-'
+    [[ $line == exec* ]] || { words=(run img) removal="^rm -f -v $cid"; }
+    oom_said 137 4g "$line" "${words[@]}"
+    oom_said 1 4g "$line" "${words[@]}"
+    JOB_FAILS=137 not_said 137 "$line" "${words[@]}"
+    JOB_FAILS=3 OOM=true INSPECT_FAILS=1 not_said 3 "$line" "${words[@]}"
+    JOB_FAILS=3 OOM='<no value>' not_said 3 "$line" "${words[@]}"
+    begun=$SECONDS
+    JOB_FAILS=3 OOM=true HANG='inspect -f' not_said 3 "$line" "${words[@]}"
+    [ $((SECONDS - begun)) -lt 5 ] || fail "$line: a slow answer held it up for $((SECONDS - begun))s"
+    OOM=true not_said 0 "$line" "${words[@]}"
+    asks_not "went well"
+    # The limit in time comes first. Its call has the shortest one, 1 s.
+    HOLD=slow OOM=true not_said 124 "${line/%30/1}$([[ $line != exec* ]] || echo ' 1')" "${words[@]}"
+    [[ $out == *'exceeded 1s'* ]] || fail "$line: does not say that time ran out: $out"
+    asks_not "ran out of time"
+    # Nobody listens any more (ssh is gone): the message fails, the removal does not.
+    : >"$tmp/calls"
+    { printf '%s\0' "${words[@]}" | JOB_FAILS=137 OOM=true HOME=$tmp \
+        SSH_ORIGINAL_COMMAND=$line bash "$shell" 2>&1; } | : || true
+    [[ -n $(at '^inspect') && -n $(at "$removal") ]] || fail "$line: left its container when ssh went: $(cat "$tmp/calls")"
+done
+grep -q "^inspect .* $cid\$" "$tmp/calls" || fail "run did not ask about its own container"
+# The limit is the one the container had: the owner's, or less if the client asked for it.
+limits memory=1g
+removal='^rm -f -v tc-' oom_said 137 1g "exec $id img"
+removal="^rm -f -v $cid"
+oom_said 137 1g "docker $id 30" run img
+oom_said 137 512m "docker $id 30" run -m 1g --memory=512m img
+rm "$limits_file"
+# A file of a call that was killed is in nobody's way. An ID that is none is not used.
+echo old >"$tmp/work/$id.cid"
+oom_said 137 4g "docker $id 30" run img
+for bad in '' x "$cid$cid" "--help"; do
+    CID=$bad JOB_FAILS=137 OOM=true not_said 137 "docker $id 30" run img
+    asks_not "has no ID"
+done
+# --rm is only left out: what follows it still counts, and other forms stay refused.
+: >"$tmp/calls"
+runs "docker $id 30" run -d --rm --name n -e --rm img --rm
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never -d --name n -e --rm id-of-img --rm"
+[ -n "$(at "$removal")" ] || fail "run -d left its container"
+for bad in --rm=true --rm=false; do check deny run "$bad" img; done
+: >"$tmp/calls"
+runs "exec $id img"
+if grep '^run .*--rm' "$tmp/calls"; then fail "exec still has --rm"; fi
+: >"$tmp/calls"
+JOB_FAILS=137 OOM=true removal='^rm -f -v tc-' not_said 137 "put $id img"
+grep -q '^run --rm -i ' "$tmp/calls" || fail "put lost its --rm: $(cat "$tmp/calls")"
+: >"$tmp/running"
+: >"$tmp/calls"
+JOB_FAILS=137 OOM=true run_verb "docker $id 30" build .
+[[ $rc -eq 137 && $out != *memory* ]] || fail "a failed build (rc $rc): $out"
+asks_not "is a build"
+# What an abnormal end left goes before the next run, or its --name would still be taken.
+echo "$cid" >"$tmp/running"
+: >"$tmp/calls"
+runs "docker $id 30" run --name n img
+sed '/^run /,$d' "$tmp/calls" | grep -qxF "rm -f -v $cid" ||
+    fail "run started beside a leftover container: $(cat "$tmp/calls")"
+: >"$tmp/running"
+# With a dependency cache: asked before the clean-up of the cache removes the container.
+echo 0123456789abcdef0123456789abcdef >"$tmp/work/$id.cache"
+removal='^rm -f -v tc-' oom_said 137 4g "exec $id img"
+[ "$(grep -c '^rm -f -v tc-' "$tmp/calls")" -eq 2 ] || fail "wrong removals with a cache: $(cat "$tmp/calls")"
+rm "$tmp/work/$id.cache"
+rm -r "$tmp/cache"
+# end removes what a killed call left, with its volumes, and its file.
+mkdir "$tmp/work/eeeeeeeeeeeeeeee"
+: >"$tmp/work/eeeeeeeeeeeeeeee.cid"
+echo "$cid" >"$tmp/running"
+: >"$tmp/calls"
+run_verb "end eeeeeeeeeeeeeeee"
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+called "rm -f -v $cid"
+[ ! -e "$tmp/work/eeeeeeeeeeeeeeee.cid" ] || fail "end left the container ID file"
+: >"$tmp/running"
+
+# --- The cap for builds --------------------------------------------------------
+
+set_property="systemctl --user set-property --runtime app.slice"
+cap() { # ARGS...: a build sets exactly this and then runs; without ARGS nothing is set
+    : >"$tmp/calls"
+    runs "docker $id 30" build .
+    [ "$(grep '^systemctl ' "$tmp/calls")" = "${*:+$set_property $*}" ] ||
+        fail "build with \"$(cat "$limits_file" 2>/dev/null)\": wanted \"$*\": $(cat "$tmp/calls")"
+    [ "$(grep -E '^(systemctl|build) ' "$tmp/calls" | tail -n 1 | cut -d' ' -f1)" = build ] ||
+        fail "set the cap after the build: $(cat "$tmp/calls")"
+}
+# Nothing is asked of systemd while neither key was ever set.
+cap
+limits memory=1g cpus=1
+cap
+[ ! -s "$tmp/build-cap" ] || fail "noted a cap that was not set"
+limits build_memory=4g
+cap MemoryMax=4294967296 MemorySwapMax=0
+[ "$(cat "$tmp/manager")" = "/run/user/$(id -u) unix:path=/run/user/$(id -u)/bus" ] ||
+    fail "systemctl cannot reach the user manager: $(cat "$tmp/manager")"
+for pair in 512m=536870912 .5g=536870912 1.5GiB=1610612736 536870912b=536870912 1T=1099511627776; do
+    limits "build_memory=${pair%=*}"
+    cap "MemoryMax=${pair#*=}" MemorySwapMax=0
+done
+# A key that is gone is reset, once; the other one stays.
+limits build_memory=1g build_cpus=1.5
+cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=150%
+limits build_cpus=0.29
+cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=29%
+cap CPUQuota=29%
+limits build_memory=1g
+cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=
+rm "$limits_file"
+cap MemoryMax=infinity MemorySwapMax=infinity
+cap
+# Never more than the machine has, which is 2 here.
+limits build_cpus=64
+cap CPUQuota=200%
+limits build_cpus=0.01
+cap CPUQuota=1%
+# The other verbs do not touch it, nor does a build that is refused.
+: >"$tmp/calls"
+runs "docker $id 30" run img
+runs "exec $id img"
+runs "put $id img"
+check deny build /etc
+if grep '^systemctl' "$tmp/calls"; then fail "set the cap for builds without a build"; fi
+# Without the cap there is no build, and what may be half set is reset later.
+limits build_memory=1g
+: >"$tmp/calls"
+SYSTEMCTL_FAILS=1 says 'cannot set the limits for builds' "docker $id 30" build .
+begun=$SECONDS
+SYSTEMCTL_HANGS=1 says 'cannot set the limits for builds' "docker $id 30" build .
+[ $((SECONDS - begun)) -lt 10 ] || fail "waited $((SECONDS - begun))s for systemctl"
+rm "$limits_file"
+SYSTEMCTL_FAILS=1 says 'cannot set the limits for builds' "docker $id 30" build .
+if grep '^build ' "$tmp/calls"; then fail "a build ran without its cap"; fi
+cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=
+cap
+# systemd also says yes when it cannot limit anything: the kernel has the last word.
+uncapped() { # KEY=VALUE FILE
+    limits "$1"
+    for now in 'max 100000' ''; do
+        rm -f "$tmp/cgroup/$2"
+        [ -z "$now" ] || echo "$now" >"$tmp/cgroup/$2"
+        : >"$tmp/calls"
+        begun=$SECONDS
+        IGNORED=$2 says 'cannot set the limits for builds' "docker $id 30" build .
+        [ $((SECONDS - begun)) -lt 6 ] || fail "$1: waited $((SECONDS - begun))s for the cap"
+        if grep '^build ' "$tmp/calls"; then fail "a build ran with $1 and \"$now\" in $2"; fi
+    done
+}
+uncapped build_memory=1g memory.max
+uncapped build_cpus=1 cpu.max
+# It may take a moment.
+limits build_memory=1g build_cpus=1
+echo max >"$tmp/cgroup/memory.max"
+echo 'max 100000' >"$tmp/cgroup/cpu.max"
+APPLY_LATE=0.7 cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=100%
+rm "$limits_file"
+cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=
+# A build that waited for another one to set the cap goes by the file as it is then,
+# so it does not undo a limit that is newer than its own look at the file.
+limits build_memory=1g
+cap MemoryMax=1073741824 MemorySwapMax=0
+rm "$limits_file"
+: >"$tmp/calls"
+flock -x "$tmp/build-cap" sleep 4 &
+holder=$!
+sleep 1
+start cap1 "docker $id 30" build .
+sleep 1.5
+if grep '^systemctl' "$tmp/calls"; then fail "did not wait for the other build's cap"; fi
+limits build_memory=2g
+wait "$holder"
+finish cap1
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "cap1 did not run after the wait (rc $rc): $out"
+called "$set_property MemoryMax=2147483648 MemorySwapMax=0"
+if grep infinity "$tmp/calls"; then fail "a build undid a newer cap"; fi
+# Builds of two sessions run side by side: the wait is only for the setting.
+mkdir -p "$tmp/work/$other"
+: >"$tmp/work/$other/Dockerfile"
+start cap2 "docker $id 30" build .
+appears "$tmp/started.cap2"
+begun=$SECONDS
+runs "docker $other 30" build .
+[ $((SECONDS - begun)) -lt 4 ] || fail "a build waited for another session's"
+finish cap2
+run_verb "end $other"
+
+# A failed build says so when the count of killed processes rose meanwhile.
+counted() { printf 'low 0\nhigh 0\nmax 9\noom 7\noom_kill %s\noom_group_kill 0\n' "$1"; }
+limits build_memory=1.5g
+counted 2 >"$tmp/cgroup/memory.events"
+EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id 30" build .
+[[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)" ]] ||
+    fail "a build out of memory (rc $rc): $out"
+silent() { # STATUS: the build ends with it and no word on memory
+    run_verb "docker $id 30" build .
+    [[ $rc -eq $1 && $out != *memory* ]] || fail "wanted status $1 and no word on memory (rc $rc): $out"
+}
+counted 3 >"$tmp/cgroup/memory.events"
+EVENTS=$(counted 3) BUILD_FAILS=1 silent 1
+EVENTS=$(counted 4) silent 0
+EVENTS=$(counted x) BUILD_FAILS=1 silent 1
+EVENTS=$(counted 5) BUILD_FAILS=1 silent 1 # not known what it was before
+rm "$tmp/cgroup/memory.events"
+BUILD_FAILS=1 silent 1
+limits build_cpus=1
+counted 3 >"$tmp/cgroup/memory.events"
+EVENTS=$(counted 4) BUILD_FAILS=1 silent 1
+rm "$limits_file" "$tmp/cgroup/memory.events"
+cap CPUQuota=
 
 # --- The session lock ---------------------------------------------------------
 
@@ -908,7 +1409,7 @@ finish d7
 : >"$tmp/calls"
 HOLD=p3 shell=$tmp/shell2 run_verb "put $id img"
 [[ $rc -eq 124 && $out == *'put exceeded 2s'* && $out != *RAN* ]] || fail "put: not stopped (rc $rc): $out"
-grep -q '^rm -f tc-' "$tmp/calls" || fail "put left its container"
+grep -q '^rm -f -v tc-' "$tmp/calls" || fail "put left its container"
 
 # --- What a job left is hard to remove ----------------------------------------
 
@@ -1002,10 +1503,11 @@ old "$tmp/work/$id.lock" "$tmp/work/$id.images"
 : >"$tmp/work/$dead.lock"
 : >"$tmp/work/$dead.images"
 : >"$tmp/work/$dead.iid"
+: >"$tmp/work/$dead.cid"
 KIT_FAILS=1 reap
 # Renamed first, as in end, so that no call starts in what is left.
 kept "$a.ending" "$c.ending"
-gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid"
+gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid" "$dead.cid"
 kept "$id" "$id.lock" "$id.images" "$other.ending" "$other.images"
 [[ $out == *"cannot remove $tmp/work/$a.ending"* ]] || fail "the reaper does not say what it left: $out"
 for owner in "$id" "$a" "$dead" "$other"; do echo "$owner" >"$tmp/img/sha256:$owner"; done

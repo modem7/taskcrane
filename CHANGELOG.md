@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+The worker changes need a worker upgraded with `install.sh --upgrade`.
+
+### Added
+
+- The worker's owner can set the memory, CPUs, processes and longest time of a job in `/etc/taskcrane/limits`. The installer writes the file with every line commented out, and `--upgrade` keeps it.
+- `build_memory` and `build_cpus` in that file set one cap for all builds together. It is off until set, and it also covers the Docker daemons.
+- A failed `exec`, `docker run` or capped build that ran out of memory says so. The message is best effort.
+- `status` reports `limits=ok` or `limits=off`, and `linux-run doctor` warns when the worker's Docker cannot apply limits.
+
+### Changed
+
+- `put` containers have the memory, CPU and process limits of `exec`.
+- A `docker run --cpus` below 0.01 is raised to 0.01.
+- `exec` and `docker run` containers are removed by the worker after the call instead of with `--rm`. If a call ends abnormally, a stopped container can stay until the session's next `docker run` or `build`, `end` or the clean-up.
+
+### Fixed
+
+- The worker removes a container's anonymous volumes, such as for an image's `VOLUME`, with the container. Volumes that v0.7.0 or earlier left are not removed.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added

@@ -102,7 +102,7 @@ wants "another apt error" 100 "broken sources.list"
 
 # --- Files --------------------------------------------------------------------
 
-files='install() { echo "$*" >>"$tmp/installed"; }; src=/src IMAGE_LIST=$tmp/images STATE=$tmp; install_files; cat "$tmp/images"'
+files='install() { echo "$*" >>"$tmp/installed"; }; src=/src IMAGE_LIST=$tmp/images LIMITS_FILE=$tmp/limits STATE=$tmp; install_files; cat "$tmp/images"'
 image=$(sed -n 's/^JOB_IMAGE=//p' "$root/install.sh")
 step "$files"
 wants "a new image list" 0 "$image"
@@ -125,7 +125,7 @@ wants "an older image list" 0 "warning: $tmp/images"
 # limit ARGS...: parses them, then writes the files as install and --upgrade do.
 limit() {
     step "CACHE_MAX_FILE=\$tmp/cache-max; read_keys() { :; }; parse_args $*
-        install() { :; }; src=/src IMAGE_LIST=\$tmp/limit-images STATE=\$tmp; install_files"
+        install() { :; }; src=/src IMAGE_LIST=\$tmp/limit-images LIMITS_FILE=\$tmp/limits STATE=\$tmp; install_files"
 }
 # What the worker's own scripts make of the file.
 reads() { # NAME WANT
@@ -160,6 +160,38 @@ export cache_max_gb=7
 limit --upgrade
 unset cache_max_gb
 [ ! -e "$tmp/cache-max" ] || fail "took the limit from the environment"
+
+# --- The limits of a job --------------------------------------------------------
+
+# What the worker's own script makes of the file: "MEMORY CPUS PIDS SECONDS", and
+# after that what is set of BUILD_MEMORY and BUILD_CPUS.
+job_limits() {
+    LIMITS_FILE=$tmp/limits bash -c "nproc() { echo 8; }; die() { echo \"\$*\"; exit 2; }
+        $(sed -n -e '/^MAX_SECONDS=/p' -e '/^size_within() {/,/^}/p' -e '/^enough_cpus() {/p' -e '/^read_limits() {/,/^}/p' "$root/worker/taskcrane-shell")
+        read_limits; echo \$memory \$cpus \$pids \$max_seconds \$build_memory \$build_cpus"
+}
+rm -f "$tmp/limits"
+(umask 077; limit --key x)
+[ "$(stat -c %a "$tmp/limits")" = 644 ] || fail "a new limits file: mode $(stat -c %a "$tmp/limits")"
+if grep -v '^#' "$tmp/limits"; then fail "a new limits file sets something"; fi
+[ "$(job_limits)" = "4g 4 512 7200" ] || fail "a new limits file: $(job_limits)"
+# The settings in it are the defaults, and for builds an example.
+sed -i -E 's/^#([a-z_]+=)/\1/' "$tmp/limits"
+[ "$(grep -c '^[a-z]' "$tmp/limits")" -eq 6 ] || fail "a new limits file: $(cat "$tmp/limits")"
+[ "$(grep -c 'Default: ' "$tmp/limits")" -eq 6 ] || fail "a new limits file does not say each default"
+grep -q '^# CPUs of one job, at least 0.01' "$tmp/limits" || fail "a new limits file does not say the least cpus"
+[ "$(job_limits)" = "4g 4 512 7200 8g 4" ] || fail "the settings in a new limits file: $(job_limits)"
+for args in "--key x" --upgrade; do
+    echo pids=9 >"$tmp/limits"
+    limit "$args"
+    wants "$args keeps the job limits" 0 ""
+    [ "$(cat "$tmp/limits")" = pids=9 ] || fail "$args: changed the job limits: $(cat "$tmp/limits")"
+done
+# Not written through a link that leads nowhere.
+ln -sf missing "$tmp/limits"
+limit --upgrade
+[ ! -e "$tmp/missing" ] || fail "wrote the job limits through a link"
+rm "$tmp/limits"
 
 # --- Upgrade: the job image ---------------------------------------------------
 
@@ -199,7 +231,7 @@ our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane
     /usr/local/bin/taskcrane-shell /usr/local/bin/taskcrane-reap
     /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer
     /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
-    /etc/taskcrane/images /etc/taskcrane/egress /run/taskcrane-install.running
+    /etc/taskcrane/images /etc/taskcrane/egress /etc/taskcrane/limits /run/taskcrane-install.running
     /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker
     /var/lib/systemd/linger/worker)
 installed() {

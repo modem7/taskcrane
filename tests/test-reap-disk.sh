@@ -17,7 +17,7 @@ sed -e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/job-images#" \
     -e "s#^KB_PER_GB=.*#KB_PER_GB=100#" "$src" >"$tmp/reap"
 echo open >"$tmp/egress"
 printf '%s\n' job:latest base:1 >"$tmp/job-images"
-mkdir "$tmp/bin" "$tmp/img"
+mkdir "$tmp/bin" "$tmp/img" "$tmp/ctr"
 # The stub logs its arguments. An image with a session label is a file in img,
 # with the label's value in it, and a line in "labelled". No job image is there.
 cat >"$tmp/bin/docker" <<'STUB'
@@ -27,6 +27,9 @@ case "$1 ${2:-}" in
     "images "*)
         [ -z "${LIST_FAILS:-}" ] || exit 1
         cat "$HOME/labelled" ;;
+    # A container is a file in ctr, with the time it was made in it.
+    "ps -aq") ls "$HOME/ctr" ;;
+    "inspect -f") exec cat "$HOME/ctr/${*: -1}" ;;
     "image inspect") exec cat "$HOME/img/${*: -1}" 2>/dev/null ;;
     "builder prune") [[ -z ${CAP_FAILS:-} || "$*" != *--max-used-space* ]] || exit 125 ;;
     "pull --quiet")
@@ -156,6 +159,23 @@ reap 50000
 for name in ended forged empty path; do called "rmi -f sha256:$name"; done
 not_called 'rmi -f sha256:live'
 : >"$tmp/labelled"
+
+# Jobs run without --rm: what a killed call left goes here, with its anonymous volumes.
+step="old containers"
+date -d '13 hours ago' >"$tmp/ctr/old"
+date -d '1 hour ago' >"$tmp/ctr/new"
+reap 50000
+called 'rm -f -v old'
+not_called 'rm -f -v new'
+step="containers of a session that is not used any more"
+rm "$tmp/ctr/old"
+mkdir "$tmp/work/$ended"
+touch -d '13 hours ago' "$tmp/work/$ended.used"
+: >"$tmp/work/$ended.cid"
+reap 50000
+called 'rm -f -v new'
+[ ! -e "$tmp/work/$ended.cid" ] || fail "left the container ID file"
+rm "$tmp/ctr/new"
 
 # In this copy a "GB" is 100 KB.
 step="dependency caches"
