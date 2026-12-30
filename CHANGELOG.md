@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - An opt-in dependency cache: a folder on the worker for each project, at `/cache` in `exec` and `run` jobs, with the cache variables of pip, uv and npm set, so that a repeat job does not download everything again. Turn it on with `--cache` on `begin` or `run`, `LINUX_RUN_CACHE`, or `cache = yes` in your own config file; a project file can only turn it off. It needs a worker upgraded to this release: an older one runs the job without it and warns.
 - `linux-run cache clear` empties this project's cache, and `cache clear --all` every one.
 - `install.sh --cache-max-gb N` sets the size over which a project's cache is emptied (5 GB by default). It is not a disk limit while a job runs.
+- CI installs the client and runs its tests on macOS. It has not been tried on a real Mac.
 
 ### Changed
 

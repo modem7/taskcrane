@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, windows-2025]
+        os: [ubuntu-26.04, windows-2025, macos-26]
         python: ['3.12', '3.15']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -70,6 +70,57 @@ jobs:
       - name: release notes
         if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-release-notes.sh
+
+  # The README's PC steps on macOS, as far as they go without a worker.
+  macos-install:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: key and SSH config
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -t ed25519 -f ~/.ssh/taskcrane -N ''
+          cat >>~/.ssh/config <<'EOT'
+
+          Host taskcrane
+              Port 1
+              HostName 127.0.0.1
+              User worker
+              IdentityFile ~/.ssh/taskcrane
+              IdentitiesOnly yes
+              StrictHostKeyChecking yes
+          EOT
+          echo "[127.0.0.1]:1 $(cut -d' ' -f1,2 ~/.ssh/taskcrane.pub)" >>~/.ssh/known_hosts
+      - name: install with uv
+        run: |
+          brew install uv
+          uv tool install "$GITHUB_WORKSPACE"
+          uv tool update-shell
+          zsh -c 'command -v linux-run && linux-run --help >/dev/null'
+          cd "$RUNNER_TEMP"
+          zsh -c 'linux-run install-skill'
+          cmp ~/.claude/skills/linux-run/SKILL.md "$GITHUB_WORKSPACE/client/SKILL.md"
+      - name: doctor reaches the SSH step
+        run: |
+          # There is no worker: doctor must accept the config and then fail to connect.
+          cd "$RUNNER_TEMP"
+          if LINUX_RUN_HOST=taskcrane zsh -c 'linux-run doctor' >doctor.txt 2>&1; then
+              cat doctor.txt; echo "doctor passed without a worker"; exit 1
+          fi
+          cat doctor.txt
+          grep -E '^ok +ssh config +worker@127\.0\.0\.1' doctor.txt
+          grep -E '^ok +host key' doctor.txt
+          grep -F 'the worker is not reachable' doctor.txt
+      - name: install with pipx
+        run: |
+          uv tool uninstall taskcrane
+          brew list pipx >/dev/null 2>&1 || brew install pipx
+          pipx install --python "$(brew --prefix)/bin/python3" "$GITHUB_WORKSPACE"
+          pipx ensurepath
+          zsh -ic 'command -v linux-run && linux-run --help >/dev/null'
 
   e2e:
     runs-on: ubuntu-26.04
