@@ -477,18 +477,18 @@ install_docker() {
         changed=1
     fi
 
-    # Docker's installer does nothing while there is a dockerd. Without one the
-    # step below runs it, also in a later run if this one stops here.
-    if [ "$mode" = upgrade ]; then
+    # Docker's own installer (binaries go to ~/bin). It does nothing while there is a
+    # dockerd, so an upgrade takes that away; a later run then goes on from here if this
+    # one stops. It writes the unit last, so without a unit an earlier run stopped half
+    # way: start over.
+    if [ "$mode" = upgrade ] || [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
         if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service; fi
         as_worker rm -f "$WORKER_HOME/bin/dockerd"
-    fi
-
-    # Docker's own installer (binaries go to ~/bin). It writes the unit last, so
-    # without a unit an earlier run stopped half way: start over.
-    if [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
-        as_worker rm -f "$WORKER_HOME/bin/dockerd"
+        # It starts Docker, and with the settings above: it reloads only for a unit that it
+        # wrote. No restart after that: the unit allows 3 starts in 60 seconds.
+        as_worker systemctl --user daemon-reload
         as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh'
+        changed=0
     fi
     as_worker systemctl --user daemon-reload
     if [ "$changed" -eq 1 ]; then as_worker systemctl --user restart docker.service; fi

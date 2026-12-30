@@ -331,7 +331,8 @@ for mode in install upgrade; do
     box "mode=$mode; $docker"
     wants "Docker, $mode" 0 "installing rootless Docker"
     if [ "$mode" = upgrade ]; then
-        in_order "Docker, upgrade" "stop docker.service" "bin/dockerd" "get.docker.com" "enable --now docker.service"
+        in_order "Docker, upgrade" "stop docker.service" "bin/dockerd" "daemon-reload" "get.docker.com" \
+            "enable --now docker.service"
     elif grep -E 'stop docker|bin/dockerd|get\.docker' "$tmp/calls"; then
         fail "Docker, install: replaced a Docker that is there"
     fi
@@ -341,6 +342,8 @@ done
 
 daemon=$R/home/worker/.config/docker/daemon.json
 pool='{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
+# Docker's installer starts Docker itself. Its unit allows 3 starts in 60 seconds, so a
+# restart on top of that made an upgrade soon after an install fail.
 restarts() { grep -c 'as_worker systemctl --user restart docker.service' "$tmp/calls" || true; }
 pool_run() { # MODE: over a worker whose other settings are up to date
     : >"$tmp/calls"
@@ -358,10 +361,15 @@ for mode in install upgrade; do
     # As an older version left it: everything but the pool.
     pool_run "$mode"
     [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode: $(cat "$daemon")"
-    [ "$(restarts)" -eq 1 ] || fail "pool, $mode: Docker was restarted $(restarts) times, not once"
+    if [ "$mode" = upgrade ]; then
+        [ "$(restarts)" -eq 0 ] || fail "pool, upgrade: restarted the Docker that its installer had just started"
+        in_order "pool, upgrade" "daemon.json" "stop docker.service" "get.docker.com"
+    else
+        [ "$(restarts)" -eq 1 ] || fail "pool, install: Docker was restarted $(restarts) times, not once"
+        in_order "pool, install" "daemon.json" "restart docker.service"
+    fi
     [[ $out != *warning* ]] || fail "pool, $mode: $out"
     [ "$(ls -A "${daemon%/*}")" = daemon.json ] || fail "pool, $mode: left $(ls -A "${daemon%/*}")"
-    in_order "pool, $mode" "daemon.json" "restart docker.service"
     # The next run finds it and stops no job for it.
     pool_run install
     [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode, again: $(cat "$daemon")"
@@ -383,6 +391,19 @@ for mode in install upgrade; do
     pool_run "$mode"
     [ ! -e "${daemon%/*}/missing" ] || fail "pool, $mode: wrote through a link"
     [[ $out == *"warning: $daemon"* ]] || fail "pool, $mode: no warning for a link: $out"
+done
+
+# A first install, and one that finds a unit but no dockerd: Docker's installer leaves a
+# running Docker as it is, so that has to stop before the new settings can count.
+for unit in no yes; do
+    installed
+    mkdir -p "$R/home/worker/.config/systemd/user"
+    [ "$unit" = no ] || : >"$R/home/worker/.config/systemd/user/docker.service"
+    pool_run install
+    in_order "Docker, unit: $unit" "taskcrane.conf" "daemon.json" "daemon-reload" "get.docker.com" \
+        "enable --now docker.service"
+    [ "$(restarts)" -eq 0 ] || fail "Docker, unit: $unit: restarted the Docker that its installer had just started"
+    [ "$unit" = no ] || in_order "Docker, no dockerd" "stop docker.service" "get.docker.com"
 done
 
 # --- Uninstall ----------------------------------------------------------------
