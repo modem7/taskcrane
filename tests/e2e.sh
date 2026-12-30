@@ -191,7 +191,7 @@ printf '#!/bin/sh\nexec ssh -F "%s" "$@"\n' "$tmp/ssh_config" >"$tmp/ssh"
 chmod +x "$tmp/ssh"
 
 export LINUX_RUN_SSH=$tmp/ssh LINUX_RUN_HOST=tc
-unset LINUX_RUN_BACKEND LINUX_RUN_IMAGE LINUX_RUN_TIMEOUT
+unset LINUX_RUN_BACKEND LINUX_RUN_IMAGE LINUX_RUN_TIMEOUT LINUX_RUN_CACHE
 client() { python3 "$root/client/linux_run.py" "$@"; }
 
 # What an owner adds, which an upgrade has to keep.
@@ -662,6 +662,67 @@ echo "$status"
 grep -xF 'work_dirs=0' <<<"$status" >/dev/null || die "work directory left after end"
 left=$(containers)
 [ -z "$left" ] || die "session containers left after end: $left"
+
+# --- The dependency cache -----------------------------------------------------
+
+# A pip project run twice with --cache: the second run takes its files from the
+# cache. The times are printed, not compared: they depend on the network.
+mkdir "$tmp/pip" "$tmp/other"
+echo numpy==2.3.5 >"$tmp/pip/requirements.txt"
+pip_run() { # LABEL: output in $tmp/pip.out
+    local start
+    start=$(date +%s%3N)
+    client --image "$image" run --cache --src "$tmp/pip" -- sh -c \
+        'python3 -m venv /tmp/venv && /tmp/venv/bin/pip install --only-binary :all: -r requirements.txt' \
+        >"$tmp/pip.out" 2>&1 || { cat "$tmp/pip.out" >&2; die "pip run $1 failed"; }
+    cat "$tmp/pip.out"
+    echo "e2e: pip run $1 took $(($(date +%s%3N) - start)) ms"
+}
+pip_run "with an empty cache"
+grep -F 'Downloading numpy-' "$tmp/pip.out" >/dev/null || die "the first pip run did not download"
+pip_run "with the cache"
+grep -F 'Using cached numpy-' "$tmp/pip.out" >/dev/null || die "the second pip run did not use the cache"
+if grep -F 'Downloading numpy-' "$tmp/pip.out" >/dev/null; then die "the second pip run downloaded again"; fi
+
+# Another project's key gives another cache.
+c=$(client begin --cache --src "$tmp/pip")
+client exec "$c" -- test -d /cache/pip || die "a session with the same key does not see the cache"
+o=$(client begin --cache --src "$tmp/other")
+got=$(client exec "$o" -- ls -A /cache)
+[ -z "$got" ] || die "a session with another key sees: $got"
+client end "$o"
+
+client cache clear --src "$tmp/pip"
+pip_run "after cache clear"
+grep -F 'Downloading numpy-' "$tmp/pip.out" >/dev/null || die "pip did not download after cache clear"
+if grep -F 'Using cached' "$tmp/pip.out" >/dev/null; then die "the cache is left after cache clear"; fi
+
+# The smallest limit that the installer takes. fallocate takes the blocks without
+# writing them, and they count like written ones.
+sudo "$root/install.sh" --key "$tmp/key.pub" --cache-max-gb 1
+status=$("$tmp/ssh" tc status)
+grep -xF 'cache_max_gb=1' <<<"$status" >/dev/null || die "status does not report the cache limit"
+cache=/home/worker/cache/$(sudo cat "/home/worker/work/$c.cache")
+over_cap() { # SCRIPT: the job leaves the cache over the limit, and it is emptied
+    sudo test -d "$cache" || die "no cache at $cache"
+    client exec "$c" -- sh -c "$1" 2>"$tmp/err" || { cat "$tmp/err" >&2; die "$1: the job failed"; }
+    cat "$tmp/err" >&2
+    grep -F 'the dependency cache was over 1 GB and was emptied' "$tmp/err" >/dev/null ||
+        die "$1: a cache over the limit was not emptied"
+    if sudo test -e "$cache" || sudo test -e "$cache.old"; then die "$1: the cache is left"; fi
+}
+over_cap 'fallocate -l 1100M /cache/big'
+
+# What only rootlesskit can measure and remove: the large file is in a folder
+# without permissions, beside a file of another user of the container.
+printf 'FROM ubuntu:24.04\nUSER 1000\n' >"$tmp/app/Dockerfile"
+client put "$c" --src "$tmp/app"
+client docker --id "$c" -- build -t tc-e2e-cache-user .
+client exec "$c" -- sh -c 'mkdir /cache/open /cache/locked && chmod 777 /cache/open'
+client --image tc-e2e-cache-user exec "$c" -- sh -c 'mkdir /cache/open/theirs && touch /cache/open/theirs/f'
+[ "$(sudo stat -c %u "$cache/open/theirs/f")" != "$uid" ] || die "no file of another uid in the cache"
+over_cap 'fallocate -l 1100M /cache/locked/big && chmod 000 /cache/locked'
+client end "$c"
 
 client doctor
 

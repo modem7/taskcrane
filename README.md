@@ -10,7 +10,7 @@ A throwaway Linux box for Claude Code, over SSH. No Linux or Docker needed on yo
 
 **Not a security sandbox.** Jobs have internet access. They cannot reach your local network unless you allow it.
 
-Your coding agent sends a project to a Linux machine you own, runs a command there in a throwaway container and brings the output back. Ending the session removes its files, containers and built images. The worker holds no secrets and needs no model credentials.
+Your coding agent sends a project to a Linux machine you own, runs a command there in a throwaway container and brings the output back. Ending the session removes its files, containers and built images; only a [dependency cache](#dependency-cache), off unless you turn it on, stays. The worker holds no secrets and needs no model credentials.
 
 This is an early release. Install it only on a machine or VM used for nothing else: the installer changes it. It can [upgrade and uninstall](#upgrade-and-uninstall) a worker, though not in v0.3.1 or earlier.
 
@@ -18,7 +18,7 @@ This is an early release. Install it only on a machine or VM used for nothing el
 
 ## How it works
 
-On your PC, your agent runs the client (`client/linux_run.py`), which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
+On your PC, your agent runs the client (`client/linux_run.py`), which talks to the worker over SSH. The key can only run `taskcrane-shell`, which accepts `begin`, `put`, `exec`, `docker`, `get`, `end`, `cache-clear` and `status`. Jobs run in throwaway containers on rootless Docker, and a network filter set by root keeps them off your local network.
 
 ![Architecture. On your PC, a coding agent runs linux_run.py, which holds the SSH key and calls taskcrane-shell on the worker. The shell manages one work folder per session and drives rootless Docker, which starts throwaway job containers that mount that folder. Their traffic passes the taskcrane-egress filter: the internet is allowed, the local network is dropped unless you allow it. The worker holds no secrets and no model credentials.](docs/architecture.svg)
 
@@ -227,7 +227,7 @@ sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
 
 [Behind a proxy](#behind-a-proxy), use `sudo --preserve-env=http_proxy,https_proxy,no_proxy`.
 
-It needs a finished install, and no `--key`. Your keys, the filter setting, the allow list and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+It needs a finished install, and no `--key`. Your keys, the filter setting, the cache limit, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
 
 **Uninstall the worker.** On the worker, from a release that has the option:
 
@@ -235,7 +235,7 @@ It needs a finished install, and no `--key`. Your keys, the filter setting, the 
 sudo ./install.sh --uninstall
 ```
 
-It stops running jobs and removes the `worker` account with its home, images and build cache, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists. The apt packages stay; it lists them. If it fails, run it again.
+It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists. The apt packages stay; it lists them. If it fails, run it again.
 
 **Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`. For the plugin, run `claude plugin marketplace remove taskcrane`.
 
@@ -265,9 +265,31 @@ mkdir -p ~/.config/linux-run
 nano ~/.config/linux-run/config.ini
 ```
 
-A project can have its own `.linux-run.ini`, with `image` and `timeout` only, found from the current folder up to the Git root. Its image is used only if `project_images` in your own file names it, for example `project_images = python:3.12 ghcr.io/your-name/*`. A `*` matches any ending, so end such a pattern in `/*`.
+A project can have its own `.linux-run.ini`, with `image`, `timeout` and `cache = no` only, found from the current folder up to the Git root. Its image is used only if `project_images` in your own file names it, for example `project_images = python:3.12 ghcr.io/your-name/*`. A `*` matches any ending, so end such a pattern in `/*`.
 
 An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command that reads it, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
+
+## Dependency cache
+
+The cache is not in v0.6.2 or earlier.
+
+With it, a project's `exec` and `run` jobs share a folder on the worker, mounted at `/cache`, so a later job does not download the same dependencies again. `XDG_CACHE_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR` and `npm_config_cache` point into it (and `UV_LINK_MODE` is `copy`); a script can set others. `docker` builds and runs do not get it.
+
+**It is off until you turn it on,** for one call with `--cache` (on `run`, or on `begin` for all the session's `exec` calls), or for every call with `LINUX_RUN_CACHE=1` or `cache = yes` in your own [config file](#config-file). A project's `.linux-run.ini` can only turn it off, with `cache = no`; `--no-cache` does so for one call.
+
+```sh
+linux-run run --cache --src . -- sh -c 'python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -r requirements.txt'
+linux-run cache clear          # this project's cache
+linux-run cache clear --all    # every project's
+```
+
+**Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
+
+**Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB free, the clean-up empties every cache that no job uses.
+
+**An image with a `USER` other than root** cannot write to `/cache`: `uv pip install` fails there, and pip works without keeping anything.
+
+Jobs of the same project trust what is in its cache: see the [threat model](docs/threat-model.md#the-dependency-cache).
 
 ## Other agents
 

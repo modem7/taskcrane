@@ -1,6 +1,6 @@
 # Threat model
 
-What Taskcrane protects, what it does not, and which gaps are planned to be closed. It describes release 0.6.2.
+What Taskcrane protects, what it does not, and which gaps are planned to be closed. It describes release 0.6.2, and the dependency cache, which is not released yet.
 
 In short: Taskcrane keeps a job off your local network and keeps your coding agent's SSH key from being a login on the worker. It is **not** a security sandbox for code you do not trust, and it does not separate the sessions of one worker from each other.
 
@@ -81,6 +81,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Jobs have internet access. Job code, a bad dependency included, can send your whole project anywhere.
 - Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else but `.git` is sent.
 - Removed files are deleted, not wiped.
+- With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
 - Data in an image's `VOLUME` can stay on the worker after `end`, and the clean-up does not remove it.
 
 **The network**
@@ -102,7 +103,7 @@ Anyone with the key has the whole worker. Use one worker for each person.
 
 **If a job escapes its container**
 
-It is then the user `worker`. It can read and change every session, and stay: `worker` owns its home, with Docker, the shell's start-up files and a folder that is first on the `PATH` of `taskcrane-shell` and `taskcrane-reap`. `end` removes nothing of that. It can also send traffic through sockets the kernel makes for itself (AF_SMC, extra MPTCP subflows), which the filter does not see. The filter otherwise still applies, and the SSH key file stays root's. Make a new worker.
+It is then the user `worker`. It can read and change every session and every dependency cache, and stay: `worker` owns its home, with Docker, the shell's start-up files and a folder that is first on the `PATH` of `taskcrane-shell` and `taskcrane-reap`. `end` removes nothing of that. It can also send traffic through sockets the kernel makes for itself (AF_SMC, extra MPTCP subflows), which the filter does not see. The filter otherwise still applies, and the SSH key file stays root's. Make a new worker.
 
 Do not upgrade a compromised worker; make a new one.
 
@@ -110,6 +111,7 @@ Do not upgrade a compromised worker; make a new one.
 
 - No limit on disk, on the number of sessions or on calls at once. The clean-up runs hourly.
 - `docker build` and `put` have no memory or CPU limit.
+- The dependency cache's size limit is applied after a job and hourly, so a job can go far over it while it runs.
 - `put` and `get` have no size limit. A job or worker can fill the disk that `--dest` or your temporary folder is on.
 
 **What comes back to the PC**
@@ -156,7 +158,25 @@ Do not upgrade a compromised worker; make a new one.
 | Public addresses, other routing tables, rules removed mid-job | Accept |
 | Uninstall leftovers, shortened results from a hostile worker, `put` and `get` sizes | Accept |
 
-## Rules for the dependency cache (M6)
+## The dependency cache
+
+Opt-in: a folder on the worker for each project, mounted at `/cache` in that project's `exec` containers.
+
+| Protection | Enforced by | Tested by |
+|---|---|---|
+| It is off unless an option, a variable or your own config file turns it on. A repository's config file can only turn it off | `resolve_settings` | `tests/py/test_linux_run.py` |
+| A job gets only the cache of its session's key, which is 32 hex digits kept outside the work folder. No client option names a path or a volume, and `docker run` gets no cache | `check_key`, `use_cache` in `worker/taskcrane-shell` | `tests/test-docker-filter.sh`; another key's empty cache, `tests/e2e.sh` |
+| Measuring and removing a cache follow no link, and cope with folders and files that a job made unreadable or gave another user | `find_cache`, `cache_kb`, `remove_tree` | `tests/test-docker-filter.sh`, `tests/test-reap-disk.sh`, `tests/e2e.sh` |
+
+**Not protected**
+
+- A cache is closed to the job code of other projects only. Whoever holds the key can use or clear any project's cache, and a job that escapes its container has them all.
+- What is in a cache is untrusted input to the next job of that project, and jobs of every branch and pull request checked out with the same `origin` are that project. A job of an untrusted branch can leave a changed package for a later job to install.
+- The key is the folder's own word. An unpacked archive that carries a `.git/config` with your `origin` gets your cache if you have the cache on, and two projects with the same relative `origin` share one.
+- The size limit is not a disk limit: a job can exceed it while it runs. A cache that cannot be measured is kept, with a message, until `cache clear` or a low disk.
+- If Docker cannot remove a job's container, the cache's lock still ends with the call, so a later clear can empty the cache under that container.
+
+### Rules it follows
 
 The cache must not promise more than the sessions section above allows.
 

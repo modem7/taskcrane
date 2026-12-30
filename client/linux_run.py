@@ -1483,7 +1483,8 @@ def add_json(s: argparse.ArgumentParser) -> None:
 def add_cache(s: argparse.ArgumentParser) -> None:
     s.add_argument("--cache", action=argparse.BooleanOptionalAction,
                    help="keep this project's dependency cache at /cache (default: "
-                        "$LINUX_RUN_CACHE, else a config file, else off)")
+                        "$LINUX_RUN_CACHE, else your config file, else off; a project "
+                        "file can only turn it off)")
 
 
 def add_selection(s: argparse.ArgumentParser) -> None:
@@ -1499,7 +1500,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="linux-run", description=__doc__.split("\n\n")[0],
         epilog="Config files: ~/.config/linux-run/config.ini (%APPDATA%\\linux-run\\config.ini "
-               "on Windows) for you, .linux-run.ini for a project (image, timeout and cache only).")
+               "on Windows) for you, .linux-run.ini for a project (image and timeout, and cache "
+               "only to turn it off).")
     # No defaults here: resolve_settings fills what is not given.
     p.add_argument("--host",
                    help="worker ssh alias (default: $LINUX_RUN_HOST, else the user config file)")
