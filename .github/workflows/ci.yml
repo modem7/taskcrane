@@ -94,20 +94,34 @@ jobs:
               StrictHostKeyChecking yes
           EOT
           echo "[127.0.0.1]:1 $(cut -d' ' -f1,2 ~/.ssh/taskcrane.pub)" >>~/.ssh/known_hosts
+      # The runner already has ~/.local/bin on PATH, so take it off: then only the
+      # README's PATH command can make a new terminal find linux-run.
+      - name: a new terminal does not have ~/.local/bin
+        run: |
+          if env -i HOME="$HOME" /bin/zsh -lic 'print -l $path' | grep -qx "$HOME/.local/bin"; then
+              echo "the runner's zsh files already add it: the checks below would prove nothing"; exit 1
+          fi
+          mkdir "$RUNNER_TEMP/zsh"
+          for f in .zshenv .zprofile .zshrc; do
+              if [ -f ~/"$f" ]; then cp ~/"$f" "$RUNNER_TEMP/zsh/$f"; fi
+          done
       - name: install with uv
         run: |
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -vx "$HOME/.local/bin" | paste -sd: -)
+          export PATH SHELL=/bin/zsh
           brew install uv
           uv tool install "$GITHUB_WORKSPACE"
           uv tool update-shell
-          zsh -c 'command -v linux-run && linux-run --help >/dev/null'
+          env -i HOME="$HOME" /bin/zsh -lic 'command -v linux-run && linux-run --help >/dev/null'
           cd "$RUNNER_TEMP"
-          zsh -c 'linux-run install-skill'
+          ~/.local/bin/linux-run install-skill
           cmp ~/.claude/skills/linux-run/SKILL.md "$GITHUB_WORKSPACE/client/SKILL.md"
       - name: doctor reaches the SSH step
         run: |
           # There is no worker: doctor must accept the config and then fail to connect.
           cd "$RUNNER_TEMP"
-          if LINUX_RUN_HOST=taskcrane zsh -c 'linux-run doctor' >doctor.txt 2>&1; then
+          export LINUX_RUN_HOST=taskcrane LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+          if /bin/zsh -lic 'linux-run doctor' >doctor.txt 2>&1; then
               cat doctor.txt; echo "doctor passed without a worker"; exit 1
           fi
           cat doctor.txt
@@ -116,11 +130,18 @@ jobs:
           grep -F 'the worker is not reachable' doctor.txt
       - name: install with pipx
         run: |
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -vx "$HOME/.local/bin" | paste -sd: -)
+          export PATH SHELL=/bin/zsh
           uv tool uninstall taskcrane
+          # Put the zsh files back, so uv's PATH line cannot satisfy the check below.
+          for f in .zshenv .zprofile .zshrc; do
+              rm -f ~/"$f"
+              if [ -f "$RUNNER_TEMP/zsh/$f" ]; then cp "$RUNNER_TEMP/zsh/$f" ~/"$f"; fi
+          done
           brew list pipx >/dev/null 2>&1 || brew install pipx
-          pipx install --python "$(brew --prefix)/bin/python3" "$GITHUB_WORKSPACE"
+          pipx install "$GITHUB_WORKSPACE"
           pipx ensurepath
-          zsh -ic 'command -v linux-run && linux-run --help >/dev/null'
+          env -i HOME="$HOME" /bin/zsh -lic 'command -v linux-run && linux-run --help >/dev/null'
 
   e2e:
     runs-on: ubuntu-26.04
