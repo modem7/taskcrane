@@ -638,19 +638,20 @@ is_ours || die "a session's image ${pin%@*} was used as the frontend"
 # --- Cache mounts -------------------------------------------------------------
 
 # A cache mount with an id belongs to the session: what one leaves in it another does
-# not get, also when it asks for the same name.
+# not get, also when it asks for the same name. No --no-cache here: that empties the
+# mounts. The commands differ, so that no step comes from the layer cache.
 a=$(client begin)
 b=$(client begin)
 mkdir "$tmp/mount"
 mount_build() { # SESSION COMMAND BUILD-ARGS...
     printf 'FROM ubuntu:24.04\nRUN --mount=type=cache,id=tc-e2e,target=/c %s\n' "$2" >"$tmp/mount/Dockerfile"
     client put "$1" --src "$tmp/mount"
-    client docker --id "$1" -- build --no-cache "${@:3}" .
+    client docker --id "$1" -- build "${@:3}" .
 }
 mount_build "$a" 'touch /c/marker' || die "a build with a cache mount failed"
 mount_build "$a" 'test -e /c/marker' || die "a session's cache mount does not last"
 mount_build "$b" 'test ! -e /c/marker' || die "a build got another session's cache mount"
-mount_build "$b" 'test ! -e /c/marker' --build-arg "BUILDKIT_CACHE_MOUNT_NS=$a" ||
+mount_build "$b" 'test ! -e /c/marker # again' --build-arg "BUILDKIT_CACHE_MOUNT_NS=$a" ||
     die "a build got another session's cache mount by its name"
 client end "$a"
 client end "$b"
