@@ -28,7 +28,7 @@ On your PC, your agent runs the client (`client/linux_run.py`), which talks to t
 
 ### Platforms: your PC and a worker
 
-- **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image and all build cache). On Proxmox, [a script makes the VM](#proxmox).
+- **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image, all build cache and the dependency caches that no job uses). On Proxmox, [a script makes the VM](#proxmox).
 - **A PC:** Python 3.12 or later, [uv](https://docs.astral.sh/uv/getting-started/installation/) or [pipx](https://pipx.pypa.io/) to install the client, Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git astral-sh.uv Python.Python.3.13` installs all three; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git; macOS is expected to work and is not tested.
 
 ## Quick start (Windows)
@@ -287,7 +287,7 @@ linux-run cache clear --all    # every project's
 
 **Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB free, the clean-up empties every cache that no job uses.
 
-**An image with a `USER` other than root** cannot write to `/cache`: `uv pip install` fails there, and pip works without keeping anything.
+**An image with a `USER` other than root** cannot write to `/cache`: `uv pip install` and `npm install` fail there, and pip works without keeping anything.
 
 Jobs of the same project trust what is in its cache: see the [threat model](docs/threat-model.md#the-dependency-cache).
 
@@ -407,7 +407,7 @@ Docker itself gets no proxy setting, so image pulls may fail on a machine that c
 
 Work happens in a session: `begin` makes one with its own work folder, `end` removes the folder, the session's containers and the images it built or pulled. An hourly clean-up removes containers older than 12 hours, sessions not used for that long, and images built by sessions that are gone.
 
-**Disk space.** The same clean-up removes unused images built more than 7 days ago (not those open sessions built) and caps the Docker build cache at 10 GB. With less than 10 GB free it removes every unused image and all build cache, then pulls the job images again; images that open sessions built are kept. To change the limits, set `CACHE_MAX` (such as `20GB`) or `MIN_FREE_MB` (in MB) with `sudo systemctl --global edit taskcrane-reap.service`, then run `sudo systemctl --user -M worker@ daemon-reload`:
+**Disk space.** The same clean-up removes unused images built more than 7 days ago (not those open sessions built) and caps the Docker build cache at 10 GB. With less than 10 GB free it removes every unused image, all build cache and the [dependency caches](#dependency-cache) that no job uses, then pulls the job images again; images that open sessions built are kept. To change the limits, set `CACHE_MAX` (such as `20GB`) or `MIN_FREE_MB` (in MB) with `sudo systemctl --global edit taskcrane-reap.service`, then run `sudo systemctl --user -M worker@ daemon-reload` (`CACHE_MAX` is for the build cache only: the dependency cache's limit is `--cache-max-gb`):
 
 ```ini
 [Service]

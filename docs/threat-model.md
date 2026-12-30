@@ -172,7 +172,7 @@ Opt-in: a folder on the worker for each project, mounted at `/cache` in that pro
 
 - A cache is closed to the job code of other projects only. Whoever holds the key can use or clear any project's cache, and a job that escapes its container has them all.
 - What is in a cache is untrusted input to the next job of that project, and jobs of every branch and pull request checked out with the same `origin` are that project. A job of an untrusted branch can leave a changed package for a later job to install.
-- The key is the folder's own word. An unpacked archive that carries a `.git/config` with your `origin` gets your cache if you have the cache on, and two projects with the same relative `origin` share one.
+- The key is the folder's own word. An unpacked archive that carries a `.git/config` with your `origin` gets your cache if you have the cache on, and two projects with the same relative `origin` share one. So do two projects without an `origin` at the same path, such as `/workspace` in two dev containers.
 - The size limit is not a disk limit: a job can exceed it while it runs. A cache that cannot be measured is kept, with a message, until `cache clear` or a low disk.
 - If Docker cannot remove a job's container, the cache's lock still ends with the call, so a later clear can empty the cache under that container.
 

@@ -189,7 +189,7 @@ python3 "$S" cache clear --all                 # every project's
 - A cache over the worker's limit (5 GB unless its owner set `--cache-max-gb`) is emptied whole after a job or by the hourly clean-up, and the job's stderr says so when it happens after the job; the exit code does not change. A job can write more while it runs: the limit is not a disk limit.
 - `cache clear` leaves a cache that a job is using, names it and exits 2. It waits up to `--timeout`, then exits 124.
 - A worker without the cache runs the job without it and warns.
-- An image with a `USER` other than root cannot write `/cache`: `uv pip install` fails, and pip keeps nothing.
+- An image with a `USER` other than root cannot write `/cache`: `uv pip install` and `npm install` fail, and pip keeps nothing.
 - What a job left in the cache is input to the project's next job, from another branch or pull request too. After running code you do not trust, run `cache clear`.
 
 ## Limits and sessions
