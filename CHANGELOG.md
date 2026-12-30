@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Security
 
 - The client turns X11 forwarding off. A user whose SSH configuration had `ForwardX11 yes` offered their X display to the worker.
+- The client no longer hands the worker Kerberos credentials, nor lets it change the host keys in your `known_hosts`, whatever your SSH configuration says.
 
 ### Added
 
