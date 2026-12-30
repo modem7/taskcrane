@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+### Security
+
+- The client turns X11 forwarding off. A user whose SSH configuration had `ForwardX11 yes` offered their X display to the worker.
+- The client no longer hands the worker Kerberos credentials, nor lets it change the host keys in your `known_hosts`, whatever your SSH configuration says.
+
 ### Added
 
 - A threat model, `docs/threat-model.md`: what Taskcrane protects, what it does not, and the gaps planned to be closed.
@@ -79,6 +86,7 @@ The first published release.
 
 - Relicensed from MIT to AGPL-3.0-or-later, with attribution terms in `NOTICE`. Versions before the change remain available under MIT.
 
+[0.6.2]: https://github.com/modem7/taskcrane/releases/tag/v0.6.2
 [0.6.1]: https://github.com/modem7/taskcrane/releases/tag/v0.6.1
 [0.6.0]: https://github.com/modem7/taskcrane/releases/tag/v0.6.0
 [0.5.0]: https://github.com/modem7/taskcrane/releases/tag/v0.5.0

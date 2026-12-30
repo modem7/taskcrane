@@ -289,7 +289,8 @@ def test_ssh_options_block_tty_and_forwarding(worker, capfd):
     run(capfd, "begin")
     opts = calls(worker)[0]["opts"]
     assert "-T" in opts
-    assert {"ForwardAgent=no", "ClearAllForwardings=yes", "RequestTTY=no"} <= set(opts)
+    assert {"ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "RequestTTY=no",
+            "GSSAPIDelegateCredentials=no", "UpdateHostKeys=no"} <= set(opts)
 
 
 def test_non_git_dir_warns_and_skips_dot_git(tmp_path, capfd):
