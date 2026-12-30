@@ -676,6 +676,26 @@ for value in 64 4.01 0 0.0 -1 1e9 x ''; do
     check deny run --cpus "$value" img
     check deny run "--cpus=$value" img
 done
+# --cpus has a floor of 0.01: less is raised to that. The rest passes as it is.
+floor() { # WANT ARGS...: docker gets WANT for the client's ARGS
+    : >"$tmp/calls"
+    runs "docker $id 30" run "${@:2}" img
+    called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never $1 id-of-img"
+}
+for value in 0.000001 0.009 .001; do
+    floor "--cpus 0.01" --cpus "$value"
+    floor "--cpus 0.01" "--cpus=$value"
+done
+for value in 0.01 1.5; do
+    floor "--cpus $value" --cpus "$value"
+    floor "--cpus=$value" "--cpus=$value"
+done
+floor "--cpus 2 --cpus 0.01 --rm" --cpus 2 --cpus 0.001 --rm
+# No other option for CPU time.
+for name in --cpu-quota --cpu-period --cpu-shares --cpu-rt-runtime --cpuset-cpus -c; do
+    check deny run "$name" 1000 img
+    check deny run "$name=1000" img
+done
 check allow run img --memory 8g --cpus 64
 printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
 : >"$tmp/calls"
@@ -737,6 +757,8 @@ limits memory=16GiB
 gives 16GiB 4 512
 limits cpus=1.5
 gives 4g 1.5 512
+limits cpus=0.01
+gives 4g 0.01 512
 limits cpus=6
 gives 4g 6 512
 limits cpus=64
@@ -756,7 +778,7 @@ bad_limits "bad line in $limits_file: memory=9x"
 for line in memory memory= =1g =  'memory =1g' 'memory= 1g' ' memory=1g' ' # x' Memory=1g swap=1g \
     build_memory=4g build_cpus=4 \
     memory=5m memory=5.9m memory=6291455 memory=0 memory=-1 memory=1e9 memory=x memory=8192p 'memory=1g # x' \
-    cpus=0 cpus=0.0 cpus=. cpus=-1 cpus=1e1 cpus=x cpus=1,5 'cpus=1 --privileged' \
+    cpus=0 cpus=0.0 cpus=0.000009 cpus=0.009 cpus=. cpus=-1 cpus=1e1 cpus=x cpus=1,5 'cpus=1 --privileged' \
     pids=0 pids=-1 pids=1.5 pids=012 pids=10000000 \
     max_seconds=0 max_seconds=-1 max_seconds=1.5 max_seconds=060 max_seconds=1000000 max_seconds=5m '*' "\$(touch x)"; do
     bad_line "$line"

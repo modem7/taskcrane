@@ -450,6 +450,9 @@ size_within() { # SIZE MIN MAX
             BEGIN { b = bytes(size); exit !(b >= bytes(min) && b <= bytes(max)) }'
 }
 
+# Docker's least number of CPUs is 0.01.
+enough_cpus() { LC_ALL=C awk -v n="$1" 'BEGIN { exit !(n >= 0.01) }'; }
+
 # Sets $memory, $cpus, $pids and $max_seconds from the owner's file: key=value lines,
 # blank ones and comments. A file that is there but is not understood in full ends the
 # call: the owner wanted a limit, so the job must not run with another one. Not for use
@@ -475,7 +478,7 @@ read_limits() {
         case "$key" in
             # Docker's least, and what still fits in its number of bytes.
             memory) size_within "$value" 6m 8191p ;;
-            cpus) [[ $value =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ && $value == *[1-9]* ]] ;;
+            cpus) [[ $value =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] && enough_cpus "$value" ;;
             pids) [[ $value =~ ^[1-9][0-9]{0,6}$ ]] ;;
             max_seconds) [[ $value =~ ^[1-9][0-9]{0,5}$ ]] ;;
         esac || die "bad line in $LIMITS_FILE: $line"
@@ -593,7 +596,9 @@ check_run_args() {
                 run_pull=${val:-missing}
                 continue ;;
             --memory|-m) check_memory "$name" "$val" ;;
-            --cpus) check_cpus "$name" "$val" ;;
+            --cpus)
+                check_cpus "$name" "$val"
+                enough_cpus "$val" || words=("$name" 0.01) ;;
             --publish|-p)
                 # The filter only sees what jobs send, so it cannot stop the
                 # LAN connecting in to a published port.

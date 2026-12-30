@@ -166,7 +166,7 @@ unset cache_max_gb
 # What the worker's own script makes of the file: "MEMORY CPUS PIDS SECONDS".
 job_limits() {
     LIMITS_FILE=$tmp/limits bash -c "nproc() { echo 8; }; die() { echo \"\$*\"; exit 2; }
-        $(sed -n -e '/^MAX_SECONDS=/p' -e '/^size_within() {/,/^}/p' -e '/^read_limits() {/,/^}/p' "$root/worker/taskcrane-shell")
+        $(sed -n -e '/^MAX_SECONDS=/p' -e '/^size_within() {/,/^}/p' -e '/^enough_cpus() {/p' -e '/^read_limits() {/,/^}/p' "$root/worker/taskcrane-shell")
         read_limits; echo \"\$memory \$cpus \$pids \$max_seconds\""
 }
 rm -f "$tmp/limits"
