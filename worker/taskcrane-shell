@@ -110,8 +110,8 @@ LIMITS_FILE=/etc/taskcrane/limits
 # Which limits for builds are set now: "memory", "cpus", both or neither. In /run, so
 # it goes when they do: with the user manager.
 BUILD_CAP_FILE=/run/user/$UID/taskcrane-build-cap
-# Counts, among other things, the processes that were killed for want of memory.
-BUILD_EVENTS=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice/memory.events
+# Where the kernel has those limits, and counts the processes killed for want of memory.
+BUILD_CGROUP=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice
 # Dependency caches: $CACHE_ROOT/KEY, one for each project.
 CACHE_ROOT="$HOME/cache"
 CACHE_MAX_FILE=/etc/taskcrane/cache-max
@@ -517,6 +517,19 @@ read_limits() {
     if LC_ALL=C awk -v n="$build_cpus" -v max="$machine" 'BEGIN { exit !(n + 0 > max) }'; then build_cpus=$machine; fi
 }
 
+# True when the kernel has a limit for builds. systemd also reports success when it cannot
+# apply one, and can answer just before it does, so this waits up to 2 s.
+build_capped() { # FILE
+    local value rest
+    for _ in {1..20}; do
+        value=
+        { read -r value rest <"$BUILD_CGROUP/$1"; } 2>/dev/null || true
+        [[ -z $value || $value == max ]] || return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 # Sets the owner's limits for builds on app.slice of the user manager, where every
 # build step runs, and the Docker daemons too, but no job. BuildKit in a rootless
 # Docker drops the limits of a single build. What an earlier build set and the file no
@@ -551,6 +564,10 @@ cap_builds() {
             timeout -s KILL "$DOCKER_SECONDS" \
             systemctl --user set-property --runtime app.slice "${props[@]}" </dev/null >&2 ||
             die "cannot set the limits for builds"
+        [ -z "$build_memory" ] || build_capped memory.max ||
+            die "cannot set the limits for builds: build_memory has no effect"
+        [ -z "$build_cpus" ] || build_capped cpu.max ||
+            die "cannot set the limits for builds: build_cpus has no effect"
         printf %s "$want" >"$BUILD_CAP_FILE"
     fi
     # Not for docker to inherit: the next build would wait for the end of this one.
@@ -559,7 +576,7 @@ cap_builds() {
 
 # Prints how many processes of the builds, or of docker itself, were killed for want of
 # memory so far. Nothing if that is not known.
-build_kills() { awk '$1 == "oom_kill" && $2 ~ /^[0-9]+$/ { print $2 }' "$BUILD_EVENTS" 2>/dev/null || true; }
+build_kills() { awk '$1 == "oom_kill" && $2 ~ /^[0-9]+$/ { print $2 }' "$BUILD_CGROUP/memory.events" 2>/dev/null || true; }
 
 # Sets $limits from what read_limits found, for every container of a job.
 set_limits() {

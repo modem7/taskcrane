@@ -20,7 +20,7 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#"
     -e "s#^LIMITS_FILE=.*#LIMITS_FILE=$tmp/etc/limits#"
     -e "s#^BUILD_CAP_FILE=.*#BUILD_CAP_FILE=$tmp/build-cap#"
-    -e "s#^BUILD_EVENTS=.*#BUILD_EVENTS=$tmp/events#"
+    -e "s#^BUILD_CGROUP=.*#BUILD_CGROUP=$tmp/cgroup#"
     -e "s#^KB_PER_GB=.*#KB_PER_GB=100#"
     -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
@@ -43,7 +43,7 @@ ln -s b/c/d "$tmp/work/$id/a"
 # after it, with its session label in it; running containers are in "running".
 # With HOLD=x a run or build (or the command in HOLD_ON) says started.x and goes
 # on once release.x is there. The command in HANG never answers.
-mkdir "$tmp/img" "$tmp/ctr"
+mkdir "$tmp/img" "$tmp/ctr" "$tmp/cgroup"
 : >"$tmp/running"
 : >"$tmp/labelled"
 : >"$tmp/all"
@@ -117,7 +117,7 @@ case "$1" in
         # A build leaves an image, labelled as asked unless BUILT_LABEL says
         # otherwise, and its ID in the --iidfile.
         if [ "$1" = build ]; then
-            [ -z "${EVENTS:-}" ] || printf '%b' "$EVENTS" >"$HOME/events"
+            [ -z "${EVENTS:-}" ] || printf '%b' "$EVENTS" >"$HOME/cgroup/memory.events"
             [ -z "${BUILD_FAILS:-}" ] || exit "$BUILD_FAILS"
             iid=${BUILT_ID-sha256:$(printf 'b%.0s' {1..64})}
             label=${3#*=}
@@ -130,13 +130,27 @@ case "$1" in
         [ "$BUILDX_GIT_INFO$BUILDX_GIT_LABELS${DOCKER_BUILDKIT:-}" = falsefalse1 ] && echo RAN ;;
 esac
 STUB
-# Logs its arguments and what it needs to reach the user manager.
+# Logs its arguments and what it needs to reach the user manager. Then the kernel has the
+# limits, after APPLY_LATE seconds, but none in a file that IGNORED names.
 cat >"$tmp/bin/systemctl" <<'STUB'
 #!/bin/bash
 echo "systemctl $*" >>"$HOME/calls"
 echo "$XDG_RUNTIME_DIR $DBUS_SESSION_BUS_ADDRESS" >"$HOME/manager"
 [ -z "${SYSTEMCTL_HANGS:-}" ] || exec sleep 60
-exit "${SYSTEMCTL_FAILS:-0}"
+[ -z "${SYSTEMCTL_FAILS:-}" ] || exit "$SYSTEMCTL_FAILS"
+apply() {
+    sleep "${APPLY_LATE:-0}"
+    for a in "$@"; do
+        case "$a" in
+            MemoryMax=*) file=memory.max value=${a#*=} ;;
+            CPUQuota=*) file=cpu.max value="${a#*=} 100000" ;;
+            *) continue ;;
+        esac
+        [[ $value != infinity && $value != ' '* ]] || value=max
+        [ "$file" = "${IGNORED:-}" ] || echo "$value" >"$HOME/cgroup/$file"
+    done
+}
+if [ -n "${APPLY_LATE:-}" ]; then apply "$@" >/dev/null 2>&1 & else apply "$@"; fi
 STUB
 printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
 # Stands in for the shell that sends the probe. The send fails with the text in
@@ -1094,6 +1108,28 @@ SYSTEMCTL_FAILS=1 says 'cannot set the limits for builds' "docker $id 30" build 
 if grep '^build ' "$tmp/calls"; then fail "a build ran without its cap"; fi
 cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=
 cap
+# systemd also says yes when it cannot limit anything: the kernel has the last word.
+uncapped() { # KEY=VALUE FILE
+    limits "$1"
+    for now in 'max 100000' ''; do
+        rm -f "$tmp/cgroup/$2"
+        [ -z "$now" ] || echo "$now" >"$tmp/cgroup/$2"
+        : >"$tmp/calls"
+        begun=$SECONDS
+        IGNORED=$2 says 'cannot set the limits for builds' "docker $id 30" build .
+        [ $((SECONDS - begun)) -lt 6 ] || fail "$1: waited $((SECONDS - begun))s for the cap"
+        if grep '^build ' "$tmp/calls"; then fail "a build ran with $1 and \"$now\" in $2"; fi
+    done
+}
+uncapped build_memory=1g memory.max
+uncapped build_cpus=1 cpu.max
+# It may take a moment.
+limits build_memory=1g build_cpus=1
+echo max >"$tmp/cgroup/memory.max"
+echo 'max 100000' >"$tmp/cgroup/cpu.max"
+APPLY_LATE=0.7 cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=100%
+rm "$limits_file"
+cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=
 # A build that waited for another one to set the cap goes by the file as it is then,
 # so it does not undo a limit that is newer than its own look at the file.
 limits build_memory=1g
@@ -1126,7 +1162,7 @@ run_verb "end $other"
 # A failed build says so when the count of killed processes rose meanwhile.
 counted() { printf 'low 0\nhigh 0\nmax 9\noom 7\noom_kill %s\noom_group_kill 0\n' "$1"; }
 limits build_memory=1.5g
-counted 2 >"$tmp/events"
+counted 2 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id 30" build .
 [[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)" ]] ||
     fail "a build out of memory (rc $rc): $out"
@@ -1134,17 +1170,17 @@ silent() { # STATUS: the build ends with it and no word on memory
     run_verb "docker $id 30" build .
     [[ $rc -eq $1 && $out != *memory* ]] || fail "wanted status $1 and no word on memory (rc $rc): $out"
 }
-counted 3 >"$tmp/events"
+counted 3 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 3) BUILD_FAILS=1 silent 1
 EVENTS=$(counted 4) silent 0
 EVENTS=$(counted x) BUILD_FAILS=1 silent 1
 EVENTS=$(counted 5) BUILD_FAILS=1 silent 1 # not known what it was before
-rm "$tmp/events"
+rm "$tmp/cgroup/memory.events"
 BUILD_FAILS=1 silent 1
 limits build_cpus=1
-counted 3 >"$tmp/events"
+counted 3 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 4) BUILD_FAILS=1 silent 1
-rm "$limits_file" "$tmp/events"
+rm "$limits_file" "$tmp/cgroup/memory.events"
 cap CPUQuota=
 
 # --- The session lock ---------------------------------------------------------
