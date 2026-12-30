@@ -495,7 +495,10 @@ own_build "$a" 'FROM ubuntu:24.04 AS TC-e2e-own\nRUN echo stage >/own\nFROM tc-e
 for line in 'FROM tc-e2e-app' 'FROM scratch\nCOPY --from=tc-e2e-app /built /'; do
     own_build "$b" "$line\n"
     [ "$rc" -ne 0 ] || die "$line: a build got another session's image"
-    grep -E 'tc-e2e-app.*(not exist|not found|denied)' "$tmp/err" >/dev/null || die "$line: failed, but not for want of the image"
+    if ! grep -F 'load metadata for docker.io/library/tc-e2e-app:latest' "$tmp/err" >/dev/null ||
+        ! grep -F 'repository does not exist' "$tmp/err" >/dev/null; then
+        die "$line: failed, but not for want of the image"
+    fi
     own_build "$a" "$line\n"
     [ "$rc" -eq 0 ] || die "$line: a build did not find its session's image ($rc)"
 done
