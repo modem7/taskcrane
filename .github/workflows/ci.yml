@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, windows-2025]
+        os: [ubuntu-26.04, windows-2025, macos-26]
         python: ['3.12', '3.15']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -70,6 +70,78 @@ jobs:
       - name: release notes
         if: matrix.os == 'ubuntu-26.04' && matrix.python == '3.15'
         run: bash tests/test-release-notes.sh
+
+  # The README's PC steps on macOS, as far as they go without a worker.
+  macos-install:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: key and SSH config
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -t ed25519 -f ~/.ssh/taskcrane -N ''
+          cat >>~/.ssh/config <<'EOT'
+
+          Host taskcrane
+              Port 1
+              HostName 127.0.0.1
+              User worker
+              IdentityFile ~/.ssh/taskcrane
+              IdentitiesOnly yes
+              StrictHostKeyChecking yes
+          EOT
+          echo "[127.0.0.1]:1 $(cut -d' ' -f1,2 ~/.ssh/taskcrane.pub)" >>~/.ssh/known_hosts
+      # The runner already has ~/.local/bin on PATH, so take it off: then only the
+      # README's PATH command can make a new terminal find linux-run.
+      - name: a new terminal does not have ~/.local/bin
+        run: |
+          if env -i HOME="$HOME" /bin/zsh -lic 'print -l $path' | grep -qx "$HOME/.local/bin"; then
+              echo "the runner's zsh files already add it: the checks below would prove nothing"; exit 1
+          fi
+          mkdir "$RUNNER_TEMP/zsh"
+          for f in .zshenv .zprofile .zshrc; do
+              if [ -f ~/"$f" ]; then cp ~/"$f" "$RUNNER_TEMP/zsh/$f"; fi
+          done
+      - name: install with uv
+        run: |
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -vx "$HOME/.local/bin" | paste -sd: -)
+          export PATH SHELL=/bin/zsh
+          brew install uv
+          uv tool install "$GITHUB_WORKSPACE"
+          uv tool update-shell
+          env -i HOME="$HOME" /bin/zsh -lic 'command -v linux-run && linux-run --help >/dev/null'
+          cd "$RUNNER_TEMP"
+          ~/.local/bin/linux-run install-skill
+          cmp ~/.claude/skills/linux-run/SKILL.md "$GITHUB_WORKSPACE/client/SKILL.md"
+      - name: doctor reaches the SSH step
+        run: |
+          # There is no worker: doctor must accept the config and then fail to connect.
+          cd "$RUNNER_TEMP"
+          export LINUX_RUN_HOST=taskcrane LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+          if /bin/zsh -lic 'linux-run doctor' >doctor.txt 2>&1; then
+              cat doctor.txt; echo "doctor passed without a worker"; exit 1
+          fi
+          cat doctor.txt
+          grep -E '^ok +ssh config +worker@127\.0\.0\.1' doctor.txt
+          grep -E '^ok +host key' doctor.txt
+          grep -F 'the worker is not reachable' doctor.txt
+      - name: install with pipx
+        run: |
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -vx "$HOME/.local/bin" | paste -sd: -)
+          export PATH SHELL=/bin/zsh
+          uv tool uninstall taskcrane
+          # Put the zsh files back, so uv's PATH line cannot satisfy the check below.
+          for f in .zshenv .zprofile .zshrc; do
+              rm -f ~/"$f"
+              if [ -f "$RUNNER_TEMP/zsh/$f" ]; then cp "$RUNNER_TEMP/zsh/$f" ~/"$f"; fi
+          done
+          brew list pipx >/dev/null 2>&1 || brew install pipx
+          pipx install "$GITHUB_WORKSPACE"
+          pipx ensurepath
+          env -i HOME="$HOME" /bin/zsh -lic 'command -v linux-run && linux-run --help >/dev/null'
 
   e2e:
     runs-on: ubuntu-26.04
