@@ -3,23 +3,25 @@
 # Copyright (c) 2026 Alex Lane (modem7)
 """linux-run: send Linux-only work to a stateless worker over ssh.
 
-Five work verbs, one per call, plus `run`, `docker`, `doctor` and `install-skill`; the
-worker keeps no state:
+Five work verbs, one per call, plus `run`, `docker`, `cache`, `doctor` and `install-skill`;
+the worker keeps no state, except the dependency caches that you ask for:
 
-  begin                      allocate a session, print its id
+  begin [--cache] [--src D]  allocate a session, print its id
   put ID [--src DIR]         send a directory in (tar over ssh); .env* files and
                              .ssh folders only with --include-secrets
   [--image I] exec ID ...    run a script or command in a throwaway container
   get ID --dest DIR          bring the session's workdir back; --only PATTERN and
                              --changed pick files (also in run and docker)
   end ID                     remove the session's containers, images and workdir
-  run [--src D] [--dest D] [-f FILE] [-- CMD]
+  run [--cache] [--src D] [--dest D] [-f FILE] [-- CMD]
                              begin, put, exec, get (with --dest), end
   docker [--src D] [--dest D] -- ARGS
                              begin, put, `docker ARGS` on the worker, get, end
   docker --id ID [--dest D] -- ARGS
                              `docker ARGS` in a session you already `put` to;
                              nothing is ended, so a built image stays until `end`
+  cache clear [--src D | --all]
+                             empty the dependency cache of D's project, or every one
   doctor [--line [--json]]   check the setup and the worker's health
   --json                     on run, get and docker: one JSON object on stdout,
                              the job's output on stderr
@@ -27,10 +29,10 @@ worker keeps no state:
                              --force replaces files that differ
 
 The worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's config
-file) whose key is bound to a forced command that accepts only these verbs: `begin`,
+file) whose key is bound to a forced command that accepts only these verbs: `begin [KEY]`,
 `put ID IMAGE`,
-`exec ID IMAGE [SECONDS]`, `docker ID SECONDS`, `get ID`, `end ID`, and the
-read-only `status`. Only the `static-vm` backend exists.
+`exec ID IMAGE [SECONDS]`, `docker ID SECONDS`, `get ID`, `end ID`, `cache-clear KEY|all`
+and the read-only `status`. Only the `static-vm` backend exists.
 
 Standard library only. Nothing in this file names a real host.
 """
@@ -75,8 +77,10 @@ BACKENDS = ("static-vm",)
 MAX_DEPTH = 64  # path parts in a name `get` accepts
 CONFIG_SECTION = "linux-run"
 PROJECT_FILE = ".linux-run.ini"
-USER_KEYS = ("host", "image", "timeout", "project_images")
-PROJECT_KEYS = ("image", "timeout")
+USER_KEYS = ("host", "image", "timeout", "cache", "project_images")
+PROJECT_KEYS = ("image", "timeout", "cache")
+# 1/yes/true/on and 0/no/false/off, in any case.
+BOOLEANS = configparser.ConfigParser.BOOLEAN_STATES
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_CONFIG_LINE = 1024  # configparser takes seconds on a very long line
 
@@ -255,6 +259,8 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
             ok = False
         if not ok:
             raise broken("timeout must be a whole number of at least 1")
+    if "cache" in values and values["cache"].lower() not in BOOLEANS:
+        raise broken("cache must be yes or no")
     allowed = values.get("project_images", "")
     # `a ; was *` or `ghcr.io/me/ *` would allow every image by accident.
     if "#" in allowed or ";" in allowed:
@@ -266,13 +272,13 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
 
 
 class Setting(NamedTuple):
-    value: str | int | None
+    value: str | int | None  # bool is an int
     source: str  # "option", "$LINUX_RUN_X", "default" or the file's path
 
 
 def resolve_settings(args: argparse.Namespace,
                      cwd: Path | None) -> tuple[dict[str, Setting], list[str]]:
-    """host, image and timeout, each from the first place that has it: option,
+    """host, image, timeout and cache, each from the first place that has it: option,
     environment, project file, user file, default. Empty counts as unset.
     Sets `args.image_refusal` when the project file's image may not be used."""
     warnings: list[str] = []
@@ -295,7 +301,7 @@ def resolve_settings(args: argparse.Namespace,
         files.append((user, values))
 
     def pick(key: str, default: str | int | None) -> Setting:
-        option = getattr(args, key)
+        option = getattr(args, key, None)  # `cache` is only on `begin` and `run`
         if option not in (None, ""):
             return Setting(option, "option")
         var = f"LINUX_RUN_{key.upper()}"
@@ -308,7 +314,8 @@ def resolve_settings(args: argparse.Namespace,
 
     settings = {"host": pick("host", None),
                 "image": pick("image", DEFAULT_IMAGE),
-                "timeout": pick("timeout", DEFAULT_TIMEOUT)}
+                "timeout": pick("timeout", DEFAULT_TIMEOUT),
+                "cache": pick("cache", False)}
     # A repository must not choose the image its files are run in. A refusal
     # stops the calls that need an image; it never falls back to another one.
     args.image_refusal = None
@@ -329,6 +336,11 @@ def resolve_settings(args: argparse.Namespace,
         settings["timeout"] = Setting(int(value), source)
     except ValueError:  # only the environment variable is still unchecked
         raise Failure(f"{source}: not a number of seconds: {value!r}") from None
+    value, source = settings["cache"]
+    on = BOOLEANS.get(str(value).lower())  # the option and the default are bools
+    if on is None:  # only the environment variable is still unchecked
+        raise Failure(f"{source}: not yes or no: {value!r}")
+    settings["cache"] = Setting(on, source)
     return settings, warnings
 
 
@@ -393,9 +405,15 @@ class StaticVm:
             for o in SSH_OPTS]
         return [*SSH_CMD, *opts, "--", self.host, shlex.join(remote)]
 
-    def begin(self) -> str:
-        proc = subprocess.run(self._argv("begin"), capture_output=True,
+    def has_cache(self) -> bool:
+        """Does the worker's `status` name a cache limit? An older worker does not."""
+        proc = subprocess.run(self._argv("status"), capture_output=True,
                               text=True, timeout=60)
+        return proc.returncode == 0 and "cache_max_gb" in parse_status(proc.stdout)
+
+    def begin(self, key: str | None = None) -> str:
+        proc = subprocess.run(self._argv("begin", *([key] if key else [])),
+                              capture_output=True, text=True, timeout=60)
         if proc.returncode != 0:
             raise Failure(f"begin failed: {worker_error(proc.stderr)}", proc.returncode)
         sid = proc.stdout.strip()
@@ -457,10 +475,21 @@ class StaticVm:
         if proc.returncode != 0:
             raise Failure(f"end failed: {worker_error(proc.stderr)}", proc.returncode)
 
+    def cache_clear(self, target: str, timeout: int) -> None:
+        """Empty one project's cache (its key) or, with `all`, every one."""
+        try:
+            proc = subprocess.run(self._argv("cache-clear", target),
+                                  capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Failure(f"cache clear: no answer after {timeout}s; the worker may "
+                          "still be clearing", 124) from None
+        if proc.returncode != 0:
+            raise Failure(f"cache clear failed: {worker_error(proc.stderr)}", proc.returncode)
+
 
 STATUS_ENUMS = {"firstboot": {"done", "incomplete", "running", "failed"}, "docker": {"ok", "down"},
                 "egress": {"blocked", "open", "down"}}
-STATUS_NUMBERS = {"version", "disk_free_mb", "work_dirs"}
+STATUS_NUMBERS = {"version", "disk_free_mb", "work_dirs", "cache_max_gb"}
 
 
 def clean(text: str, limit: int = 120) -> str:
@@ -607,6 +636,8 @@ def run_doctor(args: argparse.Namespace,
                 continue
             if not HOST_RE.match(value):
                 value = "(invalid)"  # it may be file contents; the host row says why
+        if key == "cache":
+            value = "on" if value else "off"
         add("ok", "config", clean(f"{key} {value} ({show_path(source)})", 1000))
     for warning in args.warnings:
         add("warn", "config", clean(warning, 1000))
@@ -807,6 +838,30 @@ def check_src(src: Path) -> Path:
     if not src.is_dir():
         raise Failure(f"--src {src} is not a directory")
     return src
+
+
+def cache_key(src: Path) -> str:
+    """The name of a project's dependency cache: a hash of its `origin` URL,
+    without a user or password, else of the folder's resolved path."""
+    try:
+        url = subprocess.run(["git", "-C", str(src), "config", "--get", "remote.origin.url"],
+                             capture_output=True).stdout.rstrip(b"\r\n")
+    except OSError:  # no git
+        url = b""
+    url = re.sub(rb"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", rb"\1", url)
+    return hashlib.sha256(url or os.fsencode(src.resolve())).hexdigest()[:32]
+
+
+def session_key(backend, args: argparse.Namespace, src: str) -> str | None:
+    """The key that `begin` is to send; None for a session without a cache."""
+    if not args.cache:
+        return None
+    folder = check_src(Path(src))
+    if not backend.has_cache():
+        print("linux-run: warning: this worker has no dependency cache; running without it",
+              file=sys.stderr)
+        return None
+    return cache_key(folder)
 
 
 class HashingReader:
@@ -1335,7 +1390,7 @@ def run_steps(backend, args: argparse.Namespace) -> int:
     script = read_script(args)
     report = args.report
     report.stage = "begin"
-    sid = report.session = backend.begin()
+    sid = report.session = backend.begin(session_key(backend, args, args.src))
     try:
         print_session(sid)
         report.stage = "put"
@@ -1406,6 +1461,12 @@ def add_json(s: argparse.ArgumentParser) -> None:
                    help="print one JSON object on stdout; the job's output goes to stderr")
 
 
+def add_cache(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--cache", action=argparse.BooleanOptionalAction,
+                   help="keep this project's dependency cache at /cache (default: "
+                        "$LINUX_RUN_CACHE, else a config file, else off)")
+
+
 def add_selection(s: argparse.ArgumentParser) -> None:
     s.add_argument("--only", action="append", metavar="PATTERN",
                    help="write only files whose path, or a folder above them, matches "
@@ -1419,7 +1480,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="linux-run", description=__doc__.split("\n\n")[0],
         epilog="Config files: ~/.config/linux-run/config.ini (%APPDATA%\\linux-run\\config.ini "
-               "on Windows) for you, .linux-run.ini for a project (image and timeout only).")
+               "on Windows) for you, .linux-run.ini for a project (image, timeout and cache only).")
     # No defaults here: resolve_settings fills what is not given.
     p.add_argument("--host",
                    help="worker ssh alias (default: $LINUX_RUN_HOST, else the user config file)")
@@ -1429,10 +1490,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="container image (default: $LINUX_RUN_IMAGE, else a config file, "
                         f"else {DEFAULT_IMAGE})")
     p.add_argument("--timeout", type=_seconds,
-                   help="seconds for each of put, exec, docker and get (default: $LINUX_RUN_TIMEOUT, "
-                        f"else a config file, else {DEFAULT_TIMEOUT})")
+                   help="seconds for each of put, exec, docker, get and cache clear (default: "
+                        f"$LINUX_RUN_TIMEOUT, else a config file, else {DEFAULT_TIMEOUT})")
     sub = p.add_subparsers(dest="verb", required=True)
-    sub.add_parser("begin", help="allocate a session and print its id")
+    s = sub.add_parser("begin", help="allocate a session and print its id")
+    s.add_argument("--src", default=".",
+                   help="with the cache: the project's directory (default .)")
+    add_cache(s)
     s = sub.add_parser("put", help="send a directory into the session")
     s.add_argument("id")
     s.add_argument("--src", default=".", help="directory to send (default .)")
@@ -1455,6 +1519,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_selection(s)
     s.add_argument("--include-secrets", action="store_true", help=secrets_help)
     s.add_argument("-f", "--file", help="shell script to run (`-` for stdin)")
+    add_cache(s)
     add_json(s)
     s = sub.add_parser("docker", help="run `docker ARGS` on the worker")
     s.add_argument("--id", help="use this session and leave it open (default: a throwaway one)")
@@ -1464,6 +1529,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dest", help="fetch the workdir here afterwards")
     add_selection(s)
     add_json(s)
+    s = sub.add_parser("cache", help="manage the dependency caches on the worker")
+    s = s.add_subparsers(dest="action", required=True).add_parser(
+        "clear", help="empty this project's dependency cache, or every one")
+    which = s.add_mutually_exclusive_group()
+    which.add_argument("--src", help="the project's directory (default .)")
+    which.add_argument("--all", action="store_true", help="every project's cache")
     s = sub.add_parser("doctor", help="check the setup and the worker's health")
     s.add_argument("--line", action="store_true",
                    help="silent when healthy, else one line; 5 s budget")
@@ -1519,8 +1590,8 @@ def dispatch(args: argparse.Namespace) -> int:
             cwd = None
         try:
             args.settings, args.warnings = resolve_settings(args, cwd)
-            args.host, args.image, args.timeout = (
-                args.settings[key].value for key in ("host", "image", "timeout"))
+            args.host, args.image, args.timeout, args.cache = (
+                args.settings[key].value for key in ("host", "image", "timeout", "cache"))
             if args.timeout < 1:
                 raise Failure("--timeout must be at least 1")
         except Failure as exc:
@@ -1541,7 +1612,11 @@ def dispatch(args: argparse.Namespace) -> int:
         if args.verb == "run":
             return run_job(backend, args)
         if args.verb == "begin":
-            print(backend.begin())
+            print(backend.begin(session_key(backend, args, args.src)))
+            return 0
+        if args.verb == "cache":
+            target = "all" if args.all else cache_key(check_src(Path(args.src or ".")))
+            backend.cache_clear(target, args.timeout)
             return 0
         sid = check_id(args.id)
         args.report.session = sid
