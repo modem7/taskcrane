@@ -88,6 +88,10 @@ elif verb == "get" and os.environ.get("FAKE_GET_TAR"):  # an archive a test made
 elif verb == "get":
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
         tar.add(workdir(), arcname=".")
+elif verb == "cache-clear":
+    if os.environ.get("FAKE_SLOW"):
+        import time
+        time.sleep(float(os.environ["FAKE_SLOW"]))
 elif verb == "end":
     shutil.rmtree(root / "work" / args[0], ignore_errors=True)
 elif verb == "status" and not os.environ.get("FAKE_OLD_WORKER"):

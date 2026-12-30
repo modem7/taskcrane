@@ -120,6 +120,47 @@ wants "an older image list" 0 "warning: $tmp/images"
 
 [ "$(cat "$tmp/job-image")" = example.com/recorded:1 ] || fail "recorded an image that the list does not hold"
 
+# --- The limit of a dependency cache -------------------------------------------
+
+# limit ARGS...: parses them, then writes the files as install and --upgrade do.
+limit() {
+    step "CACHE_MAX_FILE=\$tmp/cache-max; read_keys() { :; }; parse_args $*
+        install() { :; }; src=/src IMAGE_LIST=\$tmp/limit-images STATE=\$tmp; install_files"
+}
+# What the worker's own scripts make of the file.
+reads() { # NAME WANT
+    local script got
+    for script in taskcrane-shell taskcrane-reap; do
+        got=$(CACHE_MAX_FILE=$tmp/cache-max bash -c "$(sed -n '/^cache_max() {/,/^}/p' "$root/worker/$script"); cache_max")
+        [ "$got" = "$2" ] || fail "$1: $script reads \"$got\", want $2"
+    done
+}
+rm -f "$tmp/cache-max"
+limit --key x
+wants "no limit given" 0 ""
+[ ! -e "$tmp/cache-max" ] || fail "no limit given: wrote $(cat "$tmp/cache-max")"
+for args in "--key x --cache-max-gb 10" "--upgrade --cache-max-gb 99999"; do
+    n=${args##* }
+    echo 3 >"$tmp/cache-max"
+    chmod 600 "$tmp/cache-max"
+    limit "$args"
+    wants "$args" 0 ""
+    [ "$(cat "$tmp/cache-max")" = "$n" ] || fail "$args: $(cat "$tmp/cache-max")"
+    [ "$(stat -c %a "$tmp/cache-max")" = 644 ] || fail "$args: mode $(stat -c %a "$tmp/cache-max")"
+    reads "$args" "$n"
+done
+for args in "--key x" "--upgrade"; do
+    limit "$args"
+    wants "$args keeps the limit" 0 ""
+    [ "$(cat "$tmp/cache-max")" = 99999 ] || fail "$args: did not keep the limit: $(cat "$tmp/cache-max")"
+done
+# Not taken from the environment of who runs it.
+rm -f "$tmp/cache-max"
+export cache_max_gb=7
+limit --upgrade
+unset cache_max_gb
+[ ! -e "$tmp/cache-max" ] || fail "took the limit from the environment"
+
 # --- Upgrade: the job image ---------------------------------------------------
 
 # swap NAME RECORDED WANT LINES...: RECORDED may be empty, for no record.

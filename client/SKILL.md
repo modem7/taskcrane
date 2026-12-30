@@ -5,7 +5,7 @@ description: Use when a task needs Linux-only software (a Linux build, a package
 
 # linux-run
 
-Run Linux-only work on a disposable worker. The agent, its memory and its settings stay on this machine; the worker only gets a project directory and a script, and keeps nothing afterwards.
+Run Linux-only work on a disposable worker. The agent, its memory and its settings stay on this machine; the worker only gets a project directory and a script, and keeps nothing afterwards, except a [dependency cache](#dependency-cache) that you ask for.
 
 ## When to use
 
@@ -28,6 +28,8 @@ If the user asks what linux-run can do, or what the options are, answer with thi
 | Build or run a Docker image | "Check the Dockerfile builds" | `docker -- build .` |
 | Get files back | "Bring the build output back" | `--dest` on `run` or `docker`; `get --dest` |
 | Get only some files back | "Only bring back `dist`" | `--only dist`, `--changed` |
+| Not download dependencies again | "Use the dependency cache" | `--cache` on `run` or `begin` |
+| Empty that cache | "Clear the cache" | `cache clear`; `--all` for every project's |
 | Read the outcome as data | "Give me the result as JSON" | `--json` |
 | Use different tools | "Run it on Debian 12" | `--image debian:12` |
 | Allow a job more time | "Give it 30 minutes" | `--timeout 1800` (2 hours at most) |
@@ -109,9 +111,11 @@ On Windows use `py -3` in place of `python3`.
 |---|---|---|
 | `--host` | `$LINUX_RUN_HOST`, else the user file | Worker ssh alias |
 | `--image` | `$LINUX_RUN_IMAGE`, else a config file, else `ubuntu:24.04` | Image for `put`, `exec` and `run`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
-| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
+| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too, and for `cache clear`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
 | `--include-secrets` | off | Option of `put`, `run` and `docker`, given after the verb: also send `.env*` files and `.ssh` folders. Not with `docker --id` |
 | `docker --src DIR --dest DIR --id ID` | `.`, none, none | Options of the `docker` verb, given after it. `--id` uses a session you `put` to and does not end it; `--src` goes with it only for `--changed`. `--image` only picks the image that unpacks the project (needs `tar`) |
+| `--cache`, `--no-cache` | `$LINUX_RUN_CACHE`, else a config file (a project file only to turn it off), else off | Options of `begin` and `run`, given after the verb: the [dependency cache](#dependency-cache) |
+| `begin --src DIR` | `.` | With the cache on, the folder that chooses which project's cache the session gets |
 | `--backend` | `$LINUX_RUN_BACKEND`, else `static-vm` | Only `static-vm` exists |
 | `exec -f FILE`, `run -f FILE` | | Run a script from a file (`-` for stdin) instead of a command after `--` |
 
@@ -145,8 +149,8 @@ Optional INI files, so that the variables need not be set. Each value comes from
 
 | File | Where | Keys |
 |---|---|---|
-| User | `~/.config/linux-run/config.ini` (`$XDG_CONFIG_HOME` is honoured); on Windows `%APPDATA%\linux-run\config.ini` | `host`, `image`, `timeout`, `project_images` |
-| Project | `.linux-run.ini`, searched from the current folder up to the Git root (outside Git, the current folder only) | `image`, `timeout` |
+| User | `~/.config/linux-run/config.ini` (`$XDG_CONFIG_HOME` is honoured); on Windows `%APPDATA%\linux-run\config.ini` | `host`, `image`, `timeout`, `cache`, `project_images` |
+| Project | `.linux-run.ini`, searched from the current folder up to the Git root (outside Git, the current folder only) | `image`, `timeout`, `cache` (only to turn it off) |
 
 ```ini
 # user file
@@ -166,8 +170,27 @@ timeout = 1800
 - A project file's `image` is used only if `project_images` in the user file names it; the list is empty by default. Otherwise `put`, `exec`, `run` and `docker` without `--id` stop and say what to add. Nothing falls back to another image.
 - `project_images` takes exact names, or a prefix ending in `*`, separated by commas or spaces (indented lines may continue it). The `*` is a plain prefix match, so end a pattern in `/*`: `ghcr.io/me*` also allows `ghcr.io/me-evil/a`, and `python:*` also allows the registry `python:5000`. A bare `*` allows every image and must be the only entry.
 - `host` and `project_images` in a project file are ignored with a warning. A project `timeout` over 7200 is lowered to 7200.
+- `cache` takes `1`, `yes`, `true` or `on`, or `0`, `no`, `false` or `off`, in any case, as does `LINUX_RUN_CACHE`. A project file can only turn the cache off: a true value there is ignored with a warning.
 - Put comments on their own lines, starting with `#` or `;`. A comment after a value becomes part of it, and `#` or `;` in `project_images` is an error.
-- A broken file (not valid INI or UTF-8, no `[linux-run]` header, a bad `timeout`, a line over 1024 characters, over 64 KiB) stops every command that reads it, `end` included, and names the file. Fix or remove a broken project file, or run `end` from outside the project.
+- A broken file (not valid INI or UTF-8, no `[linux-run]` header, a bad `timeout` or `cache`, a line over 1024 characters, over 64 KiB) stops every command that reads it, `end` included, and names the file. Fix or remove a broken project file, or run `end` from outside the project. A bad `LINUX_RUN_CACHE` stops the same commands, wherever they are run.
+
+## Dependency cache
+
+Off unless asked for. With it, the `exec` calls of a session (and `run`) get a folder of the project's own at `/cache`, which stays after `end`. `XDG_CACHE_HOME=/cache`, `PIP_CACHE_DIR=/cache/pip`, `UV_CACHE_DIR=/cache/uv`, `UV_LINK_MODE=copy` and `npm_config_cache=/cache/npm` are set; a script may override them. `docker build` and `docker run` never get it.
+
+```bash
+python3 "$S" run --cache --src . -- make test
+python3 "$S" cache clear                       # this project's; --src DIR for another folder
+python3 "$S" cache clear --all                 # every project's
+```
+
+- Turn it on with `--cache`, `LINUX_RUN_CACHE` or `cache = yes` in the user file. A project file can only turn it off.
+- The project is its `origin` URL (any user and password removed from a `scheme://` URL), else the folder's path, so an SSH and an HTTPS clone have separate caches. The folder is `--src` (default `.`), while the settings still come from the current folder. If git refuses the repository (for example as "dubious ownership"), the call stops instead of guessing.
+- A cache over the worker's limit (5 GB unless its owner set `--cache-max-gb`) is emptied whole after a job or by the hourly clean-up, and the job's stderr says so when it happens after the job; the exit code does not change. A job can write more while it runs: the limit is not a disk limit.
+- `cache clear` leaves a cache that a job is using, names it and exits 2. It waits up to `--timeout`, then exits 124.
+- A worker without the cache runs the job without it and warns.
+- An image with a `USER` other than root cannot write `/cache`: `uv pip install` and `npm install` fail, and pip keeps nothing.
+- What a job left in the cache is input to the project's next job, from another branch or pull request too. After running code you do not trust, run `cache clear`.
 
 ## Limits and sessions
 
@@ -206,4 +229,4 @@ uv run --no-project --python 3.12 --with 'playwright==1.55.0' sh -c 'playwright 
 - If a call fails or the host looks wrong, run `doctor` before anything else: it names the failing check. `doctor --line` is the quiet form for a SessionStart hook.
 - `doctor` warns when the worker and this client are different releases: tell the user to upgrade the older one.
 - If the task needs a tool that is not installed on this machine, do not install it silently: ask the user whether to install it here or run the task on the worker.
-- Do not use this to reach other machines, and do not edit the worker's own config; it accepts only the five verbs, `docker` and the read-only `status`.
+- Do not use this to reach other machines, and do not edit the worker's own config; it accepts only the five verbs, `docker`, `cache-clear` and the read-only `status`.

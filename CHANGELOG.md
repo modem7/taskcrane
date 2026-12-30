@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- An opt-in dependency cache: a folder on the worker for each project, at `/cache` in `exec` and `run` jobs, with the cache variables of pip, uv and npm set, so that a repeat job does not download everything again. Turn it on with `--cache` on `begin` or `run`, `LINUX_RUN_CACHE`, or `cache = yes` in your own config file; a project file can only turn it off. It needs a worker upgraded to this release: an older one runs the job without it and warns.
+- `linux-run cache clear` empties this project's cache, and `cache clear --all` every one.
+- `install.sh --cache-max-gb N` sets the size over which a project's cache is emptied (5 GB by default). It is not a disk limit while a job runs.
+
+### Changed
+
+- `run --c`, until now short for `--changed`, is refused as ambiguous, since `run` also has `--cache`.
+- A `cache =` value in a config file, or a `LINUX_RUN_CACHE`, that is not yes or no is an error that stops every command that reads it, `end` included.
+
 ## [0.6.2] - 2026-12-30
 
 ### Security

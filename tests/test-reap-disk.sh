@@ -12,7 +12,9 @@ trap 'rm -rf -- "$tmp"' EXIT
 live=fedcba9876543210
 ended=0123456789abcdef
 sed -e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/job-images#" \
-    -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#" "$src" >"$tmp/reap"
+    -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#" \
+    -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#" \
+    -e "s#^KB_PER_GB=.*#KB_PER_GB=100#" "$src" >"$tmp/reap"
 echo open >"$tmp/egress"
 printf '%s\n' job:latest base:1 >"$tmp/job-images"
 mkdir "$tmp/bin" "$tmp/img"
@@ -154,6 +156,52 @@ reap 50000
 for name in ended forged empty path; do called "rmi -f sha256:$name"; done
 not_called 'rmi -f sha256:live'
 : >"$tmp/labelled"
+
+# In this copy a "GB" is 100 KB.
+step="dependency caches"
+small=0123456789abcdef0123456789abcdef
+big=fedcba9876543210fedcba9876543210
+fill() { # KEY KB
+    mkdir -p "$tmp/cache/$1"
+    head -c "$(($2 * 1024))" /dev/urandom >"$tmp/cache/$1/file"
+}
+has() { [ -e "$tmp/cache/$1/file" ] || fail "the cache $1 is gone"; }
+empty() { [ ! -e "$tmp/cache/$1" ] || fail "the cache $1 is still there"; }
+fill "$small" 200
+fill "$big" 600
+mkdir "$tmp/cache/other" # not a cache of ours
+reap 50000
+has "$small"
+empty "$big"
+[[ $out == *"$big was over 5 GB"* ]] || fail "did not say why: $out"
+echo 1 >"$tmp/cache-max"
+reap 50000
+empty "$small"
+echo junk >"$tmp/cache-max"
+fill "$small" 200
+fill "$big" 200
+reap 10240
+has "$small"
+has "$big"
+step="a dependency cache of many small files"
+(cd "$tmp/cache/$big" && seq 200 | xargs touch)
+reap 50000
+has "$small"
+empty "$big"
+fill "$big" 200
+step="low disk, one dependency cache in use"
+exec {held}>>"$tmp/cache/$big.lock"
+flock -s "$held"
+reap 500
+empty "$small"
+has "$big"
+fill "$big" 600
+reap 500
+has "$big"
+exec {held}>&-
+reap 500
+empty "$big"
+[ -d "$tmp/cache/other" ] || fail "removed a folder that is no cache"
 
 step="no work folder yet"
 rm -rf "$tmp/work"

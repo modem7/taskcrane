@@ -45,7 +45,7 @@ def isolated_config(tmp_path_factory, monkeypatch):
     """No test sees this machine's config files, variables or current folder."""
     for var in ("XDG_CONFIG_HOME", "APPDATA"):
         monkeypatch.setenv(var, str(tmp_path_factory.mktemp(var.lower())))
-    for var in ("HOST", "IMAGE", "TIMEOUT", "BACKEND"):
+    for var in ("HOST", "IMAGE", "TIMEOUT", "BACKEND", "CACHE"):
         monkeypatch.delenv(f"LINUX_RUN_{var}", raising=False)
     cwd = tmp_path_factory.mktemp("cwd")
     monkeypatch.chdir(cwd)
@@ -389,7 +389,7 @@ def test_doctor_healthy(worker, pinned, capfd):
     code, out, _ = run(capfd, "doctor")
     assert code == 0
     states = [ln.split()[0] for ln in out.splitlines()]
-    assert states == ["ok"] * 8  # three of them are the config rows
+    assert states == ["ok"] * 9  # four of them are the config rows
     assert "firstboot=done" in out and "worker@host-a" in out
     assert [c["words"][0] for c in calls(worker)] == ["status"]  # no session made
 
@@ -1347,7 +1347,8 @@ def test_settings_name_their_source(isolated_config, monkeypatch):
     assert warnings == []
     assert settings == {"host": ("host-e", "$LINUX_RUN_HOST"),
                         "image": ("ubuntu:24.04", "default"),
-                        "timeout": (33, str(project))}
+                        "timeout": (33, str(project)),
+                        "cache": (False, "default")}
     user = user_file("image = debian:12")
     args = lr.build_parser().parse_args(["--host", "host-o", "begin"])
     settings, _ = lr.resolve_settings(args, isolated_config)
@@ -2971,3 +2972,330 @@ def test_a_negative_size_never_gets_past_it(tmp_path):
         return  # a Python without the CVE-2025-8194 fix hands the member over
     # With the fix, tarfile itself ends the archive there.
     assert count == 1 and [p.name for p in (tmp_path / "out").iterdir()] == ["ok"]
+
+
+# --- dependency cache --------------------------------------------------------
+
+URL = "https://example.com/me/proj.git"
+CACHE_STATUS = "version=8\nfirstboot=done\ndocker=ok\ndisk_free_mb=20000\ncache_max_gb=5\n"
+NO_CACHE_WARNING = ("linux-run: warning: this worker has no dependency cache; "
+                    "running without it")
+
+
+def key_of(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+def repo(folder: Path, url: str | None = None) -> Path:
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    if url:
+        subprocess.run(["git", "-C", str(folder), "config", "remote.origin.url", url],
+                       check=True)
+    return folder
+
+
+def sent(root: Path) -> list[list[str]]:
+    return [c["words"] for c in calls(root)]
+
+
+@pytest.fixture
+def cached(worker, monkeypatch):
+    monkeypatch.setenv("FAKE_STATUS", CACHE_STATUS)
+    return worker
+
+
+@pytest.mark.parametrize("url", [
+    URL,
+    "https://me@example.com/me/proj.git",
+    "https://me:s3cret@example.com/me/proj.git",
+    "https://me:p@ss@example.com/me/proj.git",
+])
+def test_cache_key_is_the_origin_url_without_credentials(tmp_path, url):
+    assert lr.cache_key(repo(tmp_path / "one", url)) == key_of(URL)
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/me/other.git",
+    "git@example.com:me/proj.git",           # not a URL form: kept whole
+    "https://example.com/me/proj@v1.git",    # `@` in the path is not a user
+])
+def test_cache_key_of_another_url_differs(tmp_path, url):
+    key = lr.cache_key(repo(tmp_path / "one", url))
+    assert key == key_of(url) != key_of(URL)
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_cache_key_without_an_origin_is_the_resolved_path(tmp_path, monkeypatch, git):
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    if git:
+        repo(folder)
+    monkeypatch.chdir(tmp_path)
+    assert lr.cache_key(Path("plain")) == key_of(str(folder.resolve()))
+
+
+def test_cache_key_without_git_is_the_resolved_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    assert lr.cache_key(tmp_path) == key_of(str(tmp_path.resolve()))
+
+
+def test_begin_without_the_setting_is_as_before(cached, capfd):
+    assert run(capfd, "begin") == (0, SID + "\n", "")
+    assert sent(cached) == [["begin"]]
+
+
+@pytest.mark.parametrize("source", ["option", "env", "user"])
+def test_begin_with_the_cache_sends_the_key(
+        cached, isolated_config, monkeypatch, capfd, source):
+    repo(isolated_config, URL)
+    opts = []
+    if source == "option":
+        opts = ["--cache"]
+    elif source == "env":
+        monkeypatch.setenv("LINUX_RUN_CACHE", "1")
+    else:
+        user_file("cache = yes")
+    assert run(capfd, "begin", *opts) == (0, SID + "\n", "")
+    assert sent(cached) == [["status"], ["begin", key_of(URL)]]
+
+
+def test_cache_precedence(cached, isolated_config, monkeypatch, capfd):
+    """option, then environment, project file (off only), user file."""
+    def on(*opts: str) -> bool:
+        before = len(calls(cached))
+        code, _, err = run(capfd, "begin", *opts)
+        assert code == 0, err
+        lr.StaticVm("host-a").end(SID)
+        return len(sent(cached)[before:][-2]) == 2  # `begin KEY`, then `end`
+
+    user = user_file("cache = on")
+    assert on()
+    project = project_file(isolated_config, "cache = false")
+    assert not on()
+    monkeypatch.setenv("LINUX_RUN_CACHE", "TRUE")
+    assert on()
+    assert not on("--no-cache")
+    monkeypatch.setenv("LINUX_RUN_CACHE", "off")
+    project.write_text("[linux-run]\ncache = 1\n", encoding="utf-8")
+    assert not on()
+    assert on("--cache")
+    monkeypatch.setenv("LINUX_RUN_CACHE", "")
+    project.unlink()
+    user.unlink()
+    assert not on()
+
+
+@pytest.mark.parametrize("value", ["1", "yes", "TRUE", "On", "0", "no", "False", "off"])
+def test_cache_values(isolated_config, value):
+    user_file(f"cache = {value}")
+    args = lr.build_parser().parse_args(["begin"])
+    settings, warnings = lr.resolve_settings(args, isolated_config)
+    assert settings["cache"].value is (value.lower() in ("1", "yes", "true", "on"))
+    assert warnings == []
+
+
+@pytest.mark.parametrize("where", ["user", "project"])
+def test_a_bad_cache_value_in_a_file_is_a_broken_file(
+        worker, isolated_config, capfd, where):
+    path = (user_file("cache = s3cret") if where == "user"
+            else project_file(isolated_config, "cache = s3cret"))
+    code, out, err = run(capfd, "begin")
+    assert code == 2 and f"broken config file {path}: cache" in err
+    assert "s3cret" not in out + err and calls(worker) == []
+
+
+def test_a_bad_cache_variable_is_a_clean_error(worker, monkeypatch, capfd):
+    monkeypatch.setenv("LINUX_RUN_CACHE", "maybe")
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and "$LINUX_RUN_CACHE" in err and "'maybe'" in err
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("old", ["no key in status", "no status verb"])
+def test_a_worker_without_the_cache_warns_and_runs_without_it(
+        worker, monkeypatch, capfd, old):
+    if old == "no status verb":
+        monkeypatch.setenv("FAKE_OLD_WORKER", "1")
+    code, out, err = run(capfd, "begin", "--cache")
+    assert (code, out) == (0, SID + "\n") and err.splitlines() == [NO_CACHE_WARNING]
+    assert sent(worker) == [["status"], ["begin"]]
+
+
+def test_run_sends_the_key_of_src(cached, tmp_path, capfd):
+    src = repo(tmp_path / "proj", URL)
+    code, _, err = run(capfd, "run", "--cache", "--src", str(src), "--", "true")
+    assert code == 0, err
+    assert sent(cached)[:2] == [["status"], ["begin", key_of(URL)]]
+
+
+def test_run_no_cache_beats_a_file(cached, tmp_path, capfd):
+    user_file("cache = true")
+    code, _, err = run(capfd, "run", "--no-cache", "--src", str(tmp_path), "--", "true")
+    assert code == 0, err
+    assert sent(cached)[0] == ["begin"]
+
+
+def test_docker_never_asks_for_the_cache(cached, tmp_path, capfd):
+    user_file("cache = true")
+    code, _, err = run(capfd, "docker", "--src", str(tmp_path), "--", "images")
+    assert code == 0, err
+    assert sent(cached)[0] == ["begin"]
+
+
+def test_begin_with_the_cache_refuses_a_missing_src(cached, tmp_path, capfd):
+    code, _, err = run(capfd, "begin", "--cache", "--src", str(tmp_path / "none"))
+    assert code == 2 and "is not a directory" in err
+    assert calls(cached) == []
+
+
+def test_cache_clear_names_this_project(worker, isolated_config, tmp_path, capfd):
+    repo(isolated_config, URL)
+    other = repo(tmp_path / "other", URL + "2")
+    assert run(capfd, "cache", "clear") == (0, "", "")
+    assert run(capfd, "cache", "clear", "--src", str(other))[0] == 0
+    assert run(capfd, "cache", "clear", "--all")[0] == 0
+    assert sent(worker) == [["cache-clear", key_of(URL)], ["cache-clear", key_of(URL + "2")],
+                            ["cache-clear", "all"]]
+
+
+@pytest.mark.parametrize("argv", [
+    ["cache"], ["cache", "clear", "--all", "--src", "."], ["cache", "clear", "all"],
+])
+def test_cache_clear_refuses_a_bad_command_line(worker, capfd, argv):
+    with pytest.raises(SystemExit) as exc:
+        lr.main(argv)
+    assert exc.value.code == 2 and calls(worker) == []
+
+
+def test_cache_clear_refuses_a_missing_src(worker, tmp_path, capfd):
+    code, _, err = run(capfd, "cache", "clear", "--src", str(tmp_path / "none"))
+    assert code == 2 and "is not a directory" in err
+    assert calls(worker) == []
+
+
+def test_cache_clear_passes_on_a_cache_in_use(worker, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_FAIL", "cache-clear")
+    monkeypatch.setenv("FAKE_STDERR", "the cache abc is in use and was not cleared\x1b")
+    code, _, err = run(capfd, "cache", "clear", "--all")
+    assert code == 2
+    assert "cache clear failed: the cache abc is in use and was not cleared?" in err
+
+
+def test_cache_clear_waits_the_job_timeout(worker, monkeypatch, capfd):
+    seen = []
+    real = lr.subprocess.run
+
+    def spy(argv, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(lr.subprocess, "run", spy)
+    assert run(capfd, "--timeout", "900", "cache", "clear", "--all")[0] == 0
+    assert seen == [900]
+
+
+def test_cache_clear_that_takes_too_long_says_it_may_go_on(worker, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_SLOW", "5")
+    code, _, err = run(capfd, "--timeout", "1", "cache", "clear", "--all")
+    assert code == 124 and "the worker may still be clearing" in err
+
+
+@pytest.mark.parametrize("opts,line", [
+    ((), "cache off (default)"),
+    (("LINUX_RUN_CACHE", "yes"), "cache on ($LINUX_RUN_CACHE)"),
+])
+def test_doctor_shows_the_cache_setting(worker, pinned, monkeypatch, capfd, opts, line):
+    if opts:
+        monkeypatch.setenv(*opts)
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and line in out
+
+
+@pytest.mark.parametrize("value", ["1", "yes", "TRUE", "on"])
+@pytest.mark.parametrize("user", [None, "off", "on"])
+def test_a_project_file_cannot_turn_the_cache_on(
+        cached, pinned, isolated_config, capfd, value, user):
+    mine = user_file(f"cache = {user}") if user else None
+    path = project_file(isolated_config, f"cache = {value}")
+    code, _, err = run(capfd, "begin")
+    assert code == 0
+    assert err.splitlines() == [f"linux-run: warning: {path}: cache can only be turned "
+                                "off in a project file; ignored"]
+    assert len(sent(cached)[-1]) == (2 if user == "on" else 1)
+    code, out, _ = run(capfd, "doctor")
+    source = mine if user else "default"
+    assert code == 0 and f"cache {user or 'off'} ({source})" in out
+
+
+@pytest.mark.parametrize("source", ["option", "env"])
+def test_a_project_file_that_says_on_does_not_block_the_others(
+        cached, isolated_config, monkeypatch, capfd, source):
+    project_file(isolated_config, "cache = on")
+    if source == "env":
+        monkeypatch.setenv("LINUX_RUN_CACHE", "on")
+    assert run(capfd, "begin", *(["--cache"] if source == "option" else []))[0] == 0
+    assert len(sent(cached)[-1]) == 2
+
+
+def test_a_project_file_turns_the_cache_off(cached, pinned, isolated_config, capfd):
+    user_file("cache = on")
+    path = project_file(isolated_config, "cache = off")
+    assert run(capfd, "begin") == (0, SID + "\n", "")
+    assert sent(cached) == [["begin"]]
+    assert f"cache off ({path})" in run(capfd, "doctor")[1]
+
+
+@pytest.mark.parametrize("argv", [
+    ["begin", "--cache"], ["run", "--cache", "--", "true"],
+])
+def test_a_failed_connection_is_not_a_worker_without_the_cache(
+        worker, monkeypatch, capfd, argv):
+    monkeypatch.setenv("FAKE_SSH_ERROR", "ssh: connect to host x: Connection refused\x1b")
+    code, out, err = run(capfd, *argv)
+    assert (code, out) == (255, "")
+    assert err.splitlines() == [
+        "linux-run: status failed: ssh: connect to host x: Connection refused?"]
+    assert sent(worker) == [["status"]]
+
+
+def refused_repo(folder: Path, how: str, monkeypatch) -> Path:
+    """A folder whose repository git will not read."""
+    if how == "broken":
+        folder.mkdir()
+        (folder / ".git").write_text("gitdir: nowhere\n")
+    else:  # "dubious ownership"
+        repo(folder, URL)
+        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    return folder
+
+
+@pytest.mark.parametrize("how", ["broken", "owner"])
+@pytest.mark.parametrize("below", [".", "sub"])
+@pytest.mark.parametrize("verb", [["begin", "--cache"], ["cache", "clear"]])
+def test_a_repository_git_refuses_never_gets_the_path_key(
+        cached, tmp_path, monkeypatch, capfd, how, below, verb):
+    folder = refused_repo(tmp_path / "proj", how, monkeypatch) / below
+    folder.mkdir(exist_ok=True)
+    code, out, err = run(capfd, *verb, "--src", str(folder))
+    assert (code, out) == (2, "")
+    assert "linux-run: no cache key: git does not accept the repository" in err
+    assert [w[0] for w in sent(cached)] == (["status"] if verb[0] == "begin" else [])
+
+
+def test_cache_key_of_a_repository_without_git_installed_is_the_path(tmp_path, monkeypatch):
+    repo(tmp_path / "one", URL)
+    monkeypatch.setenv("PATH", "")
+    assert lr.cache_key(tmp_path / "one") == key_of(str((tmp_path / "one").resolve()))
+
+
+def test_cache_key_ignores_git_dir_and_work_tree(tmp_path, monkeypatch):
+    mine = repo(tmp_path / "mine", URL)
+    other = repo(tmp_path / "other", URL + "2")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    assert lr.cache_key(mine) == key_of(URL)
+    assert lr.cache_key(plain) == key_of(str(plain.resolve()))

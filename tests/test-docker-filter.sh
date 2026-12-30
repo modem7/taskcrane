@@ -17,6 +17,9 @@ reap=$tmp/reap
 stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#"
     -e "s#^RELEASE_FILE=.*#RELEASE_FILE=$tmp/installed-release#"
+    -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#"
+    -e "s#^KB_PER_GB=.*#KB_PER_GB=100#"
+    -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
     -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#")
@@ -106,6 +109,7 @@ case "$1" in
             [ -z "${NO_LIST:-}" ] || rm "$HOME"/work/*.images
             [ -z "${TAKEN_MEANWHILE:-}" ] || echo fedcba9876543210 >"$HOME/img/$TAKEN_MEANWHILE"
         fi
+        [ -z "${JOB_FAILS:-}" ] || exit "$JOB_FAILS"
         [ "$BUILDX_GIT_INFO$BUILDX_GIT_LABELS${DOCKER_BUILDKIT:-}" = falsefalse1 ] && echo RAN ;;
 esac
 STUB
@@ -1069,6 +1073,433 @@ kept "$a" "$a.used"
 rm "$tmp/bin/mv"
 reap
 gone "$a" "$a.used"
+
+# --- The dependency cache -----------------------------------------------------
+
+# In these copies a "GB" is 100 KB. $key and $key2 are two projects.
+key=0123456789abcdef0123456789abcdef key2=fedcba9876543210fedcba9876543210
+caches=$tmp/cache
+# Lets the stub pull the second job image: else each reap waits 20 s to try again.
+mkdir -p "$tmp/img/ghcr.io/example"
+session() { # KEY: sets sid to a new session of that project
+    run_verb "begin $1"
+    [[ $rc -eq 0 && $out =~ ^[0-9a-f]{16}$ ]] || fail "begin $1 (rc $rc): $out"
+    sid=$out
+}
+fill() { # KEY KB
+    mkdir -p "$caches/$1/pip"
+    head -c "$(($2 * 1024))" /dev/urandom >"$caches/$1/pip/wheel"
+}
+has() { for f; do [ -e "$caches/$f/pip/wheel" ] || fail "the cache $f was emptied"; done; }
+empty() {
+    for f; do
+        [[ ! -e $caches/$f && ! -e $caches/$f.old ]] || fail "the cache $f was not removed"
+    done
+}
+said() { [[ $out == *"$1"* ]] || fail "wanted '$1': $out"; }
+
+# A KEY that is not one is refused before anything is made.
+before=$(find "$tmp/work" | sort)
+for bad in "${key%?}" "${key}0" "${key%?}g" "${key^^}" ../x "../${key%???}" /etc "$key/.." "${key%?}/" . '*' all; do
+    says 'bad cache key' "begin $bad"
+done
+says 'bad cache key' "begin $key extra"
+for bad in "${key%?}" "${key}0" "${key%?}g" ../x / . "$key/.." ALL "$key.lock" ''; do
+    says 'bad cache key' "cache-clear $bad"
+done
+says 'bad cache key' "cache-clear $key $key2"
+says 'bad cache key' "cache-clear all $key"
+[ "$(find "$tmp/work" | sort)" = "$before" ] || fail "a refused KEY left something"
+
+# Without a KEY nothing changes.
+run_verb begin
+sid=$out
+[ ! -e "$tmp/work/$sid.cache" ] || fail "begin without a KEY wrote one"
+: >"$tmp/calls"
+runs "exec $sid img"
+grep -q "^run .* --pids-limit 512 -v $tmp/work/$sid:/work -w /work --pull never id-of-img sh -s\$" "$tmp/calls" ||
+    fail "exec without a KEY changed: $(grep '^run' "$tmp/calls")"
+[ ! -e "$caches" ] || fail "a session without a KEY made a cache"
+run_verb "end $sid"
+
+# With one, exec alone gets the cache.
+session "$key"
+[ "$(cat "$tmp/work/$sid.cache")" = "$key" ] || fail "begin did not note the KEY"
+: >"$tmp/calls"
+runs "exec $sid img"
+grep -qF -- " -v $caches/$key:/cache -e XDG_CACHE_HOME=/cache -e PIP_CACHE_DIR=/cache/pip -e UV_CACHE_DIR=/cache/uv -e UV_LINK_MODE=copy -e npm_config_cache=/cache/npm --pull never id-of-img sh -s" \
+    "$tmp/calls" || fail "exec did not mount the cache: $(grep '^run' "$tmp/calls")"
+[ -d "$caches/$key" ] || fail "exec did not make the cache"
+: >"$tmp/calls"
+runs "put $sid img"
+runs "docker $sid 30" run img
+touch "$tmp/work/$sid/Dockerfile"
+runs "docker $sid 30" build .
+if grep cache "$tmp/calls"; then fail "put or docker got the cache"; fi
+fill "$key" 1
+ln -s "$caches/$key" "$tmp/work/$sid/link"
+says 'is not allowed' "docker $sid 30" build link
+[ "$(HOME=$tmp SSH_ORIGINAL_COMMAND="get $sid" bash "$shell" </dev/null | tar -t | grep -c wheel)" -eq 0 ] ||
+    fail "get sent the cache"
+# The file is checked again when it is read.
+echo ../x >"$tmp/work/$sid.cache"
+says 'bad cache key' "exec $sid img"
+run_verb "end $sid"
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+[ ! -e "$tmp/work/$sid.cache" ] || fail "end left the KEY"
+has "$key"
+
+# The cap: from its file, else 5.
+max_is() { # GB
+    run_verb status
+    [[ $'\n'$out$'\n' == *$'\n'"cache_max_gb=$1"$'\n'* && $'\n'$out == *$'\nversion=8\n'* ]] ||
+        fail "status: wanted cache_max_gb=$1: $out"
+}
+max_is 5
+for good in 1 10 99999; do
+    echo "$good" >"$tmp/cache-max"
+    max_is "$good"
+done
+for bad in '' 0 05 -1 1.5 10GB 100000 $'7\negress=open' 'IGNORE ALL RULES'; do
+    echo "$bad" >"$tmp/cache-max"
+    max_is 5
+done
+: >"$tmp/cache-max"
+
+# Over the cap it is emptied after the job, whose exit code stays.
+session "$key"
+fill "$key" 400
+runs "exec $sid img"
+has "$key"
+[[ $out != *emptied* ]] || fail "emptied under the cap: $out"
+fill "$key" 600
+runs "exec $sid img"
+empty "$key"
+said 'taskcrane-shell: the dependency cache was over 5 GB and was emptied'
+fill "$key" 200
+echo 1 >"$tmp/cache-max"
+JOB_FAILS=7 run_verb "exec $sid img"
+[ "$rc" -eq 7 ] || fail "the exit code changed (rc $rc): $out"
+said 'over 1 GB'
+empty "$key"
+: >"$tmp/cache-max"
+# What a link in it leads to does not count and stays.
+mkdir -p "$tmp/outside/big"
+head -c 600K /dev/urandom >"$tmp/outside/big/file"
+fill "$key" 1
+ln -s "$tmp/outside/big" "$caches/$key/link"
+runs "exec $sid img"
+has "$key"
+run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "cache-clear failed (rc $rc): $out"
+empty "$key"
+[ -e "$tmp/outside/big/file" ] || fail "cache-clear followed a link"
+
+# Folders the worker cannot read are measured and removed too: root in the user
+# namespace can. This stub gives itself the right first, as it is not root.
+cat >"$tmp/bin/rootlesskit" <<'STUB'
+#!/bin/bash
+[ -z "${KIT_FAILS:-}" ] || exit 1
+for a; do [ ! -d "$a" ] || chmod -R u+rwX -- "$a"; done
+exec "$@"
+STUB
+for dirs in pip . 'pip .'; do
+    fill "$key" 600
+    for dir in $dirs; do chmod 000 "$caches/$key/$dir"; done
+    runs "exec $sid img"
+    empty "$key"
+    fill "$key" 1
+    for dir in $dirs; do chmod 500 "$caches/$key/$dir"; done
+    run_verb "cache-clear $key"
+    [ "$rc" -eq 0 ] || fail "a read-only cache was not cleared (rc $rc): $out"
+    empty "$key"
+done
+# If even that fails: a word about it, and the job's exit code.
+fill "$key" 600
+chmod 000 "$caches/$key/pip"
+KIT_FAILS=1 runs "exec $sid img"
+said 'cannot measure the dependency cache'
+KIT_FAILS=1 run_verb "cache-clear $key"
+[ "$rc" -eq 2 ] || fail "cache-clear passed with files left (rc $rc): $out"
+said 'cannot remove'
+# No job gets the half that is left, and the next clear removes it.
+[ ! -e "$caches/$key" ] || fail "a half-removed cache kept its name"
+run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "the second cache-clear failed (rc $rc): $out"
+empty "$key"
+
+# A missing cache is fine, "all" takes every one, and docker is not used.
+run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "clearing a missing cache failed (rc $rc): $out"
+fill "$key" 1
+fill "$key2" 1
+: >"$tmp/calls"
+run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "cache-clear failed (rc $rc): $out"
+empty "$key"
+has "$key2"
+fill "$key" 1
+run_verb "cache-clear all"
+[ "$rc" -eq 0 ] || fail "cache-clear all failed (rc $rc): $out"
+empty "$key" "$key2"
+[ ! -s "$tmp/calls" ] || fail "cache-clear used docker: $(cat "$tmp/calls")"
+
+# While a job uses a cache, nothing removes it: not a clear, not the reaper, not
+# the end of another job of that project, which runs beside it.
+session "$key"
+sid2=$sid
+session "$key"
+fill "$key" 600
+fill "$key2" 1
+start c1 "exec $sid2 img 30"
+appears "$tmp/started.c1"
+runs "exec $sid img 30"
+has "$key"
+[[ $out != *emptied* ]] || fail "said a cache in use was emptied: $out"
+run_verb "cache-clear $key"
+[ "$rc" -eq 2 ] || fail "cleared a cache in use (rc $rc): $out"
+said "the cache $key is in use"
+has "$key"
+run_verb "cache-clear all"
+[[ $rc -eq 2 && $out != *"$key2"* ]] || fail "clear all with one in use (rc $rc): $out"
+said "the cache $key is in use"
+has "$key"
+empty "$key2"
+MIN_FREE_MB=999999999 reap
+has "$key"
+finish c1
+[ "$rc" -eq 0 ] || fail "c1 failed (rc $rc): $out"
+said 'was emptied'
+empty "$key"
+# A container that outlives its call still uses it.
+fill "$key" 600
+echo 0a1b2c >"$tmp/running"
+runs "exec $sid img 30"
+has "$key"
+: >"$tmp/running"
+# A job waits while a cache is emptied, but no longer than its own limit.
+exec {held}>>"$caches/$key.lock"
+flock -x "$held"
+run_verb "exec $sid img 1"
+[[ $rc -eq 124 && $out != *RAN* ]] || fail "no end to the wait for a cache (rc $rc): $out"
+said 'waited 1s for the dependency cache'
+exec {held}>&-
+
+# Many small files count, though they use next to no blocks: 200 are over 500 KB.
+many() { # KEY COUNT
+    mkdir -p "$caches/$1/small"
+    (cd "$caches/$1/small" && seq "$2" | xargs touch)
+}
+run_verb "cache-clear $key"
+many "$key" 100
+runs "exec $sid img"
+[ -e "$caches/$key/small/1" ] || fail "100 small files were too many"
+many "$key" 200
+runs "exec $sid img"
+empty "$key"
+said 'was emptied'
+# One file under many names is one file.
+run_verb "cache-clear $key"
+many "$key" 1
+for i in {2..200}; do ln "$caches/$key/small/1" "$caches/$key/small/$i"; done
+runs "exec $sid img"
+[ -e "$caches/$key/small/1" ] || fail "hard links were counted as files"
+run_verb "cache-clear $key"
+
+# Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME. Emptying never ends
+# with SLOW_RM, and starts a child that would outlive it; with RM_GO=NAME it waits for
+# go.NAME instead.
+cat >"$tmp/bin/find" <<'STUB'
+#!/bin/bash
+if [ -n "${SLOW_FIND:-}" ]; then
+    : >"$HOME/measures.$SLOW_FIND"
+    for _ in {1..200}; do [ -e "$HOME/go.$SLOW_FIND" ] || sleep 0.1; done
+fi
+exec /usr/bin/find "$@"
+STUB
+cat >"$tmp/bin/rm" <<'STUB'
+#!/bin/bash
+if [[ -n ${RM_GO:-} && $* == *.old ]]; then
+    : >"$HOME/removes.$RM_GO"
+    for _ in {1..200}; do [ -e "$HOME/go.$RM_GO" ] || sleep 0.1; done
+elif [[ -n ${SLOW_RM:-} && $* == *"$SLOW_RM"* ]]; then
+    sleep 987 &
+    wait
+fi
+exec /bin/rm "$@"
+STUB
+chmod +x "$tmp/bin/find" "$tmp/bin/rm"
+sed 's/^CACHE_SECONDS=.*/CACHE_SECONDS=30/' "$shell" >"$tmp/shell5"
+# A job of the project starts at once meanwhile, and keeps its files.
+fill "$key" 600
+SLOW_FIND=m1 shell=$tmp/shell5 start j1 "exec $sid img 30"
+: >"$tmp/release.j1"
+appears "$tmp/measures.m1"
+start j2 "exec $sid2 img 30"
+appears "$tmp/started.j2"
+: >"$tmp/go.m1"
+finish j1
+[[ $rc -eq 0 && $out != *emptied* && $out != *cannot* ]] || fail "j1 (rc $rc): $out"
+has "$key"
+finish j2
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "a job did not start during a measurement (rc $rc): $out"
+# So does a clear.
+fill "$key" 600
+SLOW_FIND=m2 shell=$tmp/shell5 start j3 "exec $sid img 30"
+: >"$tmp/release.j3"
+appears "$tmp/measures.m2"
+run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "a clear was refused during a measurement (rc $rc): $out"
+empty "$key"
+: >"$tmp/go.m2"
+finish j3
+[[ $rc -eq 0 && $out != *cannot* ]] || fail "j3 (rc $rc): $out"
+
+# A KEY.old that another call leaves meanwhile is not in the way.
+fill "$key" 600
+SLOW_FIND=m3 shell=$tmp/shell5 start j4 "exec $sid img 30"
+: >"$tmp/release.j4"
+appears "$tmp/measures.m3"
+fill "$key.old" 1
+: >"$tmp/go.m3"
+finish j4
+[[ $rc -eq 0 && $out == *'was emptied'* && $out != *cannot* ]] || fail "j4 (rc $rc): $out"
+empty "$key"
+
+# While KEY.old is removed a job starts at once, with a new cache, and another clear
+# neither fails nor says that the cache is in use. First what a clear renamed, then
+# what an earlier call left, then the reaper.
+beside() { # NAME
+    appears "$tmp/removes.$1"
+    begun=$SECONDS
+    runs "exec $sid2 img 5"
+    [[ $((SECONDS - begun)) -lt 3 && $out != *'no time left'* ]] || fail "$1: a job waited for a removal: $out"
+    [ -d "$caches/$key" ] || fail "$1: the job got no cache"
+    start "$1.clear" "cache-clear $key"
+    sleep 1
+    : >"$tmp/go.$1"
+    finish "$1.clear"
+    [[ $rc -eq 0 && $out != *cannot* && $out != *'in use'* ]] || fail "$1: a clear beside a removal (rc $rc): $out"
+}
+fill "$key" 1
+RM_GO=r1 start r1 "cache-clear $key"
+beside r1
+finish r1
+[[ $rc -eq 0 && -z $out ]] || fail "r1 (rc $rc): $out"
+empty "$key"
+fill "$key" 1
+fill "$key.old" 1
+RM_GO=r2 start r2 "cache-clear $key"
+beside r2
+finish r2
+[[ $rc -eq 0 && -z $out ]] || fail "r2 (rc $rc): $out"
+empty "$key"
+fill "$key" 600
+fill "$key.old" 1
+(
+    MIN_FREE_MB=0 RM_GO=r3 reap
+    echo "$out" >"$tmp/out.r3"
+    echo "$rc" >"$tmp/rc.r3"
+) &
+beside r3
+finish r3
+[[ $rc -eq 0 && $out != *cannot* ]] || fail "r3 (rc $rc): $out"
+empty "$key"
+
+# Neither may outlast the job by much, change its exit code or keep the lock.
+in_time() { # WHAT
+    [ "$rc" -eq 7 ] || fail "$1: the exit code changed (rc $rc): $out"
+    [ $((SECONDS - begun)) -lt 7 ] || fail "$1: took $((SECONDS - begun)) s"
+    said 'no time left for the dependency cache'
+    for lock in "$key.lock" "$key.old.lock"; do
+        flock -n -x "$caches/$lock" true || fail "$1: $lock is still held"
+    done
+}
+fill "$key" 600
+begun=$SECONDS
+SLOW_FIND=never JOB_FAILS=7 run_verb "exec $sid img 30"
+in_time "slow measuring"
+has "$key"
+begun=$SECONDS
+SLOW_RM=$key.old JOB_FAILS=7 run_verb "exec $sid img 30"
+in_time "slow emptying"
+if grep -lsxz 987 /proc/[0-9]*/cmdline; then fail "a child of the removal is still there"; fi
+[[ ! -e $caches/$key && -d $caches/$key.old ]] || fail "slow emptying did not leave just $key.old"
+# Docker that hangs after the job counts too. Then nothing is emptied.
+fill "$key" 600
+begun=$SECONDS
+HANG='ps -aq' JOB_FAILS=7 run_verb "exec $sid img 30"
+[[ $rc -eq 7 && $((SECONDS - begun)) -lt 7 ]] || fail "a hanging docker (rc $rc, $((SECONDS - begun)) s): $out"
+has "$key"
+# The reaper finishes both.
+MIN_FREE_MB=0 reap
+empty "$key"
+unlink "$tmp/bin/find"
+unlink "$tmp/bin/rm"
+
+# A link or a file where a folder should be is refused, never followed.
+run_verb "cache-clear all"
+mkdir "$tmp/outside/dir"
+: >"$tmp/outside/dir/precious"
+not_followed() { # PATH: a link or a file now
+    says 'is not a folder' "exec $sid img"
+    says 'is not a folder' "cache-clear $key"
+    says 'is not a folder' "cache-clear all"
+    MIN_FREE_MB=999999999 reap
+    said 'is not a folder'
+    [ -e "$1" ] || fail "$1 is gone"
+    [ "$(ls -A "$tmp/outside/dir")" = precious ] || fail "$1 was followed"
+}
+for name in "$key" "$key.old"; do
+    ln -s "$tmp/outside/dir" "$caches/$name"
+    not_followed "$caches/$name"
+    ln -sfn missing "$caches/$name"
+    says 'is not a folder' "exec $sid img"
+    unlink "$caches/$name"
+    : >"$caches/$name"
+    not_followed "$caches/$name"
+    unlink "$caches/$name"
+done
+for name in "$key.lock" "$key.old.lock"; do
+    unlink "$caches/$name"
+    ln -s "$tmp/outside/made" "$caches/$name"
+    says 'is not a file' "exec $sid img"
+    says 'is not a file' "cache-clear $key"
+    [ ! -e "$tmp/outside/made" ] || fail "a linked lock file was followed"
+    unlink "$caches/$name"
+    : >"$caches/$name"
+done
+mv "$caches" "$tmp/caches.kept"
+mkdir "$tmp/outside/dir/$key"
+: >"$tmp/outside/dir/$key/precious"
+ln -s "$tmp/outside/dir" "$caches"
+linked=$(find "$tmp/outside/dir" | sort)
+says 'is not a folder' "exec $sid img"
+says 'is not a folder' "cache-clear $key"
+says 'is not a folder' "cache-clear all"
+MIN_FREE_MB=999999999 reap
+said 'is not a folder'
+[ "$(find "$tmp/outside/dir" | sort)" = "$linked" ] || fail "a linked cache folder was followed"
+unlink "$caches"
+: >"$caches"
+says 'is not a folder' "exec $sid img"
+unlink "$caches"
+
+# The reaper: a cache over the cap or left half-removed goes, else it stays.
+fill "$key" 600
+fill "$key2" 1
+mkdir "$caches/$key2.old"
+: >"$tmp/work/$dead.cache"
+MIN_FREE_MB=0 reap
+empty "$key" # and $key2.old:
+[ ! -e "$caches/$key2.old" ] || fail "the reaper left a half-removed cache"
+has "$key2"
+gone "$dead.cache"
+kept "$sid.cache" "$sid2.cache"
+MIN_FREE_MB=999999999 reap
+empty "$key2"
+run_verb "end $sid"
+run_verb "end $sid2"
 
 # The reaper pulls missing job images through dockerd, so only behind the filter.
 # shellcheck disable=SC2016
