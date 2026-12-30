@@ -69,7 +69,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 | The host key must already be known, agent, port and X11 forwarding and Kerberos delegation are off, the worker cannot change the pinned host keys, and a host cannot be read as an SSH option | `SSH_OPTS`, `check_host`, `_argv` | `test_ssh_is_pinned_and_host_cannot_be_an_option`, `test_ssh_options_block_tty_and_forwarding` |
 | `get` writes nothing outside `--dest`, creates no link and writes no special or sparse file | `unpack` | `test_unpack_refuses_escapes`, `test_no_link_is_created` |
 | `get` writes nothing into `.git` and no `HEAD`, so a result does not become a repository whose hooks git runs | `unpack` | `test_unpack_skips_a_planted_git`, `test_unpack_never_writes_a_head` |
-| Worker error text from `begin`, `put`, `get`, `end` and `doctor`, and the names of skipped files, are cut to printable ASCII | `clean` | `test_worker_stderr_is_cleaned`, `test_skipped_links_are_named_in_one_cleaned_message` |
+| Worker error text from `status`, `begin`, `put`, `get`, `end`, `cache clear` and `doctor`, and the names of skipped files, are cut to printable ASCII | `clean` | `test_worker_stderr_is_cleaned`, `test_skipped_links_are_named_in_one_cleaned_message` |
 | On Windows, `ssh` and `git` are not taken from the current folder | `safe_program_search` | `test_a_planted_program_is_not_run` |
 | A repository's own config file cannot choose the worker, and can choose an image only from your allow list | `resolve_settings` | `test_project_file_cannot_set_host_or_project_images`, `test_project_image_refused_by_default` |
 | `.env*` files and `.ssh` folders are not sent unless you ask | `is_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named` |

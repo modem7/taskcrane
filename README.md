@@ -22,7 +22,7 @@ On your PC, your agent runs the client (`client/linux_run.py`), which talks to t
 
 ![Architecture. On your PC, a coding agent runs linux_run.py, which holds the SSH key and calls taskcrane-shell on the worker. The shell manages one work folder per session and drives rootless Docker, which starts throwaway job containers that mount that folder. Their traffic passes the taskcrane-egress filter: the internet is allowed, the local network is dropped unless you allow it. The worker holds no secrets and no model credentials.](docs/architecture.svg)
 
-![One job. begin returns a session id; put sends the project, which is unpacked in a container with no network; exec or docker runs the work and returns output and exit code; get returns the work folder; end removes the session's containers, the images its docker calls built or pulled, and the work folder. The worker's job images and the Docker build cache stay.](docs/job-sequence.svg)
+![One job. begin returns a session id; put sends the project, which is unpacked in a container with no network; exec or docker runs the work and returns output and exit code; get returns the work folder; end removes the session's containers, the images its docker calls built or pulled, and the work folder. The worker's job images, the Docker build cache and any dependency cache stay.](docs/job-sequence.svg)
 
 ## What you need
 

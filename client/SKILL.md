@@ -111,7 +111,7 @@ On Windows use `py -3` in place of `python3`.
 |---|---|---|
 | `--host` | `$LINUX_RUN_HOST`, else the user file | Worker ssh alias |
 | `--image` | `$LINUX_RUN_IMAGE`, else a config file, else `ubuntu:24.04` | Image for `put`, `exec` and `run`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
-| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
+| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too, and for `cache clear`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
 | `--include-secrets` | off | Option of `put`, `run` and `docker`, given after the verb: also send `.env*` files and `.ssh` folders. Not with `docker --id` |
 | `docker --src DIR --dest DIR --id ID` | `.`, none, none | Options of the `docker` verb, given after it. `--id` uses a session you `put` to and does not end it; `--src` goes with it only for `--changed`. `--image` only picks the image that unpacks the project (needs `tar`) |
 | `--cache`, `--no-cache` | `$LINUX_RUN_CACHE`, else a config file (a project file only to turn it off), else off | Options of `begin` and `run`, given after the verb: the [dependency cache](#dependency-cache) |
