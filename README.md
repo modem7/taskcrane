@@ -405,7 +405,7 @@ Docker itself gets no proxy setting, so image pulls may fail on a machine that c
 
 ## Resource limits
 
-The limits file and the out-of-memory messages are not in v0.7.0 or earlier.
+The limits file, the limits on `put` containers and the out-of-memory messages are not in v0.7.0 or earlier.
 
 By default each `exec`, `docker run` and `put` container gets at most 4 GB of memory (plus as much swap, if the worker has swap), 4 CPUs (fewer if the worker has fewer) and 512 processes. A job may run for 600 seconds, or for as long as the client asks, up to 7200. `docker build` has no memory or CPU limit.
 
@@ -437,7 +437,7 @@ Write one `key=value` on each line, without spaces around `=` and without a comm
 **Builds** have no limit of their own, only one cap that all builds share, and only once you set `build_memory` or `build_cpus`. It does not cover `exec` or `docker run` containers, and it has no process limit.
 
 - It also covers the Docker daemons, with what they do for other jobs. Leave memory for them: when it runs out, any build can fail, and running jobs can be affected.
-- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if no cap is in force.
+- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if a cap you set has no effect.
 - The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again.
 - After you remove a build key, the next build sets "no limit" on `app.slice`. That hides a limit of your own on `app.slice` until the user manager restarts, for example at a reboot.
 - A failed build says `the build ran out of memory (limit 8g, shared by all builds)` when a process under the cap was killed for want of memory while it ran, which another build can have caused. This message is best effort too.
