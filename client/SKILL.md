@@ -32,11 +32,11 @@ If the user asks what linux-run can do, or what the options are, answer with thi
 | Empty that cache | "Clear the cache" | `cache clear`; `--all` for every project's |
 | Read the outcome as data | "Give me the result as JSON" | `--json` |
 | Use different tools | "Run it on Debian 12" | `--image debian:12` |
-| Allow a job more time | "Give it 30 minutes" | `--timeout 1800` (2 hours at most) |
+| Allow a job more time | "Give it 30 minutes" | `--timeout 1800` (2 hours at most; the worker's owner may allow less) |
 | Use another worker | "Run it on my other worker" | `--host` |
 | Send `.env*` and `.ssh` files too | Only if you say so yourself | `--include-secrets` |
 
-Limits to mention: a job gets no secrets and, by default, cannot reach the local network; `exec` and `docker run` get at most 4 GB of memory and 4 CPUs.
+Limits to mention: a job gets no secrets and, by default, cannot reach the local network; `exec` and `docker run` get at most 4 GB of memory and 4 CPUs unless the worker's owner set other limits.
 
 ## How
 
@@ -60,7 +60,7 @@ For more than one job in a session, take the steps one by one:
 ```bash
 ID=$(python3 "$S" begin)                     # prints a session id
 python3 "$S" put "$ID" --src .               # tracked and untracked-not-ignored files, no secrets
-python3 "$S" exec "$ID" -- make test         # runs in `docker run --rm`, output streams back
+python3 "$S" exec "$ID" -- make test         # runs in a throwaway container, output streams back
 python3 "$S" get "$ID" --dest ../linux-out   # fetch the workdir (build output, logs)
 python3 "$S" end "$ID"                       # always: removes containers and workdir
 ```
@@ -101,7 +101,7 @@ python3 "$S" docker --id "$ID" -- run --rm app
 python3 "$S" end "$ID"                                           # always
 ```
 
-The args after `--` go to the worker's own rootless Docker through its `docker` verb, with the sent project as the working directory. Only `build`, `run`, `images`, `ps` and `logs` are accepted, and options that give a container the worker itself (`--privileged`, `-v`/`--mount`, `--network host`, `--device`, `--cap-add`, `--security-opt`, `-H`) are refused, here and on the worker; a `build` may only use relative paths inside the sent project. `end` removes the session's containers and images. Containers are removed when the `docker` call that started them returns, `run -d` included, so run the whole check in one foreground `run`. `run` and `build` accept only a fixed list of options and refuse any other, and a `build` cannot take the name of a job image. Every build uses one pinned version of `docker/dockerfile`, which the worker pulls from Docker Hub once: `# syntax=` lines are ignored and `BUILDKIT_SYNTAX` is refused, so features that need a newer or labs frontend may fail. A build with a buildx policy beside its Dockerfile (`Dockerfile.rego`) is refused. The build cache is shared between sessions and outlives them, so keep secrets out of it. Every Taskcrane worker has the `docker` verb; an older worker answers "unknown verb".
+The args after `--` go to the worker's own rootless Docker through its `docker` verb, with the sent project as the working directory. Only `build`, `run`, `images`, `ps` and `logs` are accepted, and options that give a container the worker itself (`--privileged`, `-v`/`--mount`, `--network host`, `--device`, `--cap-add`, `--security-opt`, `-H`) are refused, here and on the worker; a `build` may only use relative paths inside the sent project. `end` removes the session's containers and images. Containers are removed when the `docker` call that started them returns, `run -d` included, so run the whole check in one foreground `run`. If a call ends abnormally, a stopped container can stay until the session's next `run` or `build`, `end` or the worker's reaper (with `exec` calls only: until `end` or the reaper). `run` and `build` accept only a fixed list of options and refuse any other, and a `build` cannot take the name of a job image. Every build uses one pinned version of `docker/dockerfile`, which the worker pulls from Docker Hub once: `# syntax=` lines are ignored and `BUILDKIT_SYNTAX` is refused, so features that need a newer or labs frontend may fail. A build with a buildx policy beside its Dockerfile (`Dockerfile.rego`) is refused. The build cache is shared between sessions and outlives them, so keep secrets out of it. Every Taskcrane worker has the `docker` verb; an older worker answers "unknown verb".
 
 To test a commit, commit it, then `put --src .` with a clean `git status` (`put` also sends untracked files). Do not make a scratch copy of the source first, unless the repo's own instructions say to. If you must remove a temporary folder, delete it by its literal path, in a command of its own.
 
@@ -111,7 +111,7 @@ On Windows use `py -3` in place of `python3`.
 |---|---|---|
 | `--host` | `$LINUX_RUN_HOST`, else the user file | Worker ssh alias |
 | `--image` | `$LINUX_RUN_IMAGE`, else a config file, else `ubuntu:24.04` | Image for `put`, `exec` and `run`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
-| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too, and for `cache clear`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200); the worker kills the container and exits 124 |
+| `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too, and for `cache clear`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200, or less if the worker's owner says so); the worker kills the container and exits 124 |
 | `--include-secrets` | off | Option of `put`, `run` and `docker`, given after the verb: also send `.env*` files and `.ssh` folders. Not with `docker --id` |
 | `docker --src DIR --dest DIR --id ID` | `.`, none, none | Options of the `docker` verb, given after it. `--id` uses a session you `put` to and does not end it; `--src` goes with it only for `--changed`. `--image` only picks the image that unpacks the project (needs `tar`) |
 | `--cache`, `--no-cache` | `$LINUX_RUN_CACHE`, else a config file (a project file only to turn it off), else off | Options of `begin` and `run`, given after the verb: the [dependency cache](#dependency-cache) |
@@ -194,7 +194,10 @@ python3 "$S" cache clear --all                 # every project's
 
 ## Limits and sessions
 
-- `exec` and `docker run` get at most 4 GB of memory, 4 CPUs (fewer if the worker has fewer) and 512 processes. `docker build` has no memory or CPU limit.
+- By default `exec`, `docker run` and `put` containers get at most 4 GB of memory, 4 CPUs (fewer if the worker has fewer) and 512 processes. The worker's owner can change these, and the longest job time, in `/etc/taskcrane/limits` on the worker. `docker run --memory` and `--cpus` may ask for less, not more; a `--cpus` below 0.01 is raised to 0.01.
+- `docker build` has no memory or CPU limit unless the owner set `build_memory` or `build_cpus`: one cap for all builds at once, which also covers the Docker daemons, so running out under it can affect running jobs.
+- A failed `exec` or `docker run` that ran out of memory says `the job ran out of memory (limit ...)` on stderr, and a failed build under the cap `the build ran out of memory`. Both are best effort, and exit codes do not change. The CPU limit only slows a job and the process limit makes forks fail: neither stops it. Only the owner can raise a limit: say so and ask.
+- A job refused with `bad line in /etc/taskcrane/limits` or `cannot read` that file needs the owner to correct it.
 - A session sees its own work: `docker ps` and `docker images` list only its containers and the images it built, `docker logs` reads only its containers, and it cannot run another live session's image or build over its name. This is not secrecy between sessions.
 - While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit 124; `put` waits at most 2 minutes). `exec` and `put` can overlap, and `docker ps`, `images` and `logs` never wait. Exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work.
 - `put` and `exec` pull an image with no tag or `:latest` each time, and use the worker's copy if the pull fails. Other tags and digests are pulled only when missing.

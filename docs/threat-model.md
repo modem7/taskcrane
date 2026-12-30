@@ -48,12 +48,13 @@ The worker's administrator, its root user and its hypervisor are trusted. So is 
 | A build stays inside the sent project, links followed. Build policies are refused, and buildx runs no git there | `inside_workdir`, `check_beside`, `BUILDX_GIT_INFO` | `tests/test-docker-filter.sh` |
 | Every build uses one Dockerfile frontend, pinned by digest | `FRONTEND` | `tests/e2e.sh`, "Build frontends" |
 | `put` unpacks inside a container with no network, so a link in the archive cannot lead to the worker's files | the `put` verb | Not tested |
+| No call changes the owner's limits for jobs, in `/etc/taskcrane/limits`, and `docker run` may ask only for less memory or CPU than they give. While the file cannot be read, or a line in it is not valid, `put`, `exec`, `docker run` and `docker build` are refused | `read_limits`, `check_memory`, `check_cpus`; `install.sh` makes the file as root | `tests/test-docker-filter.sh`, `tests/e2e.sh`, "The owner's limits"; the file's mode, `tests/test-install-steps.sh` |
 
 ### The worker and your network, from job code
 
 | Protection | Enforced by | Tested by |
 |---|---|---|
-| `exec` runs with no capabilities and no new privileges. Each `exec` and `docker run` container gets at most 4 GB of memory (plus swap, if the worker has any), 4 CPUs and 512 processes. `docker run` has no new privileges too, but keeps Docker's default capabilities | `set_limits`, the `exec` verb | `tests/test-docker-filter.sh` and `tests/e2e.sh`, for `docker run` only |
+| `exec` runs with no capabilities and no new privileges. Each `exec`, `docker run` and `put` container gets limits on memory, CPUs and processes: by default 4 GB (plus swap, if the worker has any), 4 CPUs and 512, or what the owner's file says. `docker run` has no new privileges too, but keeps Docker's default capabilities | `read_limits`, `set_limits`, the `put` and `exec` verbs | `tests/test-docker-filter.sh`; `tests/e2e.sh`, for `exec` and `docker run`. `no-new-privileges` and capabilities of `exec` are not tested on real Docker |
 | Containers run on rootless Docker, so root in a container is the user `worker` outside it, not root | `install_docker` in `install.sh` | Not tested directly |
 | While the filter is on, traffic that leaves the worker's Docker cannot reach private and link-local ranges (cloud metadata included), the worker's own addresses and subnets, or anything over IPv6. Exceptions: the name servers on port 53, and `egress-allow` | `worker/taskcrane-egress` | `tests/test-egress-rules.sh`, `tests/e2e.sh`, "The network filter" |
 | With the filter wanted but not loaded, the worker refuses `put`, `exec` and `docker` | `egress_state`, `require_egress` | `tests/test-docker-filter.sh` |
@@ -82,6 +83,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else but `.git` is sent.
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
+- A stopped container that an abnormal end of a call left keeps what the job wrote in it until the session's next `docker run` or `build`, `end` or the clean-up.
 - Data in an image's `VOLUME` can stay on the worker after `end`, and the clean-up does not remove it.
 
 **The network**
@@ -110,7 +112,8 @@ Do not upgrade a compromised worker; make a new one.
 **Availability**
 
 - No limit on disk, on the number of sessions or on calls at once. The clean-up runs hourly.
-- `docker build` and `put` have no memory or CPU limit.
+- The memory, CPU and process limits are for each container, so jobs together can take the whole machine. A CPU limit only slows a job, and a process limit makes forks fail; neither stops it.
+- `docker build` has no memory or CPU limit unless the owner sets `build_memory` or `build_cpus`, and its steps have no process limit. That cap (`cap_builds`; `tests/test-docker-filter.sh`, `tests/e2e.sh`) is shared by all builds and the Docker daemons: one session's build can make another's fail, and running out under it can affect running jobs. `worker` sets it on its own systemd manager, so it holds nothing against a job that escapes its container.
 - The dependency cache's size limit is applied after a job and hourly, so a job can go far over it while it runs.
 - `put` and `get` have no size limit. A job or worker can fill the disk that `--dest` or your temporary folder is on.
 
@@ -142,7 +145,7 @@ Do not upgrade a compromised worker; make a new one.
 
 | Gap | Recommendation |
 |---|---|
-| No limit on `docker build`, `put`, disk or sessions | M8, resource limits |
+| No limit on disk, sessions or all jobs together; builds unlimited unless the owner caps them | Accept |
 | Shared image names serve another session's image to `FROM` | M9: close |
 | Shared build cache | M9: close, or offer a build without the shared cache |
 | Shared network between sessions | M9: give each session its own network |

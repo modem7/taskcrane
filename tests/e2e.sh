@@ -663,6 +663,101 @@ grep -xF 'work_dirs=0' <<<"$status" >/dev/null || die "work directory left after
 left=$(containers)
 [ -z "$left" ] || die "session containers left after end: $left"
 
+# --- The owner's limits -------------------------------------------------------
+
+limits_file=/etc/taskcrane/limits
+owner_limits() { printf '%s\n' "$@" | sudo tee "$limits_file" >/dev/null; }
+status=$("$tmp/ssh" tc status)
+grep -xF 'limits=ok' <<<"$status" >/dev/null || die "status does not report limits=ok: $status"
+
+# The hog is a child of the job's shell. Docker misses an out-of-memory kill now
+# and then, so the message gets three tries.
+hog='head -c 300m /dev/zero | tail >/dev/null'
+hog_said() { # CLIENT-ARGS...
+    local rc
+    for _ in 1 2 3; do
+        rc=0
+        client "$@" 2>"$tmp/err" || rc=$?
+        cat "$tmp/err" >&2
+        [ "$rc" -ne 0 ] || die "$*: a job over the memory limit passed"
+        if grep -F 'the job ran out of memory (limit 64m)' "$tmp/err" >/dev/null; then return 0; fi
+    done
+    die "$*: no out-of-memory message in three tries"
+}
+m=$(client begin)
+owner_limits memory=64m
+hog_said exec "$m" -- sh -c "$hog"
+hog_said docker --id "$m" -- run ubuntu:24.04 sh -c "$hog"
+# Without --rm, the shell removes the containers itself.
+left=$(containers)
+[ -z "$left" ] || die "container left after a job that ran out of memory: $left"
+
+# A changed file counts from the next job.
+owner_limits memory=96m cpus=1 pids=100
+# The container's shell expands this, not this one.
+# shellcheck disable=SC2016
+got=$(client exec "$m" -- sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max pids.max cpu.max)')
+[ "$got" = "100663296 100 100000 100000" ] || die "exec after a changed limits file: limits are $got"
+
+owner_limits memory=lots
+refused() { # CLIENT-ARGS...
+    local rc=0
+    client "$@" 2>"$tmp/err" || rc=$?
+    cat "$tmp/err" >&2
+    [ "$rc" -eq 2 ] || die "$* with a bad limits file: want exit 2, got $rc"
+    grep -F "bad line in $limits_file: memory=lots" "$tmp/err" >/dev/null ||
+        die "$* with a bad limits file: no message"
+}
+refused exec "$m" -- true
+refused docker --id "$m" -- run ubuntu:24.04 true
+
+owner_limits max_seconds=5
+rc=0
+client exec "$m" -- sleep 60 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 124 ] || die "a job over max_seconds: want exit 124, got $rc"
+grep -F 'job exceeded 5s and was killed' "$tmp/err" >/dev/null || die "a job over max_seconds: no message"
+client end "$m"
+
+# The cap for builds, read back from the app.slice of worker's user manager.
+mkdir "$tmp/cap"
+cap_build() { # COMMAND: a build that runs it; sets rc, output in $tmp/err
+    printf 'FROM ubuntu:24.04\nRUN %s\n' "$1" >"$tmp/cap/Dockerfile"
+    rc=0
+    client docker --src "$tmp/cap" -- build --no-cache . >"$tmp/err" 2>&1 || rc=$?
+    cat "$tmp/err" >&2
+}
+app=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice
+app_has() { # FILE WANT WHEN
+    local got
+    got=$(cat "$app/$1") || die "$3: cannot read app.slice $1"
+    [ "$got" = "$2" ] || die "$3: app.slice $1 is '$got', want '$2'"
+}
+big='head -c 1G /dev/zero | tail >/dev/null'
+# Without a cap yet, so that what a build pulls is there.
+owner_limits '# no limits'
+cap_build true
+[ "$rc" -eq 0 ] || die "a build without a cap failed ($rc)"
+owner_limits build_memory=512m build_cpus=1
+cap_build 'echo small'
+[ "$rc" -eq 0 ] || die "a small build under build_memory=512m failed ($rc)"
+app_has memory.max 536870912 "build_memory=512m"
+app_has memory.swap.max 0 "build_memory=512m"
+app_has cpu.max "100000 100000" "build_cpus=1"
+cap_build "$big"
+[ "$rc" -ne 0 ] || die "a build over build_memory passed"
+grep -F 'the build ran out of memory (limit 512m, shared by all builds)' "$tmp/err" >/dev/null ||
+    die "a build over build_memory: no out-of-memory message"
+cap_build 'echo after'
+[ "$rc" -eq 0 ] || die "a small build after one that ran out of memory failed ($rc)"
+# The next build lifts the cap.
+owner_limits '# no limits'
+cap_build "$big"
+[ "$rc" -eq 0 ] || die "the build cap is left after its key was removed ($rc)"
+app_has memory.max max "build_memory removed"
+app_has cpu.max "max 100000" "build_cpus removed"
+sudo rm -- "$limits_file"
+
 # --- The dependency cache -----------------------------------------------------
 
 # A pip project run twice with --cache: the second run takes its files from the
