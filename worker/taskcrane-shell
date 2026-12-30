@@ -853,7 +853,8 @@ map_image_args() {
         before=${dargs[i]}
         name_image "$name"
         [[ $name != *[*?[]* ]] || private=tc.invalid/$id/n/$repo:$tag
-        [[ ${name##*/} == *[:@]* ]] || private=${private%:latest}
+        # Without a tag `docker images` lists every tag, and `docker ps` takes latest.
+        [[ $sub == ps || ${name##*/} == *[:@]* ]] || private=${private%:latest}
         [ -z "$(brief_docker images -q --filter "label=taskcrane-session=$id" --filter "reference=$private")" ] ||
             dargs[i]=$lead$private
     done
@@ -1053,7 +1054,11 @@ set_contexts() { # LIMIT CALLED
             forms+=("$name")
         else
             forms+=("$repo@$image")
-            grep -qixF -- "$repo" <<<"$stages" || forms+=("$name" "$repo")
+            if ! grep -qixF -- "$repo" <<<"$stages"; then
+                forms+=("$name")
+                # Buildx takes this for an ID, and refuses the build.
+                [[ $repo =~ ^[0-9a-f]{64}$ ]] || forms+=("$repo")
+            fi
         fi
         for form in "${forms[@]}"; do contexts+=(--build-context "$form=docker-image://$ref"); done
     done <<<"$names"

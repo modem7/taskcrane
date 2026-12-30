@@ -109,7 +109,7 @@ Anyone with the key has the whole worker. Use one worker for each person.
 - All sessions run as one user on one Docker.
 - With the filter off, a port that a job publishes can be reached by jobs of other sessions. With it on, ports are published on loopback only.
 - The steps of all sessions' builds run on Docker's default network. Whether one build can reach another has not been tried.
-- The layer cache is shared and outlives sessions. Another build can reuse your layers or be fed from them, a step that used a cache mount with an `id` included.
+- The layer cache is shared and outlives sessions. Another build can reuse your layers or be fed from them, a step that used a cache mount with an `id` included. What a build left in a cache mount also stays on the worker until the build cache is pruned, though no new session gets it.
 - A Dockerfile can use another session's image by its `tc.invalid/` name, if it knows that session's id, 64 random bits.
 
 **If a job escapes its container**
@@ -155,7 +155,7 @@ Do not upgrade a compromised worker; make a new one.
 
 | Gap | Recommendation |
 |---|---|
-| No limit on disk, sessions or all jobs together; builds unlimited unless the owner caps them | Accept |
+| No limit on disk or on all jobs together; builds unlimited unless the owner caps them | Accept |
 | Shared layer cache, shared network for build steps, published ports with the filter off, another session's images to whoever knows its id | Accept |
 | Protections with no test (see the tables above) | M9: add tests |
 | No record of blocked network attempts | M9: optional log |
@@ -192,7 +192,7 @@ The cache must not promise more than the sessions section above allows.
 
 1. "Other projects cannot read or write it" can be promised against job code only, never against a key holder.
 2. The worker, not the job, decides which cache a container gets and where it is mounted. No client option may name a volume or a path. Which project a session belongs to is the key holder's word.
-3. A cache must not travel through the shared build cache or a shared image name.
+3. A cache must not travel through the shared build cache or an image.
 4. What a job left in a cache is untrusted input to the next job of that project.
 5. It is opt-in, has a size cap, can be cleared, and uninstall removes it.
 

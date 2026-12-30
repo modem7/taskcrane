@@ -902,8 +902,9 @@ lists() { grep '^build .*--call=' "$tmp/calls" || true; }
 rm -rf "$tmp/img/tc.invalid"
 contexts '' .
 [ -z "$(lists)" ] || fail "listed the stages for a session without images"
+hex=$(printf 'b%.0s' {1..64})
 TARGETS='{"targets": [{"name": "x"}]}' runs "docker $id 30" build -t a -t a:1.0 -t b:2 -t localhost:5000/c:1 \
-    -t Host/d:1 -t a_b.c/d:1 -t my_org/e:1 -t ghcr.io/x/f:1 -t z -t foo.bar/x:2 -t docker.io/foo.bar/x:1 .
+    -t Host/d:1 -t a_b.c/d:1 -t my_org/e:1 -t ghcr.io/x/f:1 -t z -t foo.bar/x:2 -t docker.io/foo.bar/x:1 -t "library/$hex" .
 image=sha256:$(printf 'e%.0s' {1..64})
 # Docker's short form of docker.io/foo.bar/x is another registry's name, so it has none.
 all=$(while read -r name ref; do printf '%s=docker-image://%s\n' "$name" "$ref" "$name@$image" "$ref"; done <<EOF
@@ -917,8 +918,11 @@ ghcr.io/x/f:1 $ours/ghcr.io/x/f:1
 z $ours/z:latest
 z:latest $ours/z:latest
 foo.bar/x:2 $ours/foo.bar/x:2
+$hex:latest $ours/$hex:latest
 EOF
 )
+# Buildx takes 64 hex digits without a tag for an ID, and refuses the build.
+all+=$'\n'$hex@$image=docker-image://$ours/$hex:latest
 contexts "$all" .
 export TARGETS='{ "targets": [
     { "name": "A", "default": true, "description": "say \"name\": \"z\" or", "base": "f:1" },
@@ -976,7 +980,9 @@ lists_jobs() { # WANT ARGS...
     run_verb "docker $id 30" ps "${@:2}"
     called "ps --filter label=taskcrane-session=$id $1"
 }
-lists_jobs "-a --filter ancestor=$ours/a" -a --filter ancestor=a
+lists_jobs "-a --filter ancestor=$ours/a:latest" -a --filter ancestor=a
+# Without a tag docker means latest, and b has only another.
+lists_jobs "-f ancestor=b" -f ancestor=b
 lists_jobs "--filter=ancestor=$ours/a:1.0 -aqf ancestor=$ours/b:2" --filter=ancestor=a:1.0 -aqf ancestor=docker.io/library/b:2
 lists_jobs "-f ancestor=$(hashed localhost:5000/c 1)" -f ancestor=localhost:5000/c:1
 lists_jobs "-f ancestor=a:3 --filter name=a --format a -n 1" -f ancestor=a:3 --filter name=a --format a -n 1

@@ -509,6 +509,12 @@ rc=0
 client docker --id "$a" -- build -t ghcr.io//tc-e2e-own . 2>"$tmp/err" || rc=$?
 cat "$tmp/err" >&2
 [ "$rc" -eq 2 ] || die "a tag with an empty part: want exit 2, got $rc"
+# Nor does a name that looks like an ID.
+hex=$(printf 'b%.0s' {1..64})
+own_build "$a" "FROM ubuntu:24.04\nRUN echo $a >/own\n" -t "$hex:latest"
+[ "$rc" -eq 0 ] || die "a build with a name like an ID failed ($rc)"
+own_build "$a" "FROM $hex:latest\nRUN grep -x $a /own\n" --no-cache
+[ "$rc" -eq 0 ] || die "a build FROM a name like an ID: not the session's own ($rc)"
 for line in 'FROM tc-e2e-app' 'FROM scratch\nCOPY --from=tc-e2e-app /built /'; do
     own_build "$b" "$line\n"
     [ "$rc" -ne 0 ] || die "$line: a build got another session's image"
