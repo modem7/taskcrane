@@ -1307,7 +1307,8 @@ runs "exec $sid img"
 run_verb "cache-clear $key"
 
 # Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME. Emptying never ends
-# with SLOW_RM, and starts a child that would outlive it.
+# with SLOW_RM, and starts a child that would outlive it; with RM_GO=NAME it waits for
+# go.NAME instead.
 cat >"$tmp/bin/find" <<'STUB'
 #!/bin/bash
 if [ -n "${SLOW_FIND:-}" ]; then
@@ -1318,7 +1319,10 @@ exec /usr/bin/find "$@"
 STUB
 cat >"$tmp/bin/rm" <<'STUB'
 #!/bin/bash
-if [[ -n ${SLOW_RM:-} && $* == *"$SLOW_RM"* ]]; then
+if [[ -n ${RM_GO:-} && $* == *.old ]]; then
+    : >"$HOME/removes.$RM_GO"
+    for _ in {1..200}; do [ -e "$HOME/go.$RM_GO" ] || sleep 0.1; done
+elif [[ -n ${SLOW_RM:-} && $* == *"$SLOW_RM"* ]]; then
     sleep 987 &
     wait
 fi
@@ -1351,12 +1355,65 @@ empty "$key"
 finish j3
 [[ $rc -eq 0 && $out != *cannot* ]] || fail "j3 (rc $rc): $out"
 
+# A KEY.old that another call leaves meanwhile is not in the way.
+fill "$key" 600
+SLOW_FIND=m3 shell=$tmp/shell5 start j4 "exec $sid img 30"
+: >"$tmp/release.j4"
+appears "$tmp/measures.m3"
+fill "$key.old" 1
+: >"$tmp/go.m3"
+finish j4
+[[ $rc -eq 0 && $out == *'was emptied'* && $out != *cannot* ]] || fail "j4 (rc $rc): $out"
+empty "$key"
+
+# While KEY.old is removed a job starts at once, with a new cache, and another clear
+# neither fails nor says that the cache is in use. First what a clear renamed, then
+# what an earlier call left, then the reaper.
+beside() { # NAME
+    appears "$tmp/removes.$1"
+    begun=$SECONDS
+    runs "exec $sid2 img 5"
+    [[ $((SECONDS - begun)) -lt 3 && $out != *'no time left'* ]] || fail "$1: a job waited for a removal: $out"
+    [ -d "$caches/$key" ] || fail "$1: the job got no cache"
+    start "$1.clear" "cache-clear $key"
+    sleep 1
+    : >"$tmp/go.$1"
+    finish "$1.clear"
+    [[ $rc -eq 0 && $out != *cannot* && $out != *'in use'* ]] || fail "$1: a clear beside a removal (rc $rc): $out"
+}
+fill "$key" 1
+RM_GO=r1 start r1 "cache-clear $key"
+beside r1
+finish r1
+[[ $rc -eq 0 && -z $out ]] || fail "r1 (rc $rc): $out"
+empty "$key"
+fill "$key" 1
+fill "$key.old" 1
+RM_GO=r2 start r2 "cache-clear $key"
+beside r2
+finish r2
+[[ $rc -eq 0 && -z $out ]] || fail "r2 (rc $rc): $out"
+empty "$key"
+fill "$key" 600
+fill "$key.old" 1
+(
+    MIN_FREE_MB=0 RM_GO=r3 reap
+    echo "$out" >"$tmp/out.r3"
+    echo "$rc" >"$tmp/rc.r3"
+) &
+beside r3
+finish r3
+[[ $rc -eq 0 && $out != *cannot* ]] || fail "r3 (rc $rc): $out"
+empty "$key"
+
 # Neither may outlast the job by much, change its exit code or keep the lock.
 in_time() { # WHAT
     [ "$rc" -eq 7 ] || fail "$1: the exit code changed (rc $rc): $out"
     [ $((SECONDS - begun)) -lt 7 ] || fail "$1: took $((SECONDS - begun)) s"
     said 'no time left for the dependency cache'
-    flock -n -x "$caches/$key.lock" true || fail "$1: the lock is still held"
+    for lock in "$key.lock" "$key.old.lock"; do
+        flock -n -x "$caches/$lock" true || fail "$1: $lock is still held"
+    done
 }
 fill "$key" 600
 begun=$SECONDS
@@ -1403,10 +1460,15 @@ for name in "$key" "$key.old"; do
     not_followed "$caches/$name"
     unlink "$caches/$name"
 done
-unlink "$caches/$key.lock"
-ln -s "$tmp/outside/made" "$caches/$key.lock"
-says 'is not a file' "exec $sid img"
-[ ! -e "$tmp/outside/made" ] || fail "a linked lock file was followed"
+for name in "$key.lock" "$key.old.lock"; do
+    unlink "$caches/$name"
+    ln -s "$tmp/outside/made" "$caches/$name"
+    says 'is not a file' "exec $sid img"
+    says 'is not a file' "cache-clear $key"
+    [ ! -e "$tmp/outside/made" ] || fail "a linked lock file was followed"
+    unlink "$caches/$name"
+    : >"$caches/$name"
+done
 mv "$caches" "$tmp/caches.kept"
 mkdir "$tmp/outside/dir/$key"
 : >"$tmp/outside/dir/$key/precious"

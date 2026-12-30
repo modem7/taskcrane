@@ -70,10 +70,12 @@ find_cache() { # KEY
             return 1
         fi
     done
-    if [ -L "$cache.lock" ] || { [ -e "$cache.lock" ] && [ ! -f "$cache.lock" ]; }; then
-        echo "taskcrane-reap: $cache.lock is not a file" >&2
-        return 1
-    fi
+    for path in "$cache.lock" "$cache.old.lock"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+            echo "taskcrane-reap: $path is not a file" >&2
+            return 1
+        fi
+    done
 }
 
 # Prints the size of a cache in KB, each file and folder as at least 4 KB, so that
@@ -91,39 +93,54 @@ cache_kb() { # DIR
     return 1
 }
 
+# Removes what is left of a cache under KEY.old, and keeps the lock for that ($old_fd):
+# one call at a time removes or makes a KEY.old, and others wait. No job takes this
+# lock or gets KEY.old, so a removal holds up no job.
+drop_old() { # KEY
+    flock -x "$old_fd" || return 1
+    if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
+        echo "taskcrane-reap: cannot remove the dependency cache $1" >&2
+        return 1
+    fi
+}
+
 # Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
-# could not be done, and stderr says why. The lock file stays: a new one beside a
+# could not be done, and stderr says why. The lock files stay: a new one beside a
 # lock that is still held would let a job in. KEY is renamed first, so that a
 # removal cut short does not leave a job half a cache; the next one takes KEY.old.
-# In a subshell, which gives the lock back.
+# In a subshell, which gives the locks back.
 empty_cache() ( # KEY [GB]
     find_cache "$1" || exit 2
     [ -d "$cache" ] || [ -d "$cache.old" ] || exit 0
-    { : >>"$cache.lock"; } || exit 2
-    exec {cache_fd}<>"$cache.lock"
-    flock -n -x "$cache_fd" || exit 1
-    if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
-        echo "taskcrane-reap: cannot remove $cache.old" >&2
-        exit 2
-    fi
-    if [ -d "$cache" ] && [ -n "${2:-}" ]; then
-        # This can take long, so first without the lock: a new job need not wait and
-        # a clear is not refused. What counts is the size under the lock.
-        flock -u "$cache_fd"
-        ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+    { : >>"$cache.lock" && : >>"$cache.old.lock"; } || exit 2
+    exec {cache_fd}<>"$cache.lock" {old_fd}<>"$cache.old.lock"
+    drop_old "$1" || exit 2
+    [ -d "$cache" ] || exit 0
+    if [ -n "${2:-}" ]; then
         flock -n -x "$cache_fd" || exit 1
-        [ -d "$cache" ] || exit 0
+        # Measuring can take long, so first without the locks: a new job need not wait
+        # and a clear is not refused. What counts is the size under the lock.
+        flock -u "$cache_fd"
+        flock -u "$old_fd"
+        ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+        # Again: another call can have left one meanwhile.
+        drop_old "$1" || exit 2
+    fi
+    flock -n -x "$cache_fd" || exit 1
+    [ -d "$cache" ] || exit 0
+    if [ -n "${2:-}" ]; then
         if ! kb=$(cache_kb "$cache"); then
             echo "taskcrane-reap: cannot measure the dependency cache $1" >&2
             exit 2
         fi
         [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
     fi
-    [ -d "$cache" ] || exit 0
-    if ! mv -T -- "$cache" "$cache.old" || ! remove_tree "$cache.old"; then
+    if ! mv -T -- "$cache" "$cache.old"; then
         echo "taskcrane-reap: cannot remove the dependency cache $1" >&2
         exit 2
     fi
+    flock -u "$cache_fd"
+    drop_old "$1" || exit 2
     [ -z "${2:-}" ] || echo "taskcrane-reap: the dependency cache $1 was over $2 GB and was emptied" >&2
 )
 

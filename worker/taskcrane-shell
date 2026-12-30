@@ -152,11 +152,12 @@ remove_session_images() {
 die() { echo "taskcrane-shell: $*" >&2; exit 2; }
 
 # Runs a command, until $deadline if that is set (a value of $SECONDS). It does not get
-# the lock of a cache: nothing that is left of it can keep a job waiting. timeout has
+# the locks of a cache: nothing that is left of it can keep a job waiting. timeout has
 # a process group of its own; with KILL, that of Ubuntu 26.04 (uutils) stops only the
 # command, not what the command started, so the group is killed here.
 bounded() ( # COMMAND ARGS...
     [ -z "${cache_fd:-}" ] || exec {cache_fd}>&-
+    [ -z "${old_fd:-}" ] || exec {old_fd}>&-
     [ -n "${deadline:-}" ] || exec "$@"
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || exit 1
@@ -195,10 +196,12 @@ find_cache() { # KEY
             return 1
         fi
     done
-    if [ -L "$cache.lock" ] || { [ -e "$cache.lock" ] && [ ! -f "$cache.lock" ]; }; then
-        echo "taskcrane-shell: $cache.lock is not a file" >&2
-        return 1
-    fi
+    for path in "$cache.lock" "$cache.old.lock"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+            echo "taskcrane-shell: $path is not a file" >&2
+            return 1
+        fi
+    done
 }
 
 # Prints the size of a cache in KB, each file and folder as at least 4 KB, so that
@@ -216,39 +219,55 @@ cache_kb() { # DIR
     return 1
 }
 
+# Removes what is left of a cache under KEY.old, and keeps the lock for that ($old_fd):
+# one call at a time removes or makes a KEY.old, and others wait. No job takes this
+# lock or gets KEY.old, so a removal holds up no job. After a job ($deadline is set)
+# there is no wait: the call that is at it, or the reaper, sees to the cache.
+drop_old() { # KEY
+    flock -x ${deadline:+-n} "$old_fd" || return 1
+    if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
+        echo "taskcrane-shell: cannot remove the dependency cache $1" >&2
+        return 1
+    fi
+}
+
 # Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
-# could not be done, and stderr says why. The lock file stays: a new one beside a
+# could not be done, and stderr says why. The lock files stay: a new one beside a
 # lock that is still held would let a job in. KEY is renamed first, so that a
 # removal cut short does not leave a job half a cache; the next one takes KEY.old.
-# In a subshell, which gives the lock back.
+# In a subshell, which gives the locks back.
 empty_cache() ( # KEY [GB]
     find_cache "$1" || exit 2
     [ -d "$cache" ] || [ -d "$cache.old" ] || exit 0
-    { : >>"$cache.lock"; } || exit 2
-    exec {cache_fd}<>"$cache.lock"
-    flock -n -x "$cache_fd" || exit 1
-    if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
-        echo "taskcrane-shell: cannot remove $cache.old" >&2
-        exit 2
-    fi
-    if [ -d "$cache" ] && [ -n "${2:-}" ]; then
-        # This can take long, so first without the lock: a new job need not wait and
-        # a clear is not refused. What counts is the size under the lock.
-        flock -u "$cache_fd"
-        ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+    { : >>"$cache.lock" && : >>"$cache.old.lock"; } || exit 2
+    exec {cache_fd}<>"$cache.lock" {old_fd}<>"$cache.old.lock"
+    drop_old "$1" || exit 2
+    [ -d "$cache" ] || exit 0
+    if [ -n "${2:-}" ]; then
         flock -n -x "$cache_fd" || exit 1
-        [ -d "$cache" ] || exit 0
+        # Measuring can take long, so first without the locks: a new job need not wait
+        # and a clear is not refused. What counts is the size under the lock.
+        flock -u "$cache_fd"
+        flock -u "$old_fd"
+        ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+        # Again: another call can have left one meanwhile.
+        drop_old "$1" || exit 2
+    fi
+    flock -n -x "$cache_fd" || exit 1
+    [ -d "$cache" ] || exit 0
+    if [ -n "${2:-}" ]; then
         if ! kb=$(cache_kb "$cache"); then
             echo "taskcrane-shell: cannot measure the dependency cache $1" >&2
             exit 2
         fi
         [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
     fi
-    [ -d "$cache" ] || exit 0
-    if ! mv -T -- "$cache" "$cache.old" || ! remove_tree "$cache.old"; then
+    if ! mv -T -- "$cache" "$cache.old"; then
         echo "taskcrane-shell: cannot remove the dependency cache $1" >&2
         exit 2
     fi
+    flock -u "$cache_fd"
+    drop_old "$1" || exit 2
     [ -z "${2:-}" ] || echo "taskcrane-shell: the dependency cache was over $2 GB and was emptied" >&2
 )
 
