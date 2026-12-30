@@ -3044,7 +3044,7 @@ def test_begin_without_the_setting_is_as_before(cached, capfd):
     assert sent(cached) == [["begin"]]
 
 
-@pytest.mark.parametrize("source", ["option", "env", "project", "user"])
+@pytest.mark.parametrize("source", ["option", "env", "user"])
 def test_begin_with_the_cache_sends_the_key(
         cached, isolated_config, monkeypatch, capfd, source):
     repo(isolated_config, URL)
@@ -3054,14 +3054,13 @@ def test_begin_with_the_cache_sends_the_key(
     elif source == "env":
         monkeypatch.setenv("LINUX_RUN_CACHE", "1")
     else:
-        {"project": lambda *a: project_file(isolated_config, *a),
-         "user": user_file}[source]("cache = yes")
+        user_file("cache = yes")
     assert run(capfd, "begin", *opts) == (0, SID + "\n", "")
     assert sent(cached) == [["status"], ["begin", key_of(URL)]]
 
 
 def test_cache_precedence(cached, isolated_config, monkeypatch, capfd):
-    """option, then environment, project file, user file."""
+    """option, then environment, project file (off only), user file."""
     def on(*opts: str) -> bool:
         before = len(calls(cached))
         code, _, err = run(capfd, "begin", *opts)
@@ -3088,7 +3087,7 @@ def test_cache_precedence(cached, isolated_config, monkeypatch, capfd):
 
 @pytest.mark.parametrize("value", ["1", "yes", "TRUE", "On", "0", "no", "False", "off"])
 def test_cache_values(isolated_config, value):
-    project_file(isolated_config, f"cache = {value}")
+    user_file(f"cache = {value}")
     args = lr.build_parser().parse_args(["begin"])
     settings, warnings = lr.resolve_settings(args, isolated_config)
     assert settings["cache"].value is (value.lower() in ("1", "yes", "true", "on"))
@@ -3210,3 +3209,93 @@ def test_doctor_shows_the_cache_setting(worker, pinned, monkeypatch, capfd, opts
         monkeypatch.setenv(*opts)
     code, out, _ = run(capfd, "doctor")
     assert code == 0 and line in out
+
+
+@pytest.mark.parametrize("value", ["1", "yes", "TRUE", "on"])
+@pytest.mark.parametrize("user", [None, "off", "on"])
+def test_a_project_file_cannot_turn_the_cache_on(
+        cached, pinned, isolated_config, capfd, value, user):
+    mine = user_file(f"cache = {user}") if user else None
+    path = project_file(isolated_config, f"cache = {value}")
+    code, _, err = run(capfd, "begin")
+    assert code == 0
+    assert err.splitlines() == [f"linux-run: warning: {path}: cache can only be turned "
+                                "off in a project file; ignored"]
+    assert len(sent(cached)[-1]) == (2 if user == "on" else 1)
+    code, out, _ = run(capfd, "doctor")
+    source = mine if user else "default"
+    assert code == 0 and f"cache {user or 'off'} ({source})" in out
+
+
+@pytest.mark.parametrize("source", ["option", "env"])
+def test_a_project_file_that_says_on_does_not_block_the_others(
+        cached, isolated_config, monkeypatch, capfd, source):
+    project_file(isolated_config, "cache = on")
+    if source == "env":
+        monkeypatch.setenv("LINUX_RUN_CACHE", "on")
+    assert run(capfd, "begin", *(["--cache"] if source == "option" else []))[0] == 0
+    assert len(sent(cached)[-1]) == 2
+
+
+def test_a_project_file_turns_the_cache_off(cached, pinned, isolated_config, capfd):
+    user_file("cache = on")
+    path = project_file(isolated_config, "cache = off")
+    assert run(capfd, "begin") == (0, SID + "\n", "")
+    assert sent(cached) == [["begin"]]
+    assert f"cache off ({path})" in run(capfd, "doctor")[1]
+
+
+@pytest.mark.parametrize("argv", [
+    ["begin", "--cache"], ["run", "--cache", "--", "true"],
+])
+def test_a_failed_connection_is_not_a_worker_without_the_cache(
+        worker, monkeypatch, capfd, argv):
+    monkeypatch.setenv("FAKE_SSH_ERROR", "ssh: connect to host x: Connection refused\x1b")
+    code, out, err = run(capfd, *argv)
+    assert (code, out) == (255, "")
+    assert err.splitlines() == [
+        "linux-run: status failed: ssh: connect to host x: Connection refused?"]
+    assert sent(worker) == [["status"]]
+
+
+def refused_repo(folder: Path, how: str, monkeypatch) -> Path:
+    """A folder whose repository git will not read."""
+    if how == "broken":
+        folder.mkdir()
+        (folder / ".git").write_text("gitdir: nowhere\n")
+    else:  # "dubious ownership"
+        repo(folder, URL)
+        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    return folder
+
+
+@pytest.mark.parametrize("how", ["broken", "owner"])
+@pytest.mark.parametrize("below", [".", "sub"])
+@pytest.mark.parametrize("verb", [["begin", "--cache"], ["cache", "clear"]])
+def test_a_repository_git_refuses_never_gets_the_path_key(
+        cached, tmp_path, monkeypatch, capfd, how, below, verb):
+    folder = refused_repo(tmp_path / "proj", how, monkeypatch) / below
+    folder.mkdir(exist_ok=True)
+    code, out, err = run(capfd, *verb, "--src", str(folder))
+    assert (code, out) == (2, "")
+    assert "linux-run: no cache key: git does not accept the repository" in err
+    assert [w[0] for w in sent(cached)] == (["status"] if verb[0] == "begin" else [])
+
+
+def test_cache_key_of_a_repository_without_git_installed_is_the_path(tmp_path, monkeypatch):
+    repo(tmp_path / "one", URL)
+    monkeypatch.setenv("PATH", "")
+    assert lr.cache_key(tmp_path / "one") == key_of(str((tmp_path / "one").resolve()))
+
+
+def test_cache_key_ignores_git_dir_and_work_tree(tmp_path, monkeypatch):
+    mine = repo(tmp_path / "mine", URL)
+    other = repo(tmp_path / "other", URL + "2")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    assert lr.cache_key(mine) == key_of(URL)
+    assert lr.cache_key(plain) == key_of(str(plain.resolve()))

@@ -291,6 +291,11 @@ def resolve_settings(args: argparse.Namespace,
             values["timeout"] = str(MAX_JOB_SECONDS)
             warnings.append(
                 f"{show_path(project)}: timeout is too long; lowered to {MAX_JOB_SECONDS}")
+        # A repository must not choose to leave files on the worker.
+        if BOOLEANS.get(values.get("cache", "").lower()):
+            del values["cache"]
+            warnings.append(f"{show_path(project)}: cache can only be turned off "
+                            "in a project file; ignored")
         files.append((project, values))
     user = user_config_path()
     allowed = ""  # only the user's own file can allow an image
@@ -409,6 +414,8 @@ class StaticVm:
         """Does the worker's `status` name a cache limit? An older worker does not."""
         proc = subprocess.run(self._argv("status"), capture_output=True,
                               text=True, timeout=60)
+        if proc.returncode == 255:  # ssh failed: nothing is known about the worker
+            raise Failure(f"status failed: {worker_error(proc.stderr)}", proc.returncode)
         return proc.returncode == 0 and "cache_max_gb" in parse_status(proc.stdout)
 
     def begin(self, key: str | None = None) -> str:
@@ -842,14 +849,26 @@ def check_src(src: Path) -> Path:
 
 def cache_key(src: Path) -> str:
     """The name of a project's dependency cache: a hash of its `origin` URL,
-    without a user or password, else of the folder's resolved path."""
+    without a user or password, else of the folder's resolved path. A repository
+    that git refuses to read is an error: its URL is unknown, not absent."""
+    # These would make git answer for another repository than src's.
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(src), *args], capture_output=True, env=env)
+
+    top = src.resolve()
     try:
-        url = subprocess.run(["git", "-C", str(src), "config", "--get", "remote.origin.url"],
-                             capture_output=True).stdout.rstrip(b"\r\n")
+        url = git("config", "--get", "remote.origin.url").stdout.rstrip(b"\r\n")
+        if not url and any(os.path.lexists(p / ".git") for p in (top, *top.parents)):
+            check = git("rev-parse", "--git-dir")
+            if check.returncode != 0:
+                raise Failure("no cache key: git does not accept the repository of "
+                              f"{show_path(src)}: {worker_error(check.stderr)}")
     except OSError:  # no git
         url = b""
     url = re.sub(rb"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", rb"\1", url)
-    return hashlib.sha256(url or os.fsencode(src.resolve())).hexdigest()[:32]
+    return hashlib.sha256(url or os.fsencode(top)).hexdigest()[:32]
 
 
 def session_key(backend, args: argparse.Namespace, src: str) -> str | None:
