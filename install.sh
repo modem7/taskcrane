@@ -443,6 +443,7 @@ wait_for_socket() { # PATH
 install_docker() {
     local units=$WORKER_HOME/.config/systemd/user
     local conf=$units/docker.service.d/taskcrane.conf want changed=0
+    local daemon=$WORKER_HOME/.config/docker/daemon.json
     say "installing rootless Docker for worker"
 
     # Keep the user manager running with no login, so Docker starts at boot.
@@ -460,6 +461,19 @@ install_docker() {
     if [ "$(as_worker cat "$conf" 2>/dev/null || true)" != "$want" ]; then
         as_worker mkdir -p "${conf%/*}"
         as_worker tee "$conf" >/dev/null <<<"$want"
+        changed=1
+    fi
+
+    # Each session has a network of its own, and Docker's own address ranges are enough
+    # for 30. These are enough for 255. A file that is there already is the owner's.
+    if as_worker test -e "$daemon" || as_worker test -L "$daemon"; then
+        as_worker grep -qs '"default-address-pools"' "$daemon" ||
+            warn "$daemon was kept and sets no \"default-address-pools\", so jobs of new sessions fail once about 30 sessions are open"
+    else
+        as_worker mkdir -p "${daemon%/*}"
+        as_worker tee "$daemon.new" >/dev/null \
+            <<<'{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
+        as_worker mv -f "$daemon.new" "$daemon"
         changed=1
     fi
 

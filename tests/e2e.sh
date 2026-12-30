@@ -53,6 +53,15 @@ worker_docker() {
         /home/worker/bin/docker "$@")
 }
 containers() { worker_docker ps -aq --filter label=taskcrane-session; }
+networks() { worker_docker network ls -q --filter "label=taskcrane-session${1:+=$1}"; } # [SESSION]
+# A session's network comes from the pool that install.sh gives Docker, which has
+# room for many more than Docker's own.
+in_pool() { # SESSION WHEN
+    local subnet
+    subnet=$(worker_docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "tc-$1") ||
+        die "$2: the session has no network"
+    [[ $subnet == 10.201.*/24 ]] || die "$2: the session's network is $subnet"
+}
 as_worker() { (cd / && sudo runuser -u worker -- "$@"); }
 
 # --- Uninstall ----------------------------------------------------------------
@@ -203,6 +212,8 @@ cp /etc/taskcrane/egress-allow "$tmp/allow.before"
 # When the file was made: a download keeps the time of its content.
 dockerd_made() { sudo stat -c %z /home/worker/bin/dockerd; }
 made=$(dockerd_made)
+# A session that goes on after the upgrade.
+old_session=$("$tmp/ssh" tc begin)
 status=$("$tmp/ssh" tc status)
 if grep '^release=' <<<"$status"; then die "v0.1.0 reports a release, so the upgrade check proves nothing"; fi
 
@@ -225,7 +236,13 @@ echo sent >"$tmp/src/in.txt"
 id=$(client begin)
 client put "$id" --src "$tmp/src"
 [ "$(client exec "$id" -- cat in.txt)" = sent ] || die "no job runs after the upgrade"
+in_pool "$id" "after the upgrade"
 client end "$id"
+client put "$old_session" --src "$tmp/src"
+[ "$(client exec "$old_session" -- cat in.txt)" = sent ] || die "no job runs in a session of v0.1.0"
+client end "$old_session"
+left=$(networks)
+[ -z "$left" ] || die "networks left after end: $left"
 
 uninstall_and_check
 
@@ -325,6 +342,77 @@ lan_refused() {
 }
 fetch https://github.com || die "a job cannot reach the internet"
 lan_refused "after the install"
+
+# --- A network for each session -----------------------------------------------
+
+in_pool "$id" "after the install"
+volumes_before=$(worker_docker volume ls -q | sort)
+a=$(client begin)
+b=$(client begin)
+# A job of A serves a page, on no published port.
+client --image "$image" exec "$a" -- python3 -m http.server 8098 >/dev/null 2>&1 &
+service=$!
+for _ in $(seq 1 60); do
+    name=$(worker_docker ps --filter "label=taskcrane-session=$a" --format '{{.Names}}')
+    [ -z "$name" ] || break
+    sleep 1
+done
+[ -n "$name" ] || die "the service of session A did not start"
+address=$(worker_docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")
+[[ $address == 10.201.* ]] || die "the service of session A has the address '$address'"
+# Another job of A reaches it, so the checks below can fail.
+for host in "$address" "$name"; do
+    client --image "$image" exec "$a" -- curl -fsS -o /dev/null --retry 10 --retry-connrefused --max-time 30 \
+        "http://$host:8098/" || die "a job of the same session cannot reach $host"
+done
+apart() { # CLIENT-ARGS...: how a job of B starts
+    local rc=0
+    "$@" curl -fsS -o /dev/null --max-time 10 "http://$address:8098/" || rc=$?
+    # No answer, or no way there.
+    [[ $rc -eq 28 || $rc -eq 7 ]] || die "$*: a job fetching from another session: want curl exit 28 or 7, got $rc"
+    rc=0
+    "$@" curl -fsS -o /dev/null --max-time 10 "http://$name:8098/" || rc=$?
+    # No such name, or no answer.
+    [[ $rc -eq 6 || $rc -eq 28 ]] || die "$*: a job fetching from another session by name: want curl exit 6 or 28, got $rc"
+}
+apart client --image "$image" exec "$b" --
+apart client docker --id "$b" -- run "$image"
+apart client docker --id "$b" -- run --network bridge "$image"
+apart client docker --id "$b" -- run --network default --net bridge "$image"
+# docker run is on a session's network too: names, the internet and the filter.
+client docker --id "$b" -- run "$image" curl -fsS -o /dev/null --max-time 20 https://github.com ||
+    die "docker run cannot reach the internet"
+rc=0
+client docker --id "$b" -- run "$image" curl -fsS -o /dev/null --max-time 10 http://10.99.0.2:8099/ || rc=$?
+[ "$rc" -eq 28 ] || die "docker run fetching from the local network: want curl exit 28, got $rc"
+[ "$(client docker --id "$b" -- run --network none "$image" ls /sys/class/net)" = lo ] ||
+    die "docker run --network none has a network"
+
+# "end" while jobs still run: no container, network or volume stays.
+mkdir "$tmp/volume"
+printf 'FROM ubuntu:24.04\nVOLUME /data\n' >"$tmp/volume/Dockerfile"
+client put "$b" --src "$tmp/volume"
+client docker --id "$b" -- build -t tc-e2e-volume .
+client docker --id "$b" -- run tc-e2e-volume true
+[ "$(worker_docker volume ls -q | sort)" = "$volumes_before" ] || die "docker run left a volume"
+client --image tc-e2e-volume exec "$b" -- sleep 300 >/dev/null 2>&1 &
+sleeper=$!
+for _ in $(seq 1 60); do
+    [ "$(worker_docker volume ls -q | sort)" = "$volumes_before" ] || break
+    sleep 1
+done
+[ "$(worker_docker volume ls -q | sort)" != "$volumes_before" ] || die "no volume to test end with"
+[ -n "$(networks "$a")" ] && [ -n "$(networks "$b")" ] || die "no networks to test end with"
+client end "$a"
+client end "$b"
+wait "$service" "$sleeper" || true
+for session in "$a" "$b"; do
+    left=$(networks "$session")
+    [ -z "$left" ] || die "network left after end: $left"
+    left=$(worker_docker ps -aq --filter "label=taskcrane-session=$session")
+    [ -z "$left" ] || die "container left after end: $left"
+done
+[ "$(worker_docker volume ls -q | sort)" = "$volumes_before" ] || die "a volume is left after end"
 
 # dockerd fetches an ADD itself, so it must not see this machine's loopback.
 # The first build shows that such a build works at all.
@@ -609,6 +697,7 @@ worker_docker image inspect "$forged" >/dev/null || die "no image with a made-up
 # Too new for the 7-day prune, so only the low-disk one removes it.
 plain=$(printf 'FROM ubuntu:24.04\nLABEL e2e=plain\n' | worker_docker build --quiet -)
 worker_docker image inspect "$plain" >/dev/null || die "no unused image to test with"
+worker_docker network create --label taskcrane-session=0123456789abcdef tc-e2e-orphan >/dev/null
 (cd / && sudo runuser -u worker -- env HOME=/home/worker MIN_FREE_MB=999999999 \
     /usr/local/bin/taskcrane-reap) 2>"$tmp/err" || { cat "$tmp/err" >&2; die "the reaper failed"; }
 cat "$tmp/err" >&2
@@ -618,6 +707,8 @@ worker_docker image inspect "$kept" >/dev/null || die "the reaper removed an ope
 if worker_docker image inspect "$forged" >/dev/null 2>&1; then die "an image with a made-up label is left"; fi
 if worker_docker image inspect "$plain" >/dev/null 2>&1; then die "the reaper left an unused image on a low disk"; fi
 worker_docker image inspect "$(head -n 1 /etc/taskcrane/images)" >/dev/null || die "the job image is not back"
+if worker_docker network inspect tc-e2e-orphan >/dev/null 2>&1; then die "the reaper left an ended session's network"; fi
+[ -n "$(networks "$id")" ] || die "the reaper removed an open session's network"
 client end "$r"
 
 # The switch: open, then blocked again by a run without the flag.
@@ -662,6 +753,8 @@ echo "$status"
 grep -xF 'work_dirs=0' <<<"$status" >/dev/null || die "work directory left after end"
 left=$(containers)
 [ -z "$left" ] || die "session containers left after end: $left"
+left=$(networks)
+[ -z "$left" ] || die "session networks left after end: $left"
 
 # --- The owner's limits -------------------------------------------------------
 

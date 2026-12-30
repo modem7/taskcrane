@@ -317,7 +317,10 @@ box "$upgrade"
 wants "upgrade without the account" 1 "install it first"
 
 # An upgrade takes dockerd away, or Docker's installer would do nothing.
-docker='as_worker() { log as_worker "$@"; [ "$1" != rm ] || command "$@"; }
+docker='as_worker() {
+    log as_worker "$@"
+    case "$1" in rm|test|grep|cat|mkdir|tee|mv) command "$@" ;; esac
+}
 wait_for_socket() { :; }; pgrep() { [[ $* != *detach* ]]; }; uid=1001; install_docker'
 for mode in install upgrade; do
     installed
@@ -332,6 +335,54 @@ for mode in install upgrade; do
     elif grep -E 'stop docker|bin/dockerd|get\.docker' "$tmp/calls"; then
         fail "Docker, install: replaced a Docker that is there"
     fi
+done
+
+# --- Docker's address pool ----------------------------------------------------
+
+daemon=$R/home/worker/.config/docker/daemon.json
+pool='{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
+restarts() { grep -c 'as_worker systemctl --user restart docker.service' "$tmp/calls" || true; }
+pool_run() { # MODE: over a worker whose other settings are up to date
+    : >"$tmp/calls"
+    box "mode=$1; $docker"
+    [ "$rc" -eq 0 ] || fail "Docker's pool, $1 (rc $rc): $out"
+}
+for mode in install upgrade; do
+    installed
+    mkdir -p "$R/home/worker/bin" "$R/home/worker/.config/systemd/user"
+    : >"$R/home/worker/.config/systemd/user/docker.service"
+    printf '#!/bin/sh\n' >"$R/home/worker/bin/dockerd"
+    chmod +x "$R/home/worker/bin/dockerd"
+    pool_run install
+    rm -f "$daemon"
+    # As an older version left it: everything but the pool.
+    pool_run "$mode"
+    [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode: $(cat "$daemon")"
+    [ "$(restarts)" -eq 1 ] || fail "pool, $mode: Docker was restarted $(restarts) times, not once"
+    [[ $out != *warning* ]] || fail "pool, $mode: $out"
+    [ "$(ls -A "${daemon%/*}")" = daemon.json ] || fail "pool, $mode: left $(ls -A "${daemon%/*}")"
+    in_order "pool, $mode" "daemon.json" "restart docker.service"
+    # The next run finds it and stops no job for it.
+    pool_run install
+    [ "$(cat "$daemon")" = "$pool" ] || fail "pool, $mode, again: $(cat "$daemon")"
+    [ "$(restarts)" -eq 0 ] || fail "pool, $mode, again: restarted Docker"
+    [[ $out != *warning* ]] || fail "pool, $mode, again: $out"
+    # The owner's own file stays, with a word on what it lacks.
+    for text in '{"debug":true}' '' '{"default-address-pools":[{"base":"10.9.0.0/16","size":24}]}'; do
+        echo "$text" >"$daemon"
+        pool_run "$mode"
+        [ "$(cat "$daemon")" = "$text" ] || fail "pool, $mode: changed the owner's file: $(cat "$daemon")"
+        [ "$(restarts)" -eq 0 ] || fail "pool, $mode: restarted Docker for the owner's file"
+        case "$text" in
+            *pools*) [[ $out != *warning* ]] || fail "pool, $mode: warned of the owner's own pool: $out" ;;
+            *) [[ $out == *"warning: $daemon"* ]] || fail "pool, $mode: no warning for \"$text\": $out" ;;
+        esac
+    done
+    # Nothing is written through a link that leads nowhere.
+    ln -sfn missing "$daemon"
+    pool_run "$mode"
+    [ ! -e "${daemon%/*}/missing" ] || fail "pool, $mode: wrote through a link"
+    [[ $out == *"warning: $daemon"* ]] || fail "pool, $mode: no warning for a link: $out"
 done
 
 # --- Uninstall ----------------------------------------------------------------

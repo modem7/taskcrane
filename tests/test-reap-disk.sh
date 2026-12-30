@@ -31,6 +31,10 @@ case "$1 ${2:-}" in
     "ps -aq") ls "$HOME/ctr" ;;
     "inspect -f") exec cat "$HOME/ctr/${*: -1}" ;;
     "image inspect") exec cat "$HOME/img/${*: -1}" 2>/dev/null ;;
+    "network ls")
+        [ -z "${NET_LIST_FAILS:-}" ] || exit 1
+        cat "$HOME/networks" ;;
+    "network rm") exit 1 ;;
     "builder prune") [[ -z ${CAP_FAILS:-} || "$*" != *--max-used-space* ]] || exit 125 ;;
     "pull --quiet")
         cat >/dev/null # takes the rest of the image list, if it is given it
@@ -78,6 +82,7 @@ capped='builder prune -af --max-used-space 10GB'
 all_cache='builder prune -af'
 pull='pull --quiet job:latest'
 : >"$tmp/labelled"
+: >"$tmp/networks"
 mkdir -p "$tmp/work/$live"
 
 step="plenty of disk"
@@ -159,6 +164,19 @@ reap 50000
 for name in ended forged empty path; do called "rmi -f sha256:$name"; done
 not_called 'rmi -f sha256:live'
 : >"$tmp/labelled"
+
+# One that cannot be removed, as here, does not stop the rest.
+step="networks"
+printf '%s\n' "n1 $live" "n2 $ended" 'n3 not-a-session' n4 "n5 ../work/$live" >"$tmp/networks"
+reap 50000
+for name in n2 n3 n4 n5; do called "network rm $name"; done
+not_called 'network rm n1'
+called "$capped"
+: >"$tmp/networks"
+step="the network listing fails"
+NET_LIST_FAILS=1 reap 50000
+[[ $out == *"could not list the sessions' networks"* ]] || fail "did not say so: $out"
+called "$capped"
 
 # Jobs run without --rm: what a killed call left goes here, with its anonymous volumes.
 step="old containers"

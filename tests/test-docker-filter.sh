@@ -42,8 +42,9 @@ ln -s b/c/d "$tmp/work/$id/a"
 # The stub logs its arguments. An image or container exists when a file is named
 # after it, with its session label in it; running containers are in "running".
 # With HOLD=x a run or build (or the command in HOLD_ON) says started.x and goes
-# on once release.x is there. The command in HANG never answers.
-mkdir "$tmp/img" "$tmp/ctr" "$tmp/cgroup"
+# on once release.x is there. The command in HANG never answers. A network is a file
+# in net, with its session label in it.
+mkdir "$tmp/img" "$tmp/ctr" "$tmp/net" "$tmp/cgroup"
 : >"$tmp/running"
 : >"$tmp/labelled"
 : >"$tmp/all"
@@ -85,6 +86,29 @@ case "$1" in
         exit "${INFO_FAILS:-0}" ;;
     ps) cat "$HOME/running" ;;
     logs) echo RAN ;;
+    network)
+        name=${*: -1}
+        case "$2" in
+            ls)
+                for f in "$HOME"/net/*; do
+                    [ -e "$f" ] || continue
+                    case "$*" in
+                        *"--filter label=taskcrane-session --format "*) echo "${f##*/} $(cat "$f")" ;;
+                        *"--filter label=taskcrane-session=$(cat "$f")") echo "${f##*/}" ;;
+                    esac
+                done ;;
+            create)
+                [ -z "${NET_ENDS:-}" ] || mv "$HOME/work/$NET_ENDS" "$HOME/work/$NET_ENDS.ending"
+                # Another call makes it first.
+                [ -z "${NET_RACE:-}" ] || echo "${4#*=}" >"$HOME/net/$name"
+                [ -z "${NET_FAILS:-}" ] || { echo "all predefined address pools have been fully subnetted" >&2; exit 1; }
+                [ ! -e "$HOME/net/$name" ] || { echo "network with name $name already exists" >&2; exit 1; }
+                echo "${4#*=}" >"$HOME/net/$name" ;;
+            rm)
+                [ -z "${NET_BUSY:-}" ] || { echo "network has active endpoints" >&2; exit 1; }
+                for name in "${@:3}"; do rm "$HOME/net/$name"; done ;;
+        esac
+        exit ;;
     rmi)
         [ -z "${RMI_KEEPS:-}" ] || exit 0
         [ -z "${RMI_REPLACED:-}" ] || { echo '<no value>' >"$HOME/img/${*: -1}"; exit 1; }
@@ -109,6 +133,10 @@ case "$1" in
         [ -z "${TAG_FAILS:-}" ] || exit 1
         cp "$HOME/img/$3" "$HOME/img/$4" ;;
     run|build)
+        if [[ "$*" =~ --network\ (tc-[^ ]+) && ! -e $HOME/net/${BASH_REMATCH[1]} ]]; then
+            echo "network ${BASH_REMATCH[1]} not found" >&2
+            exit 125
+        fi
         # The container's ID in the --cidfile, which must not be there yet.
         if [[ "$*" =~ --cidfile\ ([^ ]+) ]]; then
             [ ! -e "${BASH_REMATCH[1]}" ] || { echo "container ID file found" >&2; exit 125; }
@@ -721,7 +749,7 @@ check allow run new
 
 : >"$tmp/calls"
 runs "docker $id 30" run --rm img
-called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never id-of-img"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --network tc-$id --pull never id-of-img"
 for value in 4g 4G 4gb 4GiB 4096m 1.5g 512m 4294967296 .5g; do
     check allow run --memory "$value" img
     check allow run "-m$value" img
@@ -742,7 +770,7 @@ done
 floor() { # WANT ARGS...: docker gets WANT for the client's ARGS
     : >"$tmp/calls"
     runs "docker $id 30" run "${@:2}" img
-    called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never $1 id-of-img"
+    called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --network tc-$id --pull never $1 id-of-img"
 }
 for value in 0.000001 0.009 .001; do
     floor "--cpus 0.01" --cpus "$value"
@@ -762,7 +790,7 @@ check allow run img --memory 8g --cpus 64
 printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
 : >"$tmp/calls"
 check allow run --cpus 2 img
-called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --network tc-$id --pull never --cpus 2 id-of-img"
 check deny run --cpus 3 img
 
 # --- The owner's limits file --------------------------------------------------
@@ -1011,7 +1039,7 @@ done
 # --rm is only left out: what follows it still counts, and other forms stay refused.
 : >"$tmp/calls"
 runs "docker $id 30" run -d --rm --name n -e --rm img --rm
-called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never -d --name n -e --rm id-of-img --rm"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --network tc-$id --pull never -d --name n -e --rm id-of-img --rm"
 [ -n "$(at "$removal")" ] || fail "run -d left its container"
 for bad in --rm=true --rm=false; do check deny run "$bad" img; done
 : >"$tmp/calls"
@@ -1411,6 +1439,130 @@ HOLD=p3 shell=$tmp/shell2 run_verb "put $id img"
 [[ $rc -eq 124 && $out == *'put exceeded 2s'* && $out != *RAN* ]] || fail "put: not stopped (rc $rc): $out"
 grep -q '^rm -f -v tc-' "$tmp/calls" || fail "put left its container"
 
+# --- A network for each session ------------------------------------------------
+
+net() { ls "$tmp/net"; }
+no_nets() { rm -f "$tmp"/net/*; }
+created="network create --label taskcrane-session=$id tc-$id"
+made() { # 0|1 VERB-LINE [ARGS...]: it runs, and makes the network that often
+    : >"$tmp/calls"
+    runs "${@:2}"
+    [ "$(grep -cxF -- "$created" "$tmp/calls")" -eq "$1" ] || fail "${*:2}: wanted $1 new networks: $(cat "$tmp/calls")"
+}
+on() { # NETWORKS: the options for a network that the last run got
+    local got
+    got=$(sed -n '/^run /p' "$tmp/calls" | grep -oE -- '--net(work)?[ =][^ ]*' | paste -sd' ') || true
+    [ "$got" = "$1" ] || fail "wanted \"$1\", docker got \"$got\": $(cat "$tmp/calls")"
+}
+
+# Made for the first job that needs it, and kept for the next.
+no_nets
+made 0 "put $id img"
+on '--network none'
+made 0 "docker $id 30" run --network none img
+on '--network none'
+made 0 "docker $id 30" run --net=none img
+on '--net=none'
+made 0 "docker $id 30" build .
+[ -z "$(net)" ] || fail "a call that needs no network made one: $(net)"
+made 1 "exec $id img"
+on "--network tc-$id"
+made 0 "exec $id img"
+on "--network tc-$id"
+made 0 "docker $id 30" run img
+on "--network tc-$id"
+no_nets
+made 1 "docker $id 30" run img
+on "--network tc-$id"
+
+# Docker's shared network is never used, however it is asked for. "default" and
+# "bridge" together are one network to docker, and so is what they become.
+for words in '--network bridge' '--network default' --network=bridge --net=default '--net bridge' \
+    '--network default --network bridge' '-e A --net=bridge --rm'; do
+    read -ra words <<<"$words"
+    made 0 "docker $id 30" run "${words[@]}" img
+    on "--network tc-$id"
+done
+# Docker refuses this pair, as before: it gets both.
+made 0 "docker $id 30" run --network none --network bridge img
+on "--network tc-$id --network none"
+made 0 "docker $id 30" run --network bridge --network=none img
+on "--network tc-$id --network=none"
+# What follows the image is the container's own, and a value is no option.
+made 0 "docker $id 30" run img --network bridge --net=none
+grep -q -- "--network tc-$id --pull never id-of-img --network bridge --net=none\$" "$tmp/calls" ||
+    fail "changed the container's own command: $(cat "$tmp/calls")"
+made 0 "docker $id 30" run --network none -- img --network bridge
+grep -q -- '--pull never --network none -- id-of-img --network bridge$' "$tmp/calls" ||
+    fail "changed the container's own command after --: $(cat "$tmp/calls")"
+made 0 "docker $id 30" run -e --network=none img
+grep -q -- "--network tc-$id --pull never -e --network=none id-of-img\$" "$tmp/calls" ||
+    fail "took the value of -e for a network: $(cat "$tmp/calls")"
+for bad in host container:x "tc-$id" tc-fedcba9876543210 name=bridge ''; do
+    check deny run --network "$bad" img
+    check deny run "--net=$bad" img
+done
+
+# Another call can make it between the look and the create.
+for line in "exec $id img" "docker $id 30"; do
+    words=()
+    [[ $line == exec* ]] || words=(run img)
+    no_nets
+    NET_RACE=1 made 1 "$line" "${words[@]}"
+    [[ $out != *'already exists'* ]] || fail "$line: a lost race shows: $out"
+    # No network, no job, and docker's reason.
+    no_nets
+    NET_FAILS=1 says 'fully subnetted' "$line" "${words[@]}"
+    HANG='network create' says 'did not answer' "$line" "${words[@]}"
+    HANG='network ls' says 'did not answer' "$line" "${words[@]}"
+done
+# It counts against the job's limit.
+for line in "exec $id img 2" "docker $id 2"; do
+    words=()
+    [[ $line == exec* ]] || words=(run img)
+    begun=$SECONDS
+    HANG='network create' run_verb "$line" "${words[@]}"
+    [[ $rc -eq 124 && $out == *'network took longer than'* && $out != *RAN* ]] || fail "$line: no limit (rc $rc): $out"
+    [ $((SECONDS - begun)) -lt 5 ] || fail "$line: a network took $((SECONDS - begun))s"
+done
+# The script on stdin is the job's.
+no_nets
+out=$(echo script | HOME=$tmp SSH_ORIGINAL_COMMAND="exec $id img" bash "$shell" 2>&1) || fail "exec with a script: $out"
+
+# end removes it, and does not mind when there is none or when one cannot go yet.
+nets_of() { cat "$tmp"/net/* 2>/dev/null | sort -u; }
+mkdir -p "$tmp/work/$other"
+runs "exec $id img"
+runs "exec $other img"
+echo "$cid" >"$tmp/running"
+: >"$tmp/calls"
+run_verb "end $other"
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+[ "$(nets_of)" = "$id" ] || fail "end left the networks of: $(nets_of)"
+[ "$(grep -E '^(rm|network rm) ' "$tmp/calls")" = "rm -f -v $cid"$'\n'"network rm tc-$other" ] ||
+    fail "end: wrong removals: $(cat "$tmp/calls")"
+: >"$tmp/running"
+for busy in '' 1; do
+    mkdir "$tmp/work/$other"
+    [ -z "$busy" ] || runs "exec $other img"
+    NET_BUSY=$busy run_verb "end $other"
+    [ "$rc" -eq 0 ] || fail "end with NET_BUSY=$busy failed (rc $rc): $out"
+    [ -z "$(find "$tmp/work" -name "$other*")" ] || fail "end left: $(find "$tmp/work" -name "$other*")"
+done
+rm "$tmp/net/tc-$other"
+# end came before the network was there, so the call that made it removes it.
+for line in "exec $other img" "docker $other 30"; do
+    words=()
+    [[ $line == exec* ]] || words=(run img)
+    mkdir "$tmp/work/$other"
+    NET_ENDS=$other says 'no such session' "$line" "${words[@]}"
+    [ "$(nets_of)" = "$id" ] || fail "$line: left the networks of: $(nets_of)"
+    run_verb "end $other"
+done
+# A session that is there keeps its network when a job ends, well or not.
+JOB_FAILS=3 run_verb "exec $id img"
+[ "$(nets_of)" = "$id" ] || fail "a job's end removed the network"
+
 # --- What a job left is hard to remove ----------------------------------------
 
 # A folder with a file called "theirs" stands for one with files of another user
@@ -1526,6 +1678,16 @@ gone "$a.ending" "$a.used" "$c.ending" "$c.used"
 # One that cannot be removed does not stop it.
 echo "$dead" >"$tmp/img/sha256:$dead"
 RMI_FAILS=1 reap
+# Networks go the same way, that of $a in the run that reaps it.
+no_nets
+for owner in "$id" "$a" "$dead" "$other"; do echo "$owner" >"$tmp/net/tc-$owner"; done
+echo not-a-session >"$tmp/net/foreign"
+NET_BUSY=1 reap
+[ "$(net | wc -l)" -eq 5 ] || fail "NET_BUSY has no effect: $(net)"
+mkdir "$tmp/work/$a"
+old "$tmp/work/$a.used"
+reap
+[ "$(net)" = "tc-$id" ] || fail "the reaper left the networks: $(net)"
 : >"$tmp/labelled"
 : >"$tmp/all"
 rmdir "$tmp/work/$other.ending"

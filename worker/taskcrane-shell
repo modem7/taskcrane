@@ -25,7 +25,11 @@
 #                      Of a failed job that ran out of memory, stderr says so,
 #                      here and for docker's run.
 #                      A dependency cache that is over its limit afterwards is
-#                      emptied, unless another job uses it
+#                      emptied, unless another job uses it.
+#                      The container is on the session's own network, tc-ID, which
+#                      no other session's jobs can reach. It is made for the first
+#                      job that needs it. docker's run is on it too, also when it
+#                      asks for bridge or default; docker's build is not
 #   docker ID [SECONDS]
 #                      run `docker SUBCOMMAND ARGS` on this host's rootless
 #                      Docker with the workdir as the current directory; the
@@ -45,8 +49,9 @@
 #                      build when memory ran out under it.
 #                      Killed after SECONDS (as for exec), exit status 124
 #   get ID             write the workdir as a tar stream to stdout
-#   end ID             remove the session's containers, images (built or pulled
-#                      by its docker calls) and workdir; a dependency cache stays
+#   end ID             remove the session's containers, network, images (built or
+#                      pulled by its docker calls) and workdir; a dependency
+#                      cache stays
 #   cache-clear KEY|all
 #                      remove one or every dependency cache; one that a job uses
 #                      stays and is named on stderr, exit status 2
@@ -632,9 +637,13 @@ check_label() {
 # $run_cmd, what comes before and after it, $run_memory, the limit that holds, and for
 # resolve_image $run_pull, $run_platform and $run_quiet. --pull is left out of
 # $run_opts, and --rm too: say_oom needs the container, which is removed after that.
+# So is Docker's shared network, by either of its names: $run_network is "none" when
+# the container needs no network, and otherwise "session".
 check_run_args() {
     local a name val words
     run_image='' run_opts=() run_cmd=() run_pull=missing run_platform='' run_quiet=''
+    run_network=session
+    local asked=''
     run_memory=$memory
     while [ $# -gt 0 ]; do
         a=$1
@@ -674,7 +683,14 @@ check_run_args() {
         esac
         case "$name" in
             --network|--net)
-                [[ $val == none || $val == bridge || $val == default ]] || die "docker option $name $val is not allowed" ;;
+                case "$val" in
+                    # Together with the others docker refuses it, so it gets both.
+                    none) [ -n "$asked" ] || run_network=none ;;
+                    bridge|default)
+                        asked=1 run_network=session
+                        continue ;;
+                    *) die "docker option $name $val is not allowed" ;;
+                esac ;;
             --label|-l) check_label "$val" ;;
             --platform) run_platform=$val ;;
             --pull)
@@ -980,13 +996,54 @@ job_seconds() {
     echo "$s"
 }
 
+# True when the session has its network.
+has_network() {
+    local found
+    found=$(brief_docker network ls -q --filter "label=taskcrane-session=$id" </dev/null) ||
+        die "docker did not answer"
+    [ -n "$found" ]
+}
+
+# Makes the session's network if it is missing; the caller then looks again whether the
+# session is still there. Two `exec` calls can be here at once: docker makes only one
+# of that name, and it does not matter whose. The time counts against the job's limit.
+session_network() { # LIMIT CALLED
+    local left limit=$DOCKER_SECONDS rc=0 start message
+    if has_network; then return 0; fi
+    left=$(seconds_left "$1" "$2")
+    [ "$left" -ge "$limit" ] || limit=$left
+    start=$SECONDS
+    # stdin is the job's script.
+    message=$(timeout -s KILL "$limit" docker network create \
+        --label "taskcrane-session=$id" "tc-$id" 2>&1 >/dev/null </dev/null) || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    if timed_out "$rc" "$start" "$limit"; then
+        [ "$limit" -eq "$left" ] || die "docker did not answer"
+        echo "taskcrane-shell: making the session's network took longer than the ${left}s left" >&2
+        exit 124
+    fi
+    if has_network; then return 0; fi
+    die "cannot make the session's network: $message"
+}
+
+# One that a container still uses stays, for the call that has the container or the reaper.
+remove_network() {
+    brief_docker network ls -q --filter "label=taskcrane-session=$id" |
+        xargs -r timeout -s KILL "$DOCKER_SECONDS" docker network rm >/dev/null 2>&1 || true
+}
+
+# For a call that exits: `end` does not wait, so it can have come before this call made
+# the network, or while a container was on it.
+remove_ended_network() { [ -d "$ROOT/$id" ] || remove_network; }
+
 # Sets $name for a container that is removed when this shell exits. Removing by
 # name also covers the client going away mid-job. With its unnamed volumes (-v), as
 # --rm would. What a call that was itself killed leaves is for the next docker build
 # or run of the session, `end` or the reaper.
 container_name() {
     name="tc-$id-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    trap 'brief_docker rm -f -v "$name" >/dev/null 2>&1 || true' EXIT
+    trap 'brief_docker rm -f -v "$name" >/dev/null 2>&1 || true
+        remove_ended_network' EXIT
 }
 
 # The same for all containers of a session, which are docker run's when the caller has
@@ -1085,10 +1142,11 @@ exec)
         check_key "$key"
         use_cache "$key" "$(seconds_left "$secs" "$called")"
     fi
+    container_name
+    session_network "$secs" "$called"
     require_egress
     # As in put: `end` can come during the pull.
     workdir
-    container_name
     # The script to run comes on stdin, so no quoting problems. What the
     # container may reach is up to taskcrane-egress (require_egress above).
     # On expiry timeout kills the docker client with KILL (it ignores TERM) and
@@ -1098,7 +1156,7 @@ exec)
     left=$(seconds_left "$secs" "$called")
     timeout -s KILL "$left" docker run -i --sig-proxy=false \
         --name "$name" --label "taskcrane-session=$id" \
-        --cap-drop ALL "${limits[@]}" \
+        --network "tc-$id" --cap-drop ALL "${limits[@]}" \
         -v "$ROOT/$id:/work" -w /work "${cache_opts[@]}" \
         --pull never "$image_id" sh -s || rc=$?
     if timed_out "$rc" "$start" "$left"; then
@@ -1167,13 +1225,18 @@ docker)
         snapshot_images
         rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
         trap 'rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
-            remove_containers' EXIT
+            remove_containers
+            remove_ended_network' EXIT
     fi
     # After the list of images, so that `end` removes one that is pulled here.
     if [[ $sub == run && -n $run_image ]]; then
         # What a call that was killed left would still have its --name.
         remove_containers
         resolve_image "$run_image" "$run_pull" "$(seconds_left "$secs" "$called")" "$run_platform" "$run_quiet"
+        if [ "$run_network" = session ]; then
+            session_network "$secs" "$called"
+            extra+=(--network "tc-$id")
+        fi
         # Again: the session and the rules can go during a pull.
         workdir
         require_egress
@@ -1216,6 +1279,7 @@ end)
     fi
     rm -f -- "${ROOT:?}/${id:?}.lock"
     docker ps -aq --filter "label=taskcrane-session=$id" | xargs -r docker rm -f -v >/dev/null
+    remove_network
     docker images -a -q --filter "label=taskcrane-session=$id" | xargs -r docker rmi -f >/dev/null
     remove_session_images
     # The old name too: docker makes it when a container starts at this moment.
