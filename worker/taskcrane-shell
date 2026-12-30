@@ -5,7 +5,9 @@
 # ssh forced command for the Taskcrane worker (set by ForceCommand in
 # 99-taskcrane.conf; the key line is "no-pty,... ssh-ed25519 AAAA...").
 # It accepts only these verbs (SSH_ORIGINAL_COMMAND):
-#   begin              print a new session id, create its workdir
+#   begin [KEY]        print a new session id, create its workdir. With KEY (32
+#                      hex digits that stand for a project) the session's exec
+#                      calls get that project's dependency cache at /cache
 #   put ID IMAGE       extract a tar stream from stdin into the workdir, inside
 #                      a throwaway container (IMAGE must have tar)
 #                      (refused, like exec and docker, when the network
@@ -19,7 +21,9 @@
 #   exec ID IMAGE [SECONDS]
 #                      run the script on stdin in a throwaway container; killed
 #                      after SECONDS (default 600, at most 7200; a missing or
-#                      invalid value means the default), exit status 124
+#                      invalid value means the default), exit status 124.
+#                      A dependency cache that is over its limit afterwards is
+#                      emptied, unless another job uses it
 #   docker ID [SECONDS]
 #                      run `docker SUBCOMMAND ARGS` on this host's rootless
 #                      Docker with the workdir as the current directory; the
@@ -37,11 +41,15 @@
 #                      Killed after SECONDS (as for exec), exit status 124
 #   get ID             write the workdir as a tar stream to stdout
 #   end ID             remove the session's containers, images (built or pulled
-#                      by its docker calls) and workdir
+#                      by its docker calls) and workdir; a dependency cache stays
+#   cache-clear KEY|all
+#                      remove one or every dependency cache; one that a job uses
+#                      stays and is named on stderr, exit status 2
 #   status             read-only health report, key=value lines (version=8;
 #                      firstboot=done|running|failed|incomplete;
 #                      egress=blocked|open|down; release=x.y.z when the
-#                      installer recorded one)
+#                      installer recorded one; cache_max_gb=N, the limit of a
+#                      dependency cache)
 # Jobs are kept off the local network by taskcrane-egress, which runs as root.
 # This shell cannot load its rules; it refuses work when they are not there.
 # One `docker` build or run has a session to itself; `exec` and `put` calls can
@@ -84,6 +92,10 @@ PUT_SECONDS=$MAX_SECONDS
 # For docker calls that only ask or clean up.
 DOCKER_SECONDS=30
 MAX_MEMORY_GB=4
+# Dependency caches: $CACHE_ROOT/KEY, one for each project.
+CACHE_ROOT="$HOME/cache"
+CACHE_MAX_FILE=/etc/taskcrane/cache-max
+KB_PER_GB=1048576
 # The frontend that every build uses: BuildKit then ignores the Dockerfile's
 # "# syntax=" line, in all its forms. Another one is a program of the Dockerfile's
 # choice, which need not add our label. The digest is that of the multi-arch index;
@@ -142,6 +154,116 @@ die() { echo "taskcrane-shell: $*" >&2; exit 2; }
 remove_tree() { # DIR
     chmod -R u+w -- "$1" 2>/dev/null || true
     rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
+}
+
+# The largest size of a project's cache in GB: a whole number that install.sh wrote.
+cache_max() {
+    local max=
+    [ ! -f "$CACHE_MAX_FILE" ] || max=$(cat "$CACHE_MAX_FILE" 2>/dev/null) || true
+    [[ $max =~ ^[1-9][0-9]{0,4}$ ]] || max=5
+    echo "$max"
+}
+
+# Sets $cache to the path of a cache. A link or a file where a folder of ours should
+# be is refused, so that nothing below follows one. A job cannot put one there: it
+# sees only the inside of KEY.
+find_cache() { # KEY
+    local path
+    cache=$CACHE_ROOT/$1
+    for path in "$CACHE_ROOT" "$cache" "$cache.old"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+            echo "taskcrane-shell: $path is not a folder" >&2
+            return 1
+        fi
+    done
+    if [ -L "$cache.lock" ] || { [ -e "$cache.lock" ] && [ ! -f "$cache.lock" ]; }; then
+        echo "taskcrane-shell: $cache.lock is not a file" >&2
+        return 1
+    fi
+}
+
+# Prints the size of a cache in KB. Links are not followed. As in remove_tree, only
+# root in the user namespace can read every folder that a job leaves.
+cache_kb() { # DIR
+    local size
+    size=$(du -skP -- "$1" 2>/dev/null) ||
+        size=$("$HOME/bin/rootlesskit" du -skP -- "$1" 2>/dev/null </dev/null) || return 1
+    [[ $size =~ ^[0-9]+ ]] && echo "${BASH_REMATCH[0]}"
+}
+
+# Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
+# could not be done, and stderr says why. The lock file stays: a new one beside a
+# lock that is still held would let a job in. KEY is renamed first, so that a
+# removal cut short does not leave a job half a cache; the next one takes KEY.old.
+# In a subshell, which gives the lock back.
+empty_cache() ( # KEY [GB]
+    find_cache "$1" || exit 2
+    [ -d "$cache" ] || [ -d "$cache.old" ] || exit 0
+    { : >>"$cache.lock"; } || exit 2
+    exec {fd}<>"$cache.lock"
+    flock -n -x "$fd" || exit 1
+    if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
+        echo "taskcrane-shell: cannot remove $cache.old" >&2
+        exit 2
+    fi
+    [ -d "$cache" ] || exit 0
+    if [ -n "${2:-}" ]; then
+        if ! kb=$(cache_kb "$cache"); then
+            echo "taskcrane-shell: cannot measure the dependency cache $1" >&2
+            exit 2
+        fi
+        [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+    fi
+    if ! mv -T -- "$cache" "$cache.old" || ! remove_tree "$cache.old"; then
+        echo "taskcrane-shell: cannot remove the dependency cache $1" >&2
+        exit 2
+    fi
+    [ -z "${2:-}" ] || echo "taskcrane-shell: the dependency cache was over $2 GB and was emptied" >&2
+)
+
+# Prints the KEY of every cache, also of one that is only half removed.
+cache_keys() {
+    local key
+    for key in "$CACHE_ROOT"/*; do
+        key=${key##*/}
+        key=${key%.old}
+        if [[ $key =~ ^[0-9a-f]{32}$ ]]; then echo "$key"; fi
+    done | sort -u
+}
+
+check_key() { [[ ${1:-} =~ ^[0-9a-f]{32}$ ]] || die "bad cache key"; }
+
+# Makes a project's cache if it is missing, and holds its lock (shared, in $cache_fd)
+# so that nobody empties it. Docker inherits the lock, as in take_lock.
+# Sets $cache_opts for docker run.
+use_cache() { # KEY SECONDS
+    local rc=0
+    find_cache "$1" || exit 2
+    mkdir -p -- "$CACHE_ROOT"
+    exec {cache_fd}>>"$cache.lock"
+    flock -s -w "$2" "$cache_fd" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        echo "taskcrane-shell: waited ${2}s for the dependency cache, which is being emptied" >&2
+        exit 124
+    fi
+    [ "$rc" -eq 0 ] || die "cannot lock the dependency cache"
+    mkdir -p -- "$cache"
+    # uv would otherwise warn that it cannot hard-link out of a mount.
+    cache_opts=(-v "$cache:/cache"
+        -e XDG_CACHE_HOME=/cache -e PIP_CACHE_DIR=/cache/pip
+        -e UV_CACHE_DIR=/cache/uv -e UV_LINK_MODE=copy
+        -e npm_config_cache=/cache/npm)
+}
+
+# After a job: gives the lock back and empties the cache if it is over the limit.
+# Not while docker still has the job's container, or does not say that it is gone.
+trim_cache() { # KEY CONTAINER
+    local left
+    brief_docker rm -f "$2" >/dev/null 2>&1 || true
+    left=$(brief_docker ps -aq --filter "name=$2" 2>/dev/null) || return 0
+    [ -z "$left" ] || return 0
+    exec {cache_fd}>&-
+    empty_cache "$1" "$(cache_max)" || true
 }
 
 # Takes the session's lock: -x (alone) for docker build and run, -s (shared) for
@@ -686,9 +808,14 @@ timed_out() { # STATUS START LIMIT
 
 case "$verb" in
 begin)
+    key=${args[1]:-}
+    [ "${#args[@]}" -le 2 ] || die "bad cache key"
+    [ -z "$key" ] || check_key "$key"
     id=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
     mkdir -p "$ROOT/$id"
     : >"$ROOT/$id.used"
+    # Outside the workdir, where a job could choose another project's.
+    [ -z "$key" ] || echo "$key" >"$ROOT/$id.cache"
     echo "$id"
     ;;
 put)
@@ -733,6 +860,12 @@ exec)
     # Again: the rules can go while the image is pulled.
     require_egress
     resolve_image "$image" missing "$(seconds_left "$secs" "$called")"
+    key='' cache_opts=()
+    if [ -e "$ROOT/$id.cache" ]; then
+        key=$(cat "$ROOT/$id.cache")
+        check_key "$key"
+        use_cache "$key" "$(seconds_left "$secs" "$called")"
+    fi
     require_egress
     # As in put: `end` can come during the pull.
     workdir
@@ -748,12 +881,13 @@ exec)
     timeout -s KILL "$left" docker run --rm -i --sig-proxy=false \
         --name "$name" --label "taskcrane-session=$id" \
         --cap-drop ALL "${limits[@]}" \
-        -v "$ROOT/$id:/work" -w /work \
+        -v "$ROOT/$id:/work" -w /work "${cache_opts[@]}" \
         --pull never "$image_id" sh -s || rc=$?
     if timed_out "$rc" "$start" "$left"; then
         echo "taskcrane-shell: job exceeded ${secs}s and was killed" >&2
         rc=124
     fi
+    [ -z "$key" ] || trim_cache "$key" "$name"
     exit "$rc"
     ;;
 docker)
@@ -851,7 +985,28 @@ end)
         [ ! -e "$dir" ] || remove_tree "$dir" || die "cannot remove $dir"
     done
     # The lock again: a call that came in meanwhile makes a new one.
-    rm -f -- "${ROOT:?}/${id:?}.lock" "${ROOT:?}/${id:?}.used" "${ROOT:?}/${id:?}.iid"
+    rm -f -- "${ROOT:?}/${id:?}.lock" "${ROOT:?}/${id:?}.used" "${ROOT:?}/${id:?}.iid" \
+        "${ROOT:?}/${id:?}.cache"
+    ;;
+cache-clear)
+    key=${args[1]:-}
+    [ "${#args[@]}" -le 2 ] || die "bad cache key"
+    if [ "$key" = all ]; then
+        # Of the folder itself: it may be a link.
+        find_cache all || exit 2
+        keys=$(cache_keys)
+    else
+        check_key "$key"
+        keys=$key
+    fi
+    status=0
+    for key in $keys; do
+        rc=0
+        empty_cache "$key" || rc=$?
+        [ "$rc" -ne 1 ] || echo "taskcrane-shell: the cache $key is in use and was not cleared" >&2
+        [ "$rc" -eq 0 ] || status=2
+    done
+    exit "$status"
     ;;
 status)
     # Read-only and quick (docker gets 2 s at most). version rises when the
@@ -882,8 +1037,9 @@ status)
         n=0
     fi
     echo "work_dirs=$n"
+    echo "cache_max_gb=$(cache_max)"
     ;;
 *)
-    die "unknown verb (begin, put, exec, docker, get, end, status)"
+    die "unknown verb (begin, put, exec, docker, get, end, cache-clear, status)"
     ;;
 esac

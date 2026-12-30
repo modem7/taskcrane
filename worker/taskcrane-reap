@@ -7,7 +7,9 @@
 # used for that long, and the images, lock files and image lists of sessions that
 # are gone. Then keeps the disk in check: old unused images, the build cache above
 # CACHE_MAX (default 10GB), and, with less than MIN_FREE_MB (default 10240) free,
-# every unused image and all build cache. Open sessions' builds are kept.
+# every unused image and all build cache. Open sessions' builds are kept. A
+# project's dependency cache goes when it is over its limit, or when the disk is that
+# low, unless a job uses it.
 set -euo pipefail
 
 export PATH="$HOME/bin:/usr/local/bin:/usr/bin:/bin"
@@ -20,6 +22,10 @@ CACHE_MAX=${CACHE_MAX:-10GB}
 MIN_FREE_MB=${MIN_FREE_MB:-10240}
 IMAGE_LIST=/etc/taskcrane/images
 EGRESS_FILE=/etc/taskcrane/egress
+# As in taskcrane-shell. Not CACHE_MAX, which is for Docker's build cache.
+CACHE_ROOT="$HOME/cache"
+CACHE_MAX_FILE=/etc/taskcrane/cache-max
+KB_PER_GB=1048576
 PROBE_ADDR=/dev/udp/127.255.255.254/9
 PROBE_SHELL=/bin/bash
 
@@ -41,6 +47,82 @@ egress_ok() {
 remove_tree() { # DIR
     chmod -R u+w -- "$1" 2>/dev/null || true
     rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
+}
+
+# From here to cache_keys as in taskcrane-shell.
+# The largest size of a project's cache in GB: a whole number that install.sh wrote.
+cache_max() {
+    local max=
+    [ ! -f "$CACHE_MAX_FILE" ] || max=$(cat "$CACHE_MAX_FILE" 2>/dev/null) || true
+    [[ $max =~ ^[1-9][0-9]{0,4}$ ]] || max=5
+    echo "$max"
+}
+
+# Sets $cache to the path of a cache. A link or a file where a folder of ours should
+# be is refused, so that nothing below follows one. A job cannot put one there: it
+# sees only the inside of KEY.
+find_cache() { # KEY
+    local path
+    cache=$CACHE_ROOT/$1
+    for path in "$CACHE_ROOT" "$cache" "$cache.old"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+            echo "taskcrane-reap: $path is not a folder" >&2
+            return 1
+        fi
+    done
+    if [ -L "$cache.lock" ] || { [ -e "$cache.lock" ] && [ ! -f "$cache.lock" ]; }; then
+        echo "taskcrane-reap: $cache.lock is not a file" >&2
+        return 1
+    fi
+}
+
+# Prints the size of a cache in KB. Links are not followed. As in remove_tree, only
+# root in the user namespace can read every folder that a job leaves.
+cache_kb() { # DIR
+    local size
+    size=$(du -skP -- "$1" 2>/dev/null) ||
+        size=$("$HOME/bin/rootlesskit" du -skP -- "$1" 2>/dev/null </dev/null) || return 1
+    [[ $size =~ ^[0-9]+ ]] && echo "${BASH_REMATCH[0]}"
+}
+
+# Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
+# could not be done, and stderr says why. The lock file stays: a new one beside a
+# lock that is still held would let a job in. KEY is renamed first, so that a
+# removal cut short does not leave a job half a cache; the next one takes KEY.old.
+# In a subshell, which gives the lock back.
+empty_cache() ( # KEY [GB]
+    find_cache "$1" || exit 2
+    [ -d "$cache" ] || [ -d "$cache.old" ] || exit 0
+    { : >>"$cache.lock"; } || exit 2
+    exec {fd}<>"$cache.lock"
+    flock -n -x "$fd" || exit 1
+    if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
+        echo "taskcrane-reap: cannot remove $cache.old" >&2
+        exit 2
+    fi
+    [ -d "$cache" ] || exit 0
+    if [ -n "${2:-}" ]; then
+        if ! kb=$(cache_kb "$cache"); then
+            echo "taskcrane-reap: cannot measure the dependency cache $1" >&2
+            exit 2
+        fi
+        [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+    fi
+    if ! mv -T -- "$cache" "$cache.old" || ! remove_tree "$cache.old"; then
+        echo "taskcrane-reap: cannot remove the dependency cache $1" >&2
+        exit 2
+    fi
+    [ -z "${2:-}" ] || echo "taskcrane-reap: the dependency cache $1 was over $2 GB and was emptied" >&2
+)
+
+# Prints the KEY of every cache, also of one that is only half removed.
+cache_keys() {
+    local key
+    for key in "$CACHE_ROOT"/*; do
+        key=${key##*/}
+        key=${key%.old}
+        if [[ $key =~ ^[0-9a-f]{32}$ ]]; then echo "$key"; fi
+    done | sort -u
 }
 
 # Not "container prune": it skips running containers, which are the hung ones.
@@ -94,7 +176,7 @@ done
 
 # From here on the workdir says whether a session is there, not a file's age: a
 # session makes it first and loses it first. ID.ending: `end` still reads the list.
-for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.used; do
+for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.used "$ROOT"/*.cache; do
     session=${file%.*}
     [ -d "$session" ] || [ -d "$session.ending" ] || rm -f -- "$file"
 done
@@ -117,11 +199,22 @@ docker image prune -af --filter "until=168h" --filter "label!=taskcrane-session"
 docker builder prune -af --max-used-space "$CACHE_MAX" >/dev/null ||
     echo "taskcrane-reap: could not cap the build cache at $CACHE_MAX" >&2
 
+# With GB only those over it. One in use is left for the next run.
+empty_caches() { # [GB]
+    local key keys
+    # Of the folder itself: it may be a link.
+    find_cache all || return 0
+    keys=$(cache_keys)
+    for key in $keys; do empty_cache "$key" "$@" || true; done
+}
+empty_caches "$(cache_max)"
+
 free_mb=$(df -Pm "$HOME" | awk 'NR==2 {print $4}')
 if [ "$free_mb" -lt "$MIN_FREE_MB" ]; then
-    echo "taskcrane-reap: ${free_mb} MB free, removing every unused image and the build cache" >&2
+    echo "taskcrane-reap: ${free_mb} MB free, removing every unused image, the build cache and the unused dependency caches" >&2
     docker image prune -af --filter "label!=taskcrane-session" >/dev/null || true
     docker builder prune -af >/dev/null || true
+    empty_caches
 fi
 
 # The prunes can remove the images install.sh pulled (an image's age is its
