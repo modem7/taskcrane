@@ -577,9 +577,18 @@ check deny build -t mine -ttheirs .
 built=sha256:$(printf 'b%.0s' {1..64})
 : >"$tmp/calls"
 runs "docker $id 30" build -t one --no-cache --tag=two:v1 -tthree -- .
-called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid --no-cache --build-arg BUILDKIT_SYNTAX=$frontend --policy disabled=true -- ."
+called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid --no-cache --build-arg BUILDKIT_SYNTAX=$frontend --build-arg BUILDKIT_CACHE_MOUNT_NS=$id --policy disabled=true -- ."
 for name in one two:v1 three; do called "tag -- $built $name"; done
 [ ! -e "$tmp/work/$id.iid" ] || fail "a build left its image ID file"
+# Cache mounts are the session's own: docker uses the last value of an arg.
+for own in --build-arg=BUILDKIT_CACHE_MOUNT_NS=shared '--build-arg BUILDKIT_CACHE_MOUNT_NS=shared'; do
+    : >"$tmp/calls"
+    # The second one is two arguments.
+    # shellcheck disable=SC2086
+    runs "docker $id 30" build . $own
+    [[ $(grep '^build ' "$tmp/calls") =~ BUILDKIT_CACHE_MOUNT_NS=([^ ]*)' '[^=]*=true' -- .'$ && ${BASH_REMATCH[1]} == "$id" ]] ||
+        fail "the client chose the name of the cache mounts: $(grep '^build ' "$tmp/calls")"
+done
 # Docker gets paths without links to folders: another session can own a part of such
 # a path, and change it after the check. The Dockerfile keeps its own name.
 ln -s "../$other/back" "$tmp/work/$id/roundabout"
@@ -587,7 +596,7 @@ ln -s "../$id/other" "$tmp/work/$other/back"
 ln -s app.dockerfile "$tmp/work/$id/other/linked.dockerfile"
 : >"$tmp/calls"
 runs "docker $id 30" build -f roundabout/linked.dockerfile roundabout
-called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid -f ./other/linked.dockerfile --build-arg BUILDKIT_SYNTAX=$frontend --policy disabled=true -- ./other"
+called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid -f ./other/linked.dockerfile --build-arg BUILDKIT_SYNTAX=$frontend --build-arg BUILDKIT_CACHE_MOUNT_NS=$id --policy disabled=true -- ./other"
 rm "$tmp/work/$id/roundabout" "$tmp/work/$other/back"
 unlabelled() { # TEXT
     rm -f "$tmp/img/lost"

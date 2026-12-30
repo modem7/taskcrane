@@ -39,6 +39,7 @@
 #                      creates carries the session label so `end` removes it.
 #                      A build is tagged only after that label is found on it,
 #                      and only the Dockerfile frontend named below builds.
+#                      What a build leaves in a cache mount, only this session gets.
 #                      While the network filter is on, `run` may publish ports
 #                      only on loopback. `run` gets the limits of exec, and may
 #                      ask for less memory or CPU but not more. `ps` and
@@ -1208,8 +1209,10 @@ docker)
                 die "docker did not answer"
             [ -z "$running" ] || die "a container of this session is still running"
             check_build_args "${dargs[@]:1}"
-            # After the client's options: docker uses the last value of an arg.
-            dargs=(build "${build_args[@]}" "${FRONTEND[@]}" --policy disabled=true -- "$build_context") ;;
+            # After the client's options: docker uses the last value of an arg. The
+            # frontend puts the second one before the id of every cache mount.
+            dargs=(build "${build_args[@]}" "${FRONTEND[@]}" --build-arg "BUILDKIT_CACHE_MOUNT_NS=$id"
+                --policy disabled=true -- "$build_context") ;;
         logs) check_logs_args "${dargs[@]:1}" ;;
     esac
     cd "$ROOT/$id"
