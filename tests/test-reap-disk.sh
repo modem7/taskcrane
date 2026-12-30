@@ -183,6 +183,12 @@ fill "$big" 200
 reap 10240
 has "$small"
 has "$big"
+step="a dependency cache of many small files"
+(cd "$tmp/cache/$big" && seq 200 | xargs touch)
+reap 50000
+has "$small"
+empty "$big"
+fill "$big" 200
 step="low disk, one dependency cache in use"
 exec {held}>>"$tmp/cache/$big.lock"
 flock -s "$held"

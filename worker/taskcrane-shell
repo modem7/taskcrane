@@ -96,6 +96,9 @@ MAX_MEMORY_GB=4
 CACHE_ROOT="$HOME/cache"
 CACHE_MAX_FILE=/etc/taskcrane/cache-max
 KB_PER_GB=1048576
+# What `exec` may spend on a cache after the job. The client gives up 30 s after the
+# job's limit, and the job's result would be lost. The reaper has no such limit.
+CACHE_SECONDS=15
 # The frontend that every build uses: BuildKit then ignores the Dockerfile's
 # "# syntax=" line, in all its forms. Another one is a program of the Dockerfile's
 # choice, which need not add our label. The digest is that of the multi-arch index;
@@ -148,12 +151,28 @@ remove_session_images() {
 
 die() { echo "taskcrane-shell: $*" >&2; exit 2; }
 
+# Runs a command, until $deadline if that is set (a value of $SECONDS). It does not get
+# the lock of a cache: nothing that is left of it can keep a job waiting. timeout has
+# a process group of its own; with KILL, that of Ubuntu 26.04 (uutils) stops only the
+# command, not what the command started, so the group is killed here.
+bounded() ( # COMMAND ARGS...
+    [ -z "${cache_fd:-}" ] || exec {cache_fd}>&-
+    [ -n "${deadline:-}" ] || exec "$@"
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || exit 1
+    timeout -s KILL "$left" "$@" </dev/null &
+    rc=0
+    wait "$!" || rc=$?
+    [ "$rc" -eq 0 ] || kill -KILL -- "-$!" 2>/dev/null || true
+    exit "$rc"
+)
+
 # A job can leave folders without write permission, and files of another user of
 # its container (another uid of ours), which only root in the user namespace can
 # remove. rootlesskit starts a command as that root.
 remove_tree() { # DIR
-    chmod -R u+w -- "$1" 2>/dev/null || true
-    rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
+    bounded chmod -R u+w -- "$1" 2>/dev/null || true
+    bounded rm -rf -- "$1" 2>/dev/null || bounded "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
 }
 
 # The largest size of a project's cache in GB: a whole number that install.sh wrote.
@@ -182,13 +201,19 @@ find_cache() { # KEY
     fi
 }
 
-# Prints the size of a cache in KB. Links are not followed. As in remove_tree, only
-# root in the user namespace can read every folder that a job leaves.
+# Prints the size of a cache in KB, each file and folder as at least 4 KB, so that
+# many small ones count too. Links are not followed; hard links count once. As in
+# remove_tree, only root in the user namespace can read every folder a job leaves.
 cache_kb() { # DIR
-    local size
-    size=$(du -skP -- "$1" 2>/dev/null) ||
-        size=$("$HOME/bin/rootlesskit" du -skP -- "$1" 2>/dev/null </dev/null) || return 1
-    [[ $size =~ ^[0-9]+ ]] && echo "${BASH_REMATCH[0]}"
+    local kit size
+    for kit in '' "$HOME/bin/rootlesskit"; do
+        size=$(bounded ${kit:+"$kit"} find "$1" -printf '%i %n %y %k\n' 2>/dev/null </dev/null |
+            awk '$2 > 1 && $3 != "d" && seen[$1]++ { next }
+                { kb += $4 < 4 ? 4 : $4 } END { printf "%.0f\n", kb }') || continue
+        echo "$size"
+        return 0
+    done
+    return 1
 }
 
 # Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
@@ -200,20 +225,26 @@ empty_cache() ( # KEY [GB]
     find_cache "$1" || exit 2
     [ -d "$cache" ] || [ -d "$cache.old" ] || exit 0
     { : >>"$cache.lock"; } || exit 2
-    exec {fd}<>"$cache.lock"
-    flock -n -x "$fd" || exit 1
+    exec {cache_fd}<>"$cache.lock"
+    flock -n -x "$cache_fd" || exit 1
     if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
         echo "taskcrane-shell: cannot remove $cache.old" >&2
         exit 2
     fi
-    [ -d "$cache" ] || exit 0
-    if [ -n "${2:-}" ]; then
+    if [ -d "$cache" ] && [ -n "${2:-}" ]; then
+        # This can take long, so first without the lock: a new job need not wait and
+        # a clear is not refused. What counts is the size under the lock.
+        flock -u "$cache_fd"
+        ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+        flock -n -x "$cache_fd" || exit 1
+        [ -d "$cache" ] || exit 0
         if ! kb=$(cache_kb "$cache"); then
             echo "taskcrane-shell: cannot measure the dependency cache $1" >&2
             exit 2
         fi
         [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
     fi
+    [ -d "$cache" ] || exit 0
     if ! mv -T -- "$cache" "$cache.old" || ! remove_tree "$cache.old"; then
         echo "taskcrane-shell: cannot remove the dependency cache $1" >&2
         exit 2
@@ -257,13 +288,16 @@ use_cache() { # KEY SECONDS
 
 # After a job: gives the lock back and empties the cache if it is over the limit.
 # Not while docker still has the job's container, or does not say that it is gone.
+# What does not fit in CACHE_SECONDS is left to the reaper.
 trim_cache() { # KEY CONTAINER
-    local left
-    brief_docker rm -f "$2" >/dev/null 2>&1 || true
-    left=$(brief_docker ps -aq --filter "name=$2" 2>/dev/null) || return 0
+    local left deadline=$((SECONDS + CACHE_SECONDS))
+    bounded docker rm -f "$2" >/dev/null 2>&1 || true
+    left=$(bounded docker ps -aq --filter "name=$2" 2>/dev/null) || return 0
     [ -z "$left" ] || return 0
     exec {cache_fd}>&-
     empty_cache "$1" "$(cache_max)" || true
+    [ "$SECONDS" -lt "$deadline" ] ||
+        echo "taskcrane-shell: no time left for the dependency cache, the hourly clean-up goes on with it" >&2
 }
 
 # Takes the session's lock: -x (alone) for docker build and run, -s (shared) for

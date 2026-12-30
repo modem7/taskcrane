@@ -49,7 +49,7 @@ remove_tree() { # DIR
     rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
 }
 
-# From here to cache_keys as in taskcrane-shell.
+# From here to cache_keys as in taskcrane-shell, but with no time limit.
 # The largest size of a project's cache in GB: a whole number that install.sh wrote.
 cache_max() {
     local max=
@@ -76,13 +76,19 @@ find_cache() { # KEY
     fi
 }
 
-# Prints the size of a cache in KB. Links are not followed. As in remove_tree, only
-# root in the user namespace can read every folder that a job leaves.
+# Prints the size of a cache in KB, each file and folder as at least 4 KB, so that
+# many small ones count too. Links are not followed; hard links count once. As in
+# remove_tree, only root in the user namespace can read every folder a job leaves.
 cache_kb() { # DIR
-    local size
-    size=$(du -skP -- "$1" 2>/dev/null) ||
-        size=$("$HOME/bin/rootlesskit" du -skP -- "$1" 2>/dev/null </dev/null) || return 1
-    [[ $size =~ ^[0-9]+ ]] && echo "${BASH_REMATCH[0]}"
+    local kit size
+    for kit in '' "$HOME/bin/rootlesskit"; do
+        size=$(${kit:+"$kit"} find "$1" -printf '%i %n %y %k\n' 2>/dev/null </dev/null |
+            awk '$2 > 1 && $3 != "d" && seen[$1]++ { next }
+                { kb += $4 < 4 ? 4 : $4 } END { printf "%.0f\n", kb }') || continue
+        echo "$size"
+        return 0
+    done
+    return 1
 }
 
 # Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
@@ -94,20 +100,26 @@ empty_cache() ( # KEY [GB]
     find_cache "$1" || exit 2
     [ -d "$cache" ] || [ -d "$cache.old" ] || exit 0
     { : >>"$cache.lock"; } || exit 2
-    exec {fd}<>"$cache.lock"
-    flock -n -x "$fd" || exit 1
+    exec {cache_fd}<>"$cache.lock"
+    flock -n -x "$cache_fd" || exit 1
     if [ -d "$cache.old" ] && ! remove_tree "$cache.old"; then
         echo "taskcrane-reap: cannot remove $cache.old" >&2
         exit 2
     fi
-    [ -d "$cache" ] || exit 0
-    if [ -n "${2:-}" ]; then
+    if [ -d "$cache" ] && [ -n "${2:-}" ]; then
+        # This can take long, so first without the lock: a new job need not wait and
+        # a clear is not refused. What counts is the size under the lock.
+        flock -u "$cache_fd"
+        ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
+        flock -n -x "$cache_fd" || exit 1
+        [ -d "$cache" ] || exit 0
         if ! kb=$(cache_kb "$cache"); then
             echo "taskcrane-reap: cannot measure the dependency cache $1" >&2
             exit 2
         fi
         [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
     fi
+    [ -d "$cache" ] || exit 0
     if ! mv -T -- "$cache" "$cache.old" || ! remove_tree "$cache.old"; then
         echo "taskcrane-reap: cannot remove the dependency cache $1" >&2
         exit 2

@@ -19,6 +19,7 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^RELEASE_FILE=.*#RELEASE_FILE=$tmp/installed-release#"
     -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#"
     -e "s#^KB_PER_GB=.*#KB_PER_GB=100#"
+    -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
     -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#")
@@ -1199,7 +1200,7 @@ empty "$key"
 cat >"$tmp/bin/rootlesskit" <<'STUB'
 #!/bin/bash
 [ -z "${KIT_FAILS:-}" ] || exit 1
-chmod -R u+rwX -- "${*: -1}"
+for a; do [ ! -d "$a" ] || chmod -R u+rwX -- "$a"; done
 exec "$@"
 STUB
 for dirs in pip . 'pip .'; do
@@ -1283,6 +1284,101 @@ run_verb "exec $sid img 1"
 [[ $rc -eq 124 && $out != *RAN* ]] || fail "no end to the wait for a cache (rc $rc): $out"
 said 'waited 1s for the dependency cache'
 exec {held}>&-
+
+# Many small files count, though they use next to no blocks: 200 are over 500 KB.
+many() { # KEY COUNT
+    mkdir -p "$caches/$1/small"
+    (cd "$caches/$1/small" && seq "$2" | xargs touch)
+}
+run_verb "cache-clear $key"
+many "$key" 100
+runs "exec $sid img"
+[ -e "$caches/$key/small/1" ] || fail "100 small files were too many"
+many "$key" 200
+runs "exec $sid img"
+empty "$key"
+said 'was emptied'
+# One file under many names is one file.
+run_verb "cache-clear $key"
+many "$key" 1
+for i in {2..200}; do ln "$caches/$key/small/1" "$caches/$key/small/$i"; done
+runs "exec $sid img"
+[ -e "$caches/$key/small/1" ] || fail "hard links were counted as files"
+run_verb "cache-clear $key"
+
+# Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME. Emptying never ends
+# with SLOW_RM, and starts a child that would outlive it.
+cat >"$tmp/bin/find" <<'STUB'
+#!/bin/bash
+if [ -n "${SLOW_FIND:-}" ]; then
+    : >"$HOME/measures.$SLOW_FIND"
+    for _ in {1..200}; do [ -e "$HOME/go.$SLOW_FIND" ] || sleep 0.1; done
+fi
+exec /usr/bin/find "$@"
+STUB
+cat >"$tmp/bin/rm" <<'STUB'
+#!/bin/bash
+if [[ -n ${SLOW_RM:-} && $* == *"$SLOW_RM"* ]]; then
+    sleep 987 &
+    wait
+fi
+exec /bin/rm "$@"
+STUB
+chmod +x "$tmp/bin/find" "$tmp/bin/rm"
+sed 's/^CACHE_SECONDS=.*/CACHE_SECONDS=30/' "$shell" >"$tmp/shell5"
+# A job of the project starts at once meanwhile, and keeps its files.
+fill "$key" 600
+SLOW_FIND=m1 shell=$tmp/shell5 start j1 "exec $sid img 30"
+: >"$tmp/release.j1"
+appears "$tmp/measures.m1"
+start j2 "exec $sid2 img 30"
+appears "$tmp/started.j2"
+: >"$tmp/go.m1"
+finish j1
+[[ $rc -eq 0 && $out != *emptied* && $out != *cannot* ]] || fail "j1 (rc $rc): $out"
+has "$key"
+finish j2
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "a job did not start during a measurement (rc $rc): $out"
+# So does a clear.
+fill "$key" 600
+SLOW_FIND=m2 shell=$tmp/shell5 start j3 "exec $sid img 30"
+: >"$tmp/release.j3"
+appears "$tmp/measures.m2"
+run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "a clear was refused during a measurement (rc $rc): $out"
+empty "$key"
+: >"$tmp/go.m2"
+finish j3
+[[ $rc -eq 0 && $out != *cannot* ]] || fail "j3 (rc $rc): $out"
+
+# Neither may outlast the job by much, change its exit code or keep the lock.
+in_time() { # WHAT
+    [ "$rc" -eq 7 ] || fail "$1: the exit code changed (rc $rc): $out"
+    [ $((SECONDS - begun)) -lt 7 ] || fail "$1: took $((SECONDS - begun)) s"
+    said 'no time left for the dependency cache'
+    flock -n -x "$caches/$key.lock" true || fail "$1: the lock is still held"
+}
+fill "$key" 600
+begun=$SECONDS
+SLOW_FIND=never JOB_FAILS=7 run_verb "exec $sid img 30"
+in_time "slow measuring"
+has "$key"
+begun=$SECONDS
+SLOW_RM=$key.old JOB_FAILS=7 run_verb "exec $sid img 30"
+in_time "slow emptying"
+if grep -lsxz 987 /proc/[0-9]*/cmdline; then fail "a child of the removal is still there"; fi
+[[ ! -e $caches/$key && -d $caches/$key.old ]] || fail "slow emptying did not leave just $key.old"
+# Docker that hangs after the job counts too. Then nothing is emptied.
+fill "$key" 600
+begun=$SECONDS
+HANG='ps -aq' JOB_FAILS=7 run_verb "exec $sid img 30"
+[[ $rc -eq 7 && $((SECONDS - begun)) -lt 7 ]] || fail "a hanging docker (rc $rc, $((SECONDS - begun)) s): $out"
+has "$key"
+# The reaper finishes both.
+MIN_FREE_MB=0 reap
+empty "$key"
+unlink "$tmp/bin/find"
+unlink "$tmp/bin/rm"
 
 # A link or a file where a folder should be is refused, never followed.
 run_verb "cache-clear all"
