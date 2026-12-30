@@ -45,6 +45,10 @@
 #                      ask for less memory or CPU but not more. `ps` and
 #                      `images` list only what carries this session's label,
 #                      and `logs` takes only such a container.
+#                      The names that a session gives with -t are its own: docker
+#                      has them under tc.invalid/ID/, which `images` shows. put,
+#                      exec, run, `images` and a build's FROM and --from find them
+#                      by the name that was given, before any other image
 #                      With the owner's limits for builds, all builds of the
 #                      machine share one cap, and stderr says so of a failed
 #                      build when memory ran out under it.
@@ -392,7 +396,7 @@ with_names_lock() { # FUNCTION ARGS...
     return "$rc"
 }
 
-# With the names lock: a session may take over an ended one's name.
+# With the names lock: this is for names from before sessions had their own.
 untag_ended() { # IMAGE
     image_session "$1" || return 0
     [[ -n $owner && ! -d $ROOT/$owner ]] || return 0
@@ -425,6 +429,42 @@ refresh_image() { # IMAGE SECONDS
     [[ -z $owner || ! -d $ROOT/$owner ]] || return 0
     timeout -s KILL "$2" docker pull --quiet "$1" </dev/null >/dev/null ||
         echo "taskcrane-shell: could not pull $1, using the cached copy if there is one, unless an ended session built it" >&2
+}
+
+# True when docker takes the first part of an image name for a registry.
+is_registry() { [[ $1 == *[.:]* || $1 == localhost || $1 != "${1,,}" ]]; }
+
+# Sets $repo to an image name as docker shows it, without the default registry and the
+# tag, and $tag to its tag. Sets $private to the name under which docker has such an image
+# of this session; ".invalid" is never a registry. Docker takes no port and no capitals
+# inside a path, and at most 255 characters after the registry: such a name goes by its
+# hash.
+name_image() { # IMAGE
+    local part='[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*'
+    repo=${1%%@*} tag=latest
+    if [[ ${repo##*/} == *:* ]]; then tag=${repo##*:} repo=${repo%:*}; fi
+    if [[ $repo == docker.io/* || $repo == index.docker.io/* ]]; then
+        repo=${repo#*docker.io/}
+        # Not a.b/c: that would be another registry's.
+        if [[ $repo == */* ]] && is_registry "${repo%%/*}"; then repo=docker.io/$repo; fi
+    fi
+    [[ $repo == library/*/* ]] || repo=${repo#library/}
+    private=tc.invalid/$id/n/$repo
+    if [[ ! $repo =~ ^$part(/$part)*$ || ${#private} -gt 266 ]]; then
+        private=tc.invalid/$id/h/$(printf %s "$repo" | sha256sum | cut -c1-32)
+    fi
+    if [[ $1 == *@* ]]; then private+=@${1#*@}; else private+=:$tag; fi
+}
+
+check_private() { [[ $1 != tc.invalid/* ]] || die "image $1 is not allowed: use the name that the session gave"; }
+
+# Sets $found to the session's own image of a name, if there is one, and otherwise to the
+# name as it is.
+find_image() { # IMAGE
+    check_private "$1"
+    name_image "$1"
+    found=$1
+    if image_session "$private"; then found=$private; fi
 }
 
 # Sets $image_id to the ID of the image to run, and pulls the image first as
@@ -725,18 +765,21 @@ image_repo() {
     printf '%s\n' "$r"
 }
 
-# A build may not take a job image's name, nor the name of an image that no session
-# or another live one built: other sessions run jobs in those.
+# A build may not take a job image's name, nor the name of an image that no session built,
+# unless the session gave that name before. Sets what name_image does.
 check_tag() {
     local img
+    check_private "$1"
+    name_image "$1"
     if [ -r "$IMAGE_LIST" ]; then
         while read -r img; do
             [ -n "$img" ] || continue
             [ "$(image_repo "$1")" != "$(image_repo "$img")" ] || die "docker tag $1 is not allowed"
         done <"$IMAGE_LIST"
     fi
+    ! image_session "$private" || return 0
     image_session "$1" || return 0
-    [[ $owner == "$id" || (-n $owner && ! -d $ROOT/$owner) ]] || die "docker tag $1 is not allowed: this session did not build that image"
+    [ -n "$owner" ] || die "docker tag $1 is not allowed: this session did not build that image"
 }
 
 # `docker logs`: listed options, and one container, which must be the session's.
@@ -776,6 +819,27 @@ check_logs_args() {
     [ "$label" = "$id" ] || die "this session has no container ${containers[0]}"
     # ${dargs[0]} is "logs" itself, so the positions match.
     dargs[at]=$cid
+}
+
+# `docker images`: a name or a pattern for names, also in a filter, is changed to the
+# session's own names when it finds one of those.
+map_images_args() {
+    local i before='' lead name
+    for i in "${!dargs[@]}"; do
+        lead='' name=${dargs[i]}
+        if [[ $name =~ ^((--filter=|-[aq]*f=?)?(reference|before|since)=)(.+)$ ]]; then
+            lead=${BASH_REMATCH[1]} name=${BASH_REMATCH[4]}
+        elif [[ $i -eq 0 || $name == -* || $before =~ ^(--filter|--format|-[aq]*f)$ ]]; then
+            before=$name
+            continue
+        fi
+        before=${dargs[i]}
+        name_image "$name"
+        [[ $name != *[*?[]* ]] || private=tc.invalid/$id/n/$repo:$tag
+        [[ ${name##*/} == *[:@]* ]] || private=${private%:latest}
+        [ -z "$(brief_docker images -q --filter "label=taskcrane-session=$id" --filter "reference=$private")" ] ||
+            dargs[i]=$lead$private
+    done
 }
 
 # Sets $resolved to a path with its links followed. A newline in it is refused:
@@ -834,10 +898,11 @@ check_beside() { # CONTEXT DOCKERFILE
 
 # `docker build`: listed options only, and exactly one context, which like the
 # Dockerfile must be inside the sent project (no URL, no stdin).
-# Sets $build_tags, for tag_build, $build_context, and $build_args: the options left.
+# Sets $build_tags, for tag_build, $build_context, and $build_args: the options left. For
+# set_contexts: $build_pull, and $list_args, the options that count for a list of stages.
 check_build_args() {
     local a name val f words context='' file='' contexts=0 options=1
-    build_tags=() build_args=() build_context=
+    build_tags=() build_args=() build_context='' build_pull='' list_args=()
     while [ $# -gt 0 ]; do
         a=$1
         shift
@@ -849,6 +914,7 @@ check_build_args() {
                     options=0
                     continue ;;
                 --quiet|--no-cache|--pull|--load|-q)
+                    [ "$a" != --pull ] || build_pull=1
                     build_args+=("$a")
                     continue ;;
                 --tag|--file|--build-arg|--target|--progress|--platform|--label|--network|-[tf])
@@ -875,15 +941,18 @@ check_build_args() {
                 continue ;;
             --tag|-t)
                 check_tag "$val"
-                # Docker would say so only after the build.
-                [[ $(brief_docker image inspect "$val" 2>&1 >/dev/null) != *'invalid reference format'* ]] ||
+                # Docker would say so only after the build, and of a digest or an ID as
+                # the name not at all, as it gets the private name.
+                [[ $val != *@* && $repo != sha256 && ! $val =~ ^[0-9a-f]{64}$ &&
+                    $(brief_docker image inspect "$val" 2>&1 >/dev/null) != *'invalid reference format'* ]] ||
                     die "docker tag $val is not valid"
                 build_tags+=("$val")
                 continue ;;
             --build-arg)
                 # Without "=" too: docker then takes the value from the environment.
                 [[ ${val%%=*} != BUILDKIT_SYNTAX ]] ||
-                    die "docker build arg BUILDKIT_SYNTAX is not allowed: builds use $FRONTEND_IMAGE" ;;
+                    die "docker build arg BUILDKIT_SYNTAX is not allowed: builds use $FRONTEND_IMAGE"
+                list_args+=("${words[@]}") ;;
             --file|-f)
                 file=$val
                 # A URL to docker, whatever folders of that name there are.
@@ -909,6 +978,7 @@ check_build_args() {
         real_dir "$f" || die "docker build path $file is not allowed"
         file=$rel/${file##*/}
         build_args+=(-f "$file")
+        list_args=(-f "$file" "${list_args[@]}")
     else
         # The Dockerfile docker picks by itself must not be a link out either.
         for f in Dockerfile dockerfile; do
@@ -920,17 +990,60 @@ check_build_args() {
     check_beside "$build_context" "${file:-$build_context/Dockerfile}"
 }
 
-# With the names lock: another session can have taken the name during the build.
-give_name() { # ID TAG
-    check_tag "$2"
-    brief_docker tag -- "$1" "$2" || die "could not tag the built image as $2"
+# Sets $contexts to the options that make a build find the session's own images by the
+# names it gave them. Such an option also replaces a stage of that name, so the names of
+# the Dockerfile's stages are left out; without a list of those there is no build. With
+# --pull the client asks for the registry's images.
+set_contexts() { # LIMIT CALLED
+    local names name ref list stages start left rc=0
+    contexts=()
+    [ -z "$build_pull" ] || return 0
+    names=$(brief_docker images --filter "label=taskcrane-session=$id" --format '{{.Repository}}:{{.Tag}}') ||
+        die "docker did not answer"
+    names=$(grep -F "tc.invalid/$id/" <<<"$names" | sort -u) || return 0
+    start=$SECONDS
+    left=$(seconds_left "$1" "$2")
+    # Docker's messages go to the file that is later for the image's ID.
+    list=$(timeout -s KILL "$left" docker build "${list_args[@]}" "${fixed_args[@]}" \
+        --call=targets,format=json -- "$build_context" 2>"$ROOT/$id.iid") || rc=$?
+    if timed_out "$rc" "$start" "$left"; then
+        echo "taskcrane-shell: docker exceeded ${1}s and was killed" >&2
+        exit 124
+    fi
+    if [[ $rc -ne 0 || $list != *'"targets"'* ]]; then
+        cat "$ROOT/$id.iid" >&2
+        [ "$rc" -eq 0 ] || exit "$rc"
+        die "docker gave no list of the stages in the Dockerfile"
+    fi
+    rm -f -- "${ROOT:?}/${id:?}.iid"
+    # Quotes inside a string of the JSON have a backslash, so this finds only keys.
+    stages=$(grep -oE '"name": *"[^"]*"' <<<"$list" | cut -d'"' -f4) || true
+    while read -r ref; do
+        name=${ref#tc.invalid/"$id"/n/}
+        if [ "$name" = "$ref" ]; then
+            name=$(awk -v ref="$ref" '$1 == ref { print $2; exit }' "$ROOT/$id.names") || die "cannot read the names that this session gave"
+        fi
+        repo=${name%:*}
+        if grep -qixF -- "$repo" <<<"$stages"; then continue; fi
+        # The frontend does not take capitals, or "_" in a registry: the build would fail.
+        if [[ $repo != "${repo,,}" || ($repo == */* && ${repo%%/*} == *_* && ${repo%%/*} == *.*) ]]; then continue; fi
+        contexts+=(--build-context "$name=docker-image://$ref")
+        [[ $name != *:latest ]] || contexts+=(--build-context "$repo=docker-image://$ref")
+    done <<<"$names"
 }
 
-# Names what a build made. Until then no other session can know it by a name, so
-# whatever built it, an image without our label never gets one. Docker gives its ID
-# in a file outside the workdir, which no job can change.
+# check_tag again: a pull during the build can have brought an image of that name. A hash
+# does not tell the name, so that is noted beside the workdir for set_contexts.
+give_name() { # ID TAG
+    check_tag "$2"
+    [[ $private != */h/* ]] || echo "$private $repo:$tag" >>"$ROOT/$id.names" || die "could not note the name $2"
+    brief_docker tag -- "$1" "$private" || die "could not tag the built image as $2"
+}
+
+# Names what a build made. Whatever built it, an image without our label never gets a
+# name. Docker gives its ID in a file outside the workdir, which no job can change.
 tag_build() {
-    local image tag rc=0
+    local image name rc=0
     image=$(cat "$ROOT/$id.iid" 2>/dev/null) || true
     [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "docker gave no image ID for the build"
     if ! image_session "$image" || [ "$owner" != "$id" ]; then
@@ -945,9 +1058,9 @@ tag_build() {
         [ -d "$ROOT/$id" ] || die "no such session"
         die "the built image does not carry this session's label, so it is not kept"
     fi
-    for tag in "${build_tags[@]}"; do
+    for name in "${build_tags[@]}"; do
         # In a subshell, so that a refusal does not skip what follows the loop.
-        (with_names_lock give_name "$image" "$tag") || { rc=$?; break; }
+        (give_name "$image" "$name") || { rc=$?; break; }
     done
     # `end` does not wait for a build. If it came before this look, it may have
     # missed the image or its names; if it comes after, it finds them. The label
@@ -1099,8 +1212,9 @@ put)
     [ "$secs" -le "$max_seconds" ] || secs=$max_seconds
     take_lock -s "$PUT_WAIT_SECONDS"
     require_egress
-    refresh_image "$image" "$PULL_SECONDS"
-    resolve_image "$image" missing "$secs"
+    find_image "$image"
+    refresh_image "$found" "$PULL_SECONDS"
+    resolve_image "$found" missing "$secs"
     # Again: `end` can come during the pull, and docker makes a missing folder.
     workdir
     container_name
@@ -1129,14 +1243,15 @@ exec)
     called=$SECONDS
     take_lock -s "$secs"
     require_egress
+    find_image "$image"
     # The pull counts against the job's limit too, and takes at most half of what
     # is left of it.
     pull_secs=$((($(seconds_left "$secs" "$called") + 1) / 2))
     [ "$pull_secs" -le "$PULL_SECONDS" ] || pull_secs=$PULL_SECONDS
-    refresh_image "$image" "$pull_secs"
+    refresh_image "$found" "$pull_secs"
     # Again: the rules can go while the image is pulled.
     require_egress
-    resolve_image "$image" missing "$(seconds_left "$secs" "$called")"
+    resolve_image "$found" missing "$(seconds_left "$secs" "$called")"
     key='' cache_opts=()
     if [ -e "$ROOT/$id.cache" ]; then
         key=$(cat "$ROOT/$id.cache")
@@ -1211,8 +1326,8 @@ docker)
             check_build_args "${dargs[@]:1}"
             # After the client's options: docker uses the last value of an arg. The
             # frontend puts the second one before the id of every cache mount.
-            dargs=(build "${build_args[@]}" "${FRONTEND[@]}" --build-arg "BUILDKIT_CACHE_MOUNT_NS=$id"
-                --policy disabled=true -- "$build_context") ;;
+            fixed_args=("${FRONTEND[@]}" --build-arg "BUILDKIT_CACHE_MOUNT_NS=$id" --policy disabled=true) ;;
+        images) map_images_args ;;
         logs) check_logs_args "${dargs[@]:1}" ;;
     esac
     cd "$ROOT/$id"
@@ -1235,7 +1350,10 @@ docker)
     if [[ $sub == run && -n $run_image ]]; then
         # What a call that was killed left would still have its --name.
         remove_containers
-        resolve_image "$run_image" "$run_pull" "$(seconds_left "$secs" "$called")" "$run_platform" "$run_quiet"
+        find_image "$run_image"
+        # Who asks for a pull asks for the registry's image.
+        [ "$run_pull" != always ] || found=$run_image
+        resolve_image "$found" "$run_pull" "$(seconds_left "$secs" "$called")" "$run_platform" "$run_quiet"
         if [ "$run_network" = session ]; then
             session_network "$secs" "$called"
             extra+=(--network "tc-$id")
@@ -1248,6 +1366,8 @@ docker)
     kills=
     if [ "$sub" = build ]; then
         cap_builds
+        set_contexts "$secs" "$called"
+        dargs=(build "${build_args[@]}" "${contexts[@]}" "${fixed_args[@]}" -- "$build_context")
         kills=$(build_kills)
     fi
     rc=0
@@ -1291,7 +1411,7 @@ end)
     done
     # The lock again: a call that came in meanwhile makes a new one.
     rm -f -- "${ROOT:?}/${id:?}.lock" "${ROOT:?}/${id:?}.used" "${ROOT:?}/${id:?}.iid" \
-        "${ROOT:?}/${id:?}.cid" "${ROOT:?}/${id:?}.cache"
+        "${ROOT:?}/${id:?}.cid" "${ROOT:?}/${id:?}.cache" "${ROOT:?}/${id:?}.names"
     ;;
 cache-clear)
     key=${args[1]:-}

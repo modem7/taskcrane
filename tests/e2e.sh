@@ -442,7 +442,7 @@ grep -F 'publish on 127.0.0.1 only' "$tmp/err" >/dev/null || die "docker run -p 
 
 # --- Docker sessions ----------------------------------------------------------
 
-# One session's image is refused in another, and outlives that other's end. The
+# One session's image is not there for another, and outlives that other's end. The
 # second session's first docker run comes before the build, so to its "end" the
 # image is a new one.
 mkdir "$tmp/app"
@@ -452,18 +452,59 @@ b=$(client begin)
 client docker --id "$b" -- run ubuntu:24.04 true
 client put "$a" --src "$tmp/app"
 client docker --id "$a" -- build -t tc-e2e-app .
-other_refused() { # CLIENT-ARGS...
+# 125 as for any image that is not on this machine and not in a registry.
+other_lacks() { # CLIENT-ARGS...
     local rc=0
-    client "$@" 2>"$tmp/err" || rc=$?
-    cat "$tmp/err" >&2
-    [ "$rc" -eq 2 ] || die "$*: want exit 2, got $rc"
-    grep -F 'belongs to another session' "$tmp/err" >/dev/null || die "$*: no message"
+    client "$@" || rc=$?
+    [ "$rc" -eq 125 ] || die "$*: want exit 125, got $rc"
 }
-other_refused docker --id "$b" -- run tc-e2e-app true
-other_refused --image tc-e2e-app exec "$b" -- true
+other_lacks docker --id "$b" -- run tc-e2e-app true
+other_lacks --image tc-e2e-app exec "$b" -- true
 client end "$b"
 [ "$(client docker --id "$a" -- run tc-e2e-app cat /built)" = built ] ||
     die "the image is gone after another session's end"
+
+# Two sessions give the same names, and a build finds only its own session's images. One
+# of the names is not as docker takes it inside a path. A stage with the name of an image
+# is still the stage.
+b=$(client begin)
+mkdir "$tmp/own"
+own_build() { # SESSION DOCKERFILE-TEXT BUILD-ARGS...: sets rc, output in $tmp/err
+    printf '%b' "$2" >"$tmp/own/Dockerfile"
+    client put "$1" --src "$tmp/own"
+    rc=0
+    client docker --id "$1" -- build --progress plain "${@:3}" . >"$tmp/err" 2>&1 || rc=$?
+    cat "$tmp/err" >&2
+}
+names=(tc-e2e-own tc-e2e-own:1.0 localhost:5000/tc-e2e-own:1)
+for session in "$a" "$b"; do
+    own_build "$session" "FROM ubuntu:24.04\nRUN echo $session >/own\n" -t "${names[0]}" -t "${names[1]}" -t "${names[2]}"
+    [ "$rc" -eq 0 ] || die "a build with names of its own failed ($rc)"
+done
+for session in "$a" "$b"; do
+    for name in "${names[@]}" docker.io/library/tc-e2e-own:latest; do
+        [ "$(client docker --id "$session" -- run "$name" cat /own)" = "$session" ] || die "run $name: not the session's own"
+        [ "$(client --image "$name" exec "$session" -- cat /own)" = "$session" ] || die "exec $name: not the session's own"
+        own_build "$session" "FROM $name\nRUN grep -x $session /own\nCOPY --from=$name /own /copied\n" --no-cache
+        [ "$rc" -eq 0 ] || die "a build FROM $name: not the session's own ($rc)"
+    done
+done
+client --image tc-e2e-own put "$a" --src "$tmp/own" || die "put with a session's own image failed"
+own_build "$a" 'FROM ubuntu:24.04 AS TC-e2e-own\nRUN echo stage >/own\nFROM tc-e2e-own\nRUN grep -x stage /own\n' --no-cache
+[ "$rc" -eq 0 ] || die "an image took the place of a stage of the same name"
+for line in 'FROM tc-e2e-app' 'FROM scratch\nCOPY --from=tc-e2e-app /built /'; do
+    own_build "$b" "$line\n"
+    [ "$rc" -ne 0 ] || die "$line: a build got another session's image"
+    grep -E 'tc-e2e-app.*(not exist|not found|denied)' "$tmp/err" >/dev/null || die "$line: failed, but not for want of the image"
+    own_build "$a" "$line\n"
+    [ "$rc" -eq 0 ] || die "$line: a build did not find its session's image ($rc)"
+done
+[ "$(client docker --id "$a" -- images -q tc-e2e-own:1.0 | wc -l)" -eq 1 ] || die "docker images does not find a session's own name"
+[ -z "$(client docker --id "$b" -- images -q tc-e2e-app)" ] || die "docker images shows another session's image"
+client end "$b"
+left=$(worker_docker images --format '{{.Repository}}:{{.Tag}}' | grep -F "tc.invalid/$b/") || true
+[ -z "$left" ] || die "names left after end: $left"
+[ "$(client docker --id "$a" -- run localhost:5000/tc-e2e-own:1 cat /own)" = "$a" ] || die "the names went with another session's"
 
 # The limits of docker run, read inside the container. Capabilities stay at
 # Docker's default, so the effective set is not empty.
@@ -504,8 +545,10 @@ for v in $(env | sed -n 's/^\(BUILDKIT_FRONTEND_OPT_[0-9]*\)=label:taskcrane-ses
 done
 exec /bin/dockerfile-frontend
 EOF
-client put "$f" --src "$tmp/frontend"
-client docker --id "$f" -- build -t tc-e2e-frontend:1 .
+# BuildKit loads it by its public name, which no session can give.
+client put "$g" --src "$tmp/frontend"
+client docker --id "$g" -- build -t tc-e2e-frontend:1 .
+worker_docker tag "tc.invalid/$g/n/tc-e2e-frontend:1" tc-e2e-frontend:1
 # The worker's own shell without the flag, to show that each form below does start
 # an external frontend, so that the checks for one can fail.
 unflagged=$(mktemp)
@@ -530,7 +573,7 @@ frontend_build() { # flagged|unflagged FIRST-LINE BUILD-ARGS...: sets rc, output
 # docker names each frontend that it loads.
 loaded() { sed -n 's#^.*resolve image config for docker-image://\([^ ]*\).*#\1#p' "$tmp/err" | sort -u; }
 external() { loaded | grep -vxF "docker.io/$pin" >/dev/null; }
-is_ours() { [ "$(worker_docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' tc-e2e-foreign)" = "$f" ]; }
+is_ours() { [ "$(worker_docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' "tc.invalid/$f/n/tc-e2e-foreign")" = "$f" ]; }
 syntax_ignored() { # FIRST-LINE
     frontend_build flagged "$1"
     [ "$(loaded)" = "docker.io/$pin" ] || die "$1: loaded another frontend than the pinned one: $(loaded)"
@@ -544,7 +587,7 @@ for first in '# syntax=tc-e2e-frontend:1' '#\0302\0240syntax=tc-e2e-frontend:1';
     # The backstop: what it makes does not get a name, or stay.
     [ "$rc" -eq 2 ] || die "a build that lost its label: want exit 2, got $rc"
     grep -F "does not carry this session's label" "$tmp/err" >/dev/null || die "a build that lost its label: no message"
-    if worker_docker image inspect tc-e2e-foreign >/dev/null 2>&1; then die "a build that lost its label has a name"; fi
+    if worker_docker image inspect "tc.invalid/$f/n/tc-e2e-foreign" >/dev/null 2>&1; then die "a build that lost its label has a name"; fi
     [ "$(worker_docker images -a -q --no-trunc | sort -u)" = "$images_before" ] ||
         die "a build that lost its label left an image"
 done
@@ -675,7 +718,7 @@ frontend_build flagged '' -t tc-e2e-second:v1
 [ "$rc" -eq 0 ] || die "a build with two tags failed ($rc)"
 for name in tc-e2e-foreign tc-e2e-second:v1; do
     [ "$(client docker --id "$f" -- run "$name" cat /built)" = foreign ] || die "$name does not run"
-    other_refused docker --id "$g" -- run "$name" true
+    other_lacks docker --id "$g" -- run "$name" true
 done
 # A run is by image ID; the pull options still work.
 client docker --id "$f" -- run --rm --pull always --platform linux/386 busybox:1.37 true ||
@@ -688,7 +731,7 @@ client docker --id "$f" -- run --pull never tc-e2e-absent true || rc=$?
 printf 'FROM scratch\nCOPY Dockerfile /\n' >"$tmp/app/Dockerfile"
 client put "$f" --src "$tmp/app"
 client docker --id "$f" -- build --platform linux/arm64 -t tc-e2e-arm . || die "a build for arm64 failed"
-worker_docker image inspect tc-e2e-arm >/dev/null || die "the arm64 build has no name"
+worker_docker image inspect "tc.invalid/$f/n/tc-e2e-arm" >/dev/null || die "the arm64 build has no name"
 # A name that docker cannot take is refused before the work is done.
 rc=0
 client docker --id "$f" -- build -t 'Not:A:Name' . 2>"$tmp/err" || rc=$?
@@ -696,9 +739,8 @@ cat "$tmp/err" >&2
 [ "$rc" -eq 2 ] || die "an invalid tag: want exit 2, got $rc"
 client end "$f"
 client end "$g"
-for name in "${pin%@*}" tc-e2e-frontend:1 tc-e2e-foreign tc-e2e-second:v1 tc-e2e-arm; do
-    if worker_docker image inspect "$name" >/dev/null 2>&1; then die "$name is left after end"; fi
-done
+left=$(worker_docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^(tc-e2e-|tc\.invalid/($f|$g)/)") || true
+[ -z "$left" ] || die "names left after end: $left"
 
 # A build without a tag: `docker images` hides its image without -a.
 u=$(client begin)

@@ -59,7 +59,9 @@ if [[ -n ${HOLD:-} && " ${HOLD_ON:-run build} " == *" $1 "* ]]; then
 fi
 case "$1 ${2:-}" in
     "image inspect")
-        [[ ${*: -1} != *[A-Z]* ]] || { echo "invalid reference format: must be lowercase" >&2; exit 1; }
+        # Only the host may have capitals.
+        name=${*: -1}
+        [[ ${name#*/} != *[A-Z]* ]] || { echo "invalid reference format: must be lowercase" >&2; exit 1; }
         [[ $* != *RepoTags* ]] || { echo "${BUILT_NAMES:-0 0}"; exit 0; }
         # The ID of image X is id-of-X.
         name=${*: -1}
@@ -116,6 +118,22 @@ case "$1" in
     images)
         # As docker: without -a an untagged image is not listed.
         hidden=
+        # The tagged ones of a session, or those of them that a name or pattern finds.
+        if [[ $* =~ ^images\ (-q\ )?--filter\ label=taskcrane-session=([0-9a-f]{16})\ --(format|filter\ reference=) ]]; then
+            cd "$HOME/img" || exit 1
+            want=${*: -1}
+            want=${want#reference=}
+            for f in $(find tc.invalid -type f 2>/dev/null); do
+                [ "$(cat "$f")" = "${BASH_REMATCH[2]}" ] || continue
+                # shellcheck disable=SC2053
+                if [ "${BASH_REMATCH[3]}" = format ]; then
+                    echo "$f"
+                elif [[ $f == $want || ${f%:*} == $want ]]; then
+                    echo 0a1b2c
+                fi
+            done
+            exit 0
+        fi
         [[ " $* " == *' -a '* ]] || hidden=$(awk '$2 == "<none>:<none>" { print $1 }' "$HOME/all")
         shown() { grep -vxF -f <(cut -d' ' -f1 <<<"$hidden"); }
         case "$*" in
@@ -131,8 +149,18 @@ case "$1" in
     tag)
         [ -z "${ENDS_MEANWHILE:-}" ] || mv "$HOME/work/$ENDS_MEANWHILE" "$HOME/work/$ENDS_MEANWHILE.ending"
         [ -z "${TAG_FAILS:-}" ] || exit 1
+        mkdir -p "$HOME/img/$(dirname "$4")"
         cp "$HOME/img/$3" "$HOME/img/$4" ;;
     run|build)
+        # The list of a Dockerfile's stages.
+        if [[ "$*" == *--call=* ]]; then
+            [ -z "${CALL_HANGS:-}" ] || exec sleep 60
+            [ -z "${CALL_FAILS:-}" ] || { echo "failed to read dockerfile" >&2; exit "$CALL_FAILS"; }
+            echo "#1 progress" >&2
+            [ -n "${TARGETS+x}" ] || TARGETS='{"targets": []}'
+            echo "$TARGETS"
+            exit 0
+        fi
         if [[ "$*" =~ --network\ (tc-[^ ]+) && ! -e $HOME/net/${BASH_REMATCH[1]} ]]; then
             echo "network ${BASH_REMATCH[1]} not found" >&2
             exit 125
@@ -152,7 +180,7 @@ case "$1" in
             echo "${BUILT_LABEL-$label}" >"$HOME/img/$iid"
             [ -z "$iid" ] || printf %s "$iid" >"$5"
             [ -z "${NO_LIST:-}" ] || rm "$HOME"/work/*.images
-            [ -z "${TAKEN_MEANWHILE:-}" ] || echo fedcba9876543210 >"$HOME/img/$TAKEN_MEANWHILE"
+            [ -z "${TAKEN_MEANWHILE:-}" ] || echo '<no value>' >"$HOME/img/$TAKEN_MEANWHILE"
         fi
         [ -z "${JOB_FAILS:-}" ] || exit "$JOB_FAILS"
         [ "$BUILDX_GIT_INFO$BUILDX_GIT_LABELS${DOCKER_BUILDKIT:-}" = falsefalse1 ] && echo RAN ;;
@@ -245,6 +273,9 @@ check deny build -o . .
 check deny build --output=type=local,dest=x .
 check deny build --iidfile x .
 check deny build --build-context a=/ .
+check deny build --build-context=a=docker-image://b .
+check deny build --call targets .
+check deny build --call=build .
 check deny build --secret id=a,src=/etc/passwd .
 check deny build --network host .
 check deny build --label taskcrane-session=other .
@@ -554,7 +585,8 @@ says 'needs one container' "docker $id 30" logs --tail mine mine theirs
 says 'needs a value' "docker $id 30" logs mine -n
 says 'is not allowed' "docker $id 30" logs --context x mine
 
-# A build may only reuse the name of an image it built itself.
+# A build may not have the name of an image that no session built. Names that sessions
+# give are their own, so another one's is no obstacle.
 echo "$id" >"$tmp/img/mine"
 mkdir -p "$tmp/work/$other"
 echo "$other" >"$tmp/img/theirs"
@@ -566,11 +598,12 @@ echo '<no value>' >"$tmp/img/pulled"
 check allow build -t mine .
 check allow build -t new .
 check allow build -t ended:v1 .
-[ -e "$tmp/img/ended:v1" ] || fail "a build untagged the name it takes over"
-check deny build -t theirs .
+[ -e "$tmp/img/ended:v1" ] || fail "a build untagged another session's name"
+check allow build -t theirs .
 check deny build -t pulled .
 check deny build --tag=plain .
-check deny build -t mine -ttheirs .
+check deny build -t mine -tpulled .
+rm -rf "$tmp/img/tc.invalid"
 
 # The tags are applied afterwards, and only to an image with this session's label:
 # one that lost it may be anyone's.
@@ -578,7 +611,8 @@ built=sha256:$(printf 'b%.0s' {1..64})
 : >"$tmp/calls"
 runs "docker $id 30" build -t one --no-cache --tag=two:v1 -tthree -- .
 called "build --label taskcrane-session=$id --iidfile $tmp/work/$id.iid --no-cache --build-arg BUILDKIT_SYNTAX=$frontend --build-arg BUILDKIT_CACHE_MOUNT_NS=$id --policy disabled=true -- ."
-for name in one two:v1 three; do called "tag -- $built $name"; done
+for name in one:latest two:v1 three:latest; do called "tag -- $built tc.invalid/$id/n/$name"; done
+rm -rf "$tmp/img/tc.invalid"
 [ ! -e "$tmp/work/$id.iid" ] || fail "a build left its image ID file"
 # Cache mounts are the session's own: docker uses the last value of an arg.
 for own in --build-arg=BUILDKIT_CACHE_MOUNT_NS=shared '--build-arg BUILDKIT_CACHE_MOUNT_NS=shared'; do
@@ -629,31 +663,31 @@ cp "$tmp/images.kept" "$tmp/work/$id.images"
 echo "$built" >"$tmp/work/$id.iid"
 BUILT_ID='' unlabelled 'gave no image ID'
 # The names are looked at again before they are given.
-sed 's#^    .*|| tag_build$#    build_tags=(theirs); tag_build#' "$shell" >"$tmp/shell3"
+sed 's#^    .*|| tag_build$#    build_tags=(pulled); tag_build#' "$shell" >"$tmp/shell3"
 : >"$tmp/calls"
 shell=$tmp/shell3 run_verb "docker $id 30" build -t fine .
-[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "took another session's name after a build (rc $rc): $out"
-if grep '^tag' "$tmp/calls"; then fail "took another session's name after a build"; fi
+[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "took a pulled image's name after a build (rc $rc): $out"
+if grep '^tag' "$tmp/calls"; then fail "took a pulled image's name after a build"; fi
 # The name was free when the build began.
 TAKEN_MEANWHILE=lost run_verb "docker $id 30" build -t lost .
-[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "took a name given away meanwhile (rc $rc): $out"
+[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "took the name of an image pulled meanwhile (rc $rc): $out"
 rm "$tmp/img/lost"
 TAG_FAILS=1 run_verb "docker $id 30" build -t lost .
 [[ $rc -eq 2 && $out == *'could not tag'* ]] || fail "a failed tag passed (rc $rc): $out"
-# Two sessions want the same name: the second waits, and then may not have it.
+# Two sessions give the same name: neither waits for the other, and each gets its own.
 sed 's/^DOCKER_SECONDS=.*/DOCKER_SECONDS=20/' "$shell" >"$tmp/shell4"
 mkdir -p "$tmp/work/$other"
+second=sha256:$(printf 'c%.0s' {1..64})
 HOLD_ON=tag shell=$tmp/shell4 start t1 "docker $id 30" build -t both .
 appears "$tmp/started.t1"
-BUILT_ID=sha256:$(printf 'c%.0s' {1..64}) HOLD_ON=tag shell=$tmp/shell4 start t2 "docker $other 30" build -t both .
-sleep 2
-[ ! -e "$tmp/started.t2" ] || fail "two sessions tagged at once"
-: >"$tmp/release.t1"
+: >"$tmp/calls"
+BUILT_ID=$second runs "docker $other 30" build -t both .
+called "tag -- $second tc.invalid/$other/n/both:latest"
 finish t1
 [[ $rc -eq 0 && $out == *RAN* ]] || fail "t1 failed (rc $rc): $out"
-finish t2
-[[ $rc -eq 2 && $out == *'did not build that image'* ]] || fail "t2 took t1's name (rc $rc): $out"
-rm "$tmp/img/both"
+[ "$(cat "$tmp/img/tc.invalid/$id/n/both:latest" "$tmp/img/tc.invalid/$other/n/both:latest")" = "$id"$'\n'"$other" ] ||
+    fail "two sessions did not each get the name"
+[ ! -e "$tmp/img/both" ] || fail "a session's name is a public one"
 # The session ends while its build gets a name: the image goes, names and all.
 mkdir -p "$tmp/work/$other"
 : >"$tmp/calls"
@@ -674,7 +708,8 @@ BUILD_FAILS=1 run_verb "docker $id 30" build -t lost .
 [ "$rc" -eq 1 ] || fail "a failed build: rc $rc: $out"
 if grep '^tag' "$tmp/calls"; then fail "a failed build was tagged"; fi
 
-# Nor may a session run an image that another one built.
+# Nor may a session run an image that another one built, as an older worker named it.
+rm -rf "$tmp/img/tc.invalid"
 for verb in put exec; do
     says 'belongs to another session' "$verb $id theirs"
     for image in mine pulled plain new; do runs "$verb $id $image"; done
@@ -753,6 +788,166 @@ for image in theirs pulled mine; do
     [ -e "$tmp/img/$image" ] || fail "$image was untagged"
 done
 check allow run new
+
+# --- A session's own image names ----------------------------------------------
+
+rm -rf "$tmp/img/tc.invalid"
+ours=tc.invalid/$id/n
+hashed() { echo "tc.invalid/$id/h/$(printf %s "$1" | sha256sum | cut -c1-32):$2"; } # NAME TAG
+stored() { # TAG PRIVATE-NAME
+    rm -rf "$tmp/img/tc.invalid"
+    : >"$tmp/calls"
+    runs "docker $id 30" build -t "$1" .
+    [ "$(grep '^tag' "$tmp/calls")" = "tag -- $built $2" ] || fail "$1: wanted $2: $(grep '^tag' "$tmp/calls")"
+}
+stored app "$ours/app:latest"
+stored app:1.0 "$ours/app:1.0"
+for name in library/app docker.io/app docker.io/library/app index.docker.io/app; do stored "$name:v1" "$ours/app:v1"; done
+stored docker.io/me/a_b__c-d.e "$ours/me/a_b__c-d.e:latest"
+stored ghcr.io/x/y:t "$ours/ghcr.io/x/y:t"
+stored registry-1.docker.io/x:1 "$ours/registry-1.docker.io/x:1"
+# Not the same as foo.bar/x.
+stored docker.io/foo.bar/x "$ours/docker.io/foo.bar/x:latest"
+# What docker does not take inside a path, or as too long, goes by a hash.
+stored localhost:5000/app:1 "$(hashed localhost:5000/app 1)"
+stored localhost:5000/app "$(hashed localhost:5000/app latest)"
+stored Host/app:1 "$(hashed Host/app 1)"
+long=$(printf 'a%.0s' {1..236})
+stored "$long" "$ours/$long:latest"
+stored "a$long:1" "$(hashed "a$long" 1)"
+# What docker would not have taken as a tag stays refused, but before the build.
+digest=sha256:$(printf 'd%.0s' {1..64})
+: >"$tmp/calls"
+for name in "app@$digest" "$digest" sha256 sha256:1 "${digest#*:}"; do
+    says 'is not valid' "docker $id 30" build -t "$name" .
+done
+# Only the shell makes and uses private names.
+for call in "put $id" "exec $id"; do says 'is not allowed' "$call $ours/app:latest"; done
+says 'is not allowed' "docker $id 30" run "$ours/app:latest"
+says 'is not allowed' "docker $id 30" run "tc.invalid/$other/n/app"
+says 'is not allowed' "docker $id 30" build -t tc.invalid/x .
+if grep -E '^(run|build|pull)' "$tmp/calls"; then fail "used a private name from a client"; fi
+
+# put, exec and run find a session's own image under the name it gave, however written.
+finds() { # NAME IMAGE: every verb runs IMAGE for NAME, and pulls nothing
+    local verb
+    for verb in put exec run; do
+        : >"$tmp/calls"
+        case "$verb" in
+            run) runs "docker $id 30" run "$1" ;;
+            *) runs "$verb $id $1" ;;
+        esac
+        grep -qF -- " --pull never id-of-$2" "$tmp/calls" || fail "$verb $1: wanted $2: $(grep '^run' "$tmp/calls")"
+        if grep '^pull' "$tmp/calls"; then fail "$verb $1: pulled"; fi
+    done
+}
+rm -rf "$tmp/img/tc.invalid"
+# Under the same public name is another session's image, from before an upgrade.
+echo "$other" >"$tmp/img/app"
+runs "docker $id 30" build -t app -t app:1.0 -t localhost:5000/app:1 .
+for name in app app:latest library/app docker.io/library/app:latest; do finds "$name" "$ours/app:latest"; done
+finds app:1.0 "$ours/app:1.0"
+finds localhost:5000/app:1 "$(hashed localhost:5000/app 1)"
+echo "$id" >"$tmp/img/$ours/app@$digest"
+for name in "app@$digest" "app:1.0@$digest"; do finds "$name" "$ours/app@$digest"; done
+rm "$tmp/img/$ours/app@$digest"
+# Another tag is not the session's, and nor is anything for another session.
+rm "$tmp/img/app"
+for call in "$id app:2" "$other app:1.0"; do
+    : >"$tmp/calls"
+    runs "exec $call"
+    called "pull ${call#* }"
+    grep -q -- "--pull never id-of-${call#* } " "$tmp/calls" || fail "exec $call: $(grep '^run' "$tmp/calls")"
+    rm "$tmp/img/${call#* }"
+done
+# What an older worker named before an upgrade still is the session's.
+echo "$id" >"$tmp/img/older:1"
+finds older:1 older:1
+runs "docker $id 30" build -t older:1 .
+finds older:1 "$ours/older:1"
+rm "$tmp/img/older:1"
+# Who asks for the registry's image gets that.
+: >"$tmp/calls"
+runs "docker $id 30" run --pull always app
+called 'pull app'
+grep -q -- '--pull never id-of-app$' "$tmp/calls" || fail "run --pull always: $(grep '^run' "$tmp/calls")"
+# Now there is one that no session built. The session's own name stays its own.
+finds app "$ours/app:latest"
+check allow build -t app .
+check deny build -t docker.io/library/app:latest -t ubuntu .
+rm "$tmp/img/app"
+
+# A build finds them by a named context for each. That would also replace a stage of the
+# same name, so the Dockerfile's stages are listed first, and their names left out.
+contexts() { # WANT ARGS...: the build gets exactly these named contexts
+    : >"$tmp/calls"
+    runs "docker $id 30" build "${@:2}"
+    [ "$(grep '^build .* --iidfile ' "$tmp/calls" | grep -o -- '--build-context [^ ]*' | cut -d' ' -f2 | sort)" = "$(sort <<<"$1")" ] ||
+        fail "build ${*:2}: wanted $1: $(grep '^build' "$tmp/calls")"
+}
+lists() { grep '^build .*--call=' "$tmp/calls" || true; }
+rm -rf "$tmp/img/tc.invalid"
+contexts '' .
+[ -z "$(lists)" ] || fail "listed the stages for a session without images"
+TARGETS='{"targets": [{"name": "x"}]}' runs "docker $id 30" build -t a -t a:1.0 -t b:2 -t localhost:5000/c:1 \
+    -t Host/d:1 -t a_b.c/d:1 -t my_org/e:1 -t ghcr.io/x/f:1 .
+all="a=docker-image://$ours/a:latest
+a:latest=docker-image://$ours/a:latest
+a:1.0=docker-image://$ours/a:1.0
+b:2=docker-image://$ours/b:2
+localhost:5000/c:1=docker-image://$(hashed localhost:5000/c 1)
+my_org/e:1=docker-image://$ours/my_org/e:1
+ghcr.io/x/f:1=docker-image://$ours/ghcr.io/x/f:1"
+contexts "$all" .
+export TARGETS='{ "targets": [
+    { "name": "A", "default": true, "description": "say \"name\": \"b\" or", "base": "f:1" },
+    { "base": "b:2" }, { "name": "e" } ], "sources": [ "Yg==" ] }'
+contexts "$(grep -v '^a[=:]' <<<"$all")" .
+# The list is made from the same files and arguments, and with the same frontend.
+contexts "$(grep -v '^a[=:]' <<<"$all")" -q --no-cache --target e --label l=1 --platform linux/amd64 -t g -f Dockerfile --build-arg A=1 .
+fixed="--build-arg BUILDKIT_SYNTAX=$frontend --build-arg BUILDKIT_CACHE_MOUNT_NS=$id --policy disabled=true"
+[ "$(lists)" = "build -f ./Dockerfile --build-arg A=1 $fixed --call=targets,format=json -- ." ] ||
+    fail "the list of stages: $(lists)"
+grep '^build .*--iidfile' "$tmp/calls" | grep -qF -- " $fixed -- ." || fail "contexts not before our options: $(cat "$tmp/calls")"
+[[ $out != *progress* ]] || fail "showed the listing of the stages: $out"
+# Another session has none of these.
+: >"$tmp/calls"
+runs "docker $other 30" build .
+if grep -e --build-context "$tmp/calls"; then fail "a build got another session's images"; fi
+# --pull asks for the registry's images.
+contexts '' --pull .
+[ -z "$(lists)" ] || fail "listed the stages for a build with --pull"
+# Without the list there is no build: a context could take the place of a stage.
+no_list() { # STATUS TEXT SECONDS
+    : >"$tmp/calls"
+    run_verb "docker $id $3" build -t unlisted .
+    [[ $rc -eq $1 && $out == *"$2"* && $out != *RAN* ]] || fail "no list of stages: wanted $1 and '$2' (rc $rc): $out"
+    if grep -E '^build .*--iidfile|^tag' "$tmp/calls"; then fail "built without the list of stages"; fi
+    [ ! -e "$tmp/work/$id.iid" ] || fail "the list of stages left a file"
+}
+CALL_FAILS=1 no_list 1 'failed to read dockerfile' 30
+CALL_HANGS=1 no_list 124 'docker exceeded 2s and was killed' 2
+for bad in '' '{}' 'no such call'; do TARGETS=$bad no_list 2 'gave no list' 30; done
+HANG="images --filter label=taskcrane-session=$id --format" no_list 2 'did not answer' 30
+unset TARGETS
+
+# `docker images` takes the names too.
+shows() { # WANT ARGS...
+    : >"$tmp/calls"
+    run_verb "docker $id 30" images "${@:2}"
+    called "images --filter label=taskcrane-session=$id $1"
+}
+shows "$ours/a" a
+shows "-q $ours/a:1.0" -q a:1.0
+shows "$ours/a:1.*" docker.io/library/a:1.*
+shows "$ours/ghcr.io/x/*" 'ghcr.io/x/*'
+shows "$(hashed localhost:5000/c 1)" localhost:5000/c:1
+shows "$(hashed localhost:5000/c 1 | sed 's/:1$//')" localhost:5000/c
+shows "--filter reference=$ours/a --format a" --filter reference=a --format a
+shows "--filter=reference=$ours/a -aqf before=$ours/a:1.0 -fsince=$ours/b:2" \
+    --filter=reference=a -aqf before=a:1.0 -fsince=b:2
+shows "a:3 --filter label=a -f dangling=true" a:3 --filter label=a -f dangling=true
+rm -rf "$tmp/img/tc.invalid"
 
 # --- Limits of docker run -----------------------------------------------------
 
@@ -1361,6 +1556,7 @@ run_verb "docker $other 5" run img # makes the lock and image files
 run_verb "end $other"
 mkdir "$tmp/work/$other.ending"
 : >"$tmp/work/$other.iid" # from a build that was killed
+: >"$tmp/work/$other.names"
 run_verb "end $other"
 [ "$rc" -eq 0 ] || fail "second end failed (rc $rc): $out"
 [ -z "$(find "$tmp/work" -name "$other*")" ] || fail "second end left: $(find "$tmp/work" -name "$other*")"
@@ -1665,11 +1861,13 @@ old "$tmp/work/$id.lock" "$tmp/work/$id.images"
 : >"$tmp/work/$dead.images"
 : >"$tmp/work/$dead.iid"
 : >"$tmp/work/$dead.cid"
+: >"$tmp/work/$dead.names"
+: >"$tmp/work/$id.names"
 KIT_FAILS=1 reap
 # Renamed first, as in end, so that no call starts in what is left.
 kept "$a.ending" "$c.ending"
-gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid" "$dead.cid"
-kept "$id" "$id.lock" "$id.images" "$other.ending" "$other.images"
+gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid" "$dead.cid" "$dead.names"
+kept "$id" "$id.lock" "$id.images" "$id.names" "$other.ending" "$other.images"
 [[ $out == *"cannot remove $tmp/work/$a.ending"* ]] || fail "the reaper does not say what it left: $out"
 for owner in "$id" "$a" "$dead" "$other"; do echo "$owner" >"$tmp/img/sha256:$owner"; done
 echo not-a-session >"$tmp/img/sha256:foreign"

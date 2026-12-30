@@ -205,7 +205,7 @@ done
 
 # From here on the workdir says whether a session is there, not a file's age: a
 # session makes it first and loses it first. ID.ending: `end` still reads the list.
-for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.cid "$ROOT"/*.used "$ROOT"/*.cache; do
+for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.cid "$ROOT"/*.used "$ROOT"/*.cache "$ROOT"/*.names; do
     session=${file%.*}
     [ -d "$session" ] || [ -d "$session.ending" ] || rm -f -- "$file"
 done
