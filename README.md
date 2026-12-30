@@ -52,7 +52,7 @@ Then on the worker, as that user. If you are logged in as root (as on a Debian w
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone --branch v0.7.0 https://github.com/modem7/taskcrane
+git clone --branch v0.8.0 https://github.com/modem7/taskcrane
 sudo ./taskcrane/install.sh --key taskcrane.pub
 cat /etc/ssh/ssh_host_ed25519_key.pub
 ```
@@ -80,7 +80,7 @@ Add-Content -Encoding ascii "$HOME\.ssh\known_hosts" "<worker-address> ssh-ed255
 **4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```powershell
-uv tool install git+https://github.com/modem7/taskcrane@v0.7.0
+uv tool install git+https://github.com/modem7/taskcrane@v0.8.0
 uv tool update-shell
 ```
 
@@ -117,7 +117,7 @@ linux-run run --src . -- cat hello.txt
 The plugin carries the skill and its own copy of the client, so Claude Code does not need the `linux-run` command from step 4, only Python 3.12 or later. Installing it this way needs Claude Code 2.1.292 or later:
 
 ```powershell
-claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.7.0"
+claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.8.0"
 ```
 
 The skill is `taskcrane:linux-run`. If you ran `install-skill` before, delete `~/.claude/skills/linux-run`. To upgrade, remove the marketplace (this uninstalls the plugin too), then install with the new tag:
@@ -175,7 +175,7 @@ echo '<worker-address> ssh-ed25519 AAAA...' >>~/.ssh/known_hosts
 **4. Install the client and run a job.** With pipx, use `pipx install` with the same address, then `pipx ensurepath`.
 
 ```sh
-uv tool install git+https://github.com/modem7/taskcrane@v0.7.0
+uv tool install git+https://github.com/modem7/taskcrane@v0.8.0
 uv tool update-shell
 ```
 
@@ -205,7 +205,7 @@ To keep the two variables, add the `export` lines to your shell profile.
 **5. Give it to Claude Code**, as a plugin or with `install-skill`, not both. The notes on each, and how to upgrade the plugin, are in [step 5 for Windows](#quick-start-windows).
 
 ```sh
-claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.7.0"
+claude plugin install taskcrane --marketplace "modem7/taskcrane#v0.8.0"
 ```
 
 Or without the plugin:
@@ -328,14 +328,14 @@ for untrusted code, and check what `get` brings back before running it.
 `exec` and `run` exit with the command's code (`run` gives `get`'s if only the fetch failed); 124 means the time limit was hit (raise it with
 `linux-run --timeout <seconds> exec ...`), and 255 can be ssh or the command.
 Run `linux-run doctor` if a call fails. For other options and limits,
-read https://github.com/modem7/taskcrane/blob/v0.7.0/client/SKILL.md.
+read https://github.com/modem7/taskcrane/blob/v0.8.0/client/SKILL.md.
 ```
 
 ## Proxmox
 
 `proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.
 
-Run it as root on a node, from a clone of the release there (`git clone --branch v0.7.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
+Run it as root on a node, from a clone of the release there (`git clone --branch v0.8.0 https://github.com/modem7/taskcrane`), with an address that nothing else uses. `worker.pub` below is the `taskcrane.pub` from step 1 of the quick start, copied to the node; carry on from step 3 afterwards.
 
 ```sh
 ./proxmox/create-worker.sh --vmid 900 --key worker.pub --admin-key admin.pub \
