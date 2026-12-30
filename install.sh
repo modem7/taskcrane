@@ -288,12 +288,17 @@ install_files() {
 # is not valid stops every job until it is corrected.
 # Memory of one job, at least 6m. Default: 4g
 #memory=4g
-# CPUs of one job, never more than the machine has. Default: 4
+# CPUs of one job, at least 0.01 and never more than the machine has. Default: 4
 #cpus=4
 # Processes and threads of one job. Default: 512
 #pids=512
 # Longest time of one job in seconds; more than 7200 has no effect. Default: 7200
 #max_seconds=7200
+# Memory of all builds together, not of each one, at least 512m. The Docker daemons
+# count too, so leave some for them. When it runs out, any build can fail. Default: none
+#build_memory=8g
+# CPUs of all builds and the Docker daemons together, at least 0.01. Default: none
+#build_cpus=4
 EOT
     # Images the worker keeps pulled, also read by the shell and the reaper. A
     # list that is there already may have been edited, so it stays.

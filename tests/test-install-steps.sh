@@ -163,22 +163,24 @@ unset cache_max_gb
 
 # --- The limits of a job --------------------------------------------------------
 
-# What the worker's own script makes of the file: "MEMORY CPUS PIDS SECONDS".
+# What the worker's own script makes of the file: "MEMORY CPUS PIDS SECONDS", and
+# after that what is set of BUILD_MEMORY and BUILD_CPUS.
 job_limits() {
     LIMITS_FILE=$tmp/limits bash -c "nproc() { echo 8; }; die() { echo \"\$*\"; exit 2; }
         $(sed -n -e '/^MAX_SECONDS=/p' -e '/^size_within() {/,/^}/p' -e '/^enough_cpus() {/p' -e '/^read_limits() {/,/^}/p' "$root/worker/taskcrane-shell")
-        read_limits; echo \"\$memory \$cpus \$pids \$max_seconds\""
+        read_limits; echo \$memory \$cpus \$pids \$max_seconds \$build_memory \$build_cpus"
 }
 rm -f "$tmp/limits"
 (umask 077; limit --key x)
 [ "$(stat -c %a "$tmp/limits")" = 644 ] || fail "a new limits file: mode $(stat -c %a "$tmp/limits")"
 if grep -v '^#' "$tmp/limits"; then fail "a new limits file sets something"; fi
 [ "$(job_limits)" = "4g 4 512 7200" ] || fail "a new limits file: $(job_limits)"
-# The settings in it are the defaults.
+# The settings in it are the defaults, and for builds an example.
 sed -i -E 's/^#([a-z_]+=)/\1/' "$tmp/limits"
-[ "$(grep -c '^[a-z]' "$tmp/limits")" -eq 4 ] || fail "a new limits file: $(cat "$tmp/limits")"
-[ "$(grep -c 'Default: ' "$tmp/limits")" -eq 4 ] || fail "a new limits file does not say each default"
-[ "$(job_limits)" = "4g 4 512 7200" ] || fail "the settings in a new limits file: $(job_limits)"
+[ "$(grep -c '^[a-z]' "$tmp/limits")" -eq 6 ] || fail "a new limits file: $(cat "$tmp/limits")"
+[ "$(grep -c 'Default: ' "$tmp/limits")" -eq 6 ] || fail "a new limits file does not say each default"
+grep -q '^# CPUs of one job, at least 0.01' "$tmp/limits" || fail "a new limits file does not say the least cpus"
+[ "$(job_limits)" = "4g 4 512 7200 8g 4" ] || fail "the settings in a new limits file: $(job_limits)"
 for args in "--key x" --upgrade; do
     echo pids=9 >"$tmp/limits"
     limit "$args"
