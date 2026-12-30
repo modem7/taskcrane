@@ -23,7 +23,8 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
-    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#")
+    -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#"
+    -e "s#^OOM_SECONDS=.*#OOM_SECONDS=2#")
 sed "${stubbed[@]}" "$src" >"$shell"
 sed "${stubbed[@]}" "${src%-shell}-reap" >"$reap"
 printf 'ubuntu:24.04\nghcr.io/example/job:v1\n' >"$tmp/images"
@@ -71,8 +72,13 @@ case "$1 ${2:-}" in
         label=$(cat "$HOME/ctr/${*: -1}") || exit 1
         echo "cid-${*: -1} $label"
         exit 0 ;;
+    "inspect -f")
+        [[ $* != *OOMKilled* ]] || echo "${OOM:-false}"
+        [ -z "${INSPECT_FAILS:-}" ] || exit 1
+        exit 0 ;;
 esac
 case "$1" in
+    info) echo "${INFO-29.0.0|systemd|true|true|true}" ;;
     ps) cat "$HOME/running" ;;
     logs) echo RAN ;;
     rmi)
@@ -99,6 +105,11 @@ case "$1" in
         [ -z "${TAG_FAILS:-}" ] || exit 1
         cp "$HOME/img/$3" "$HOME/img/$4" ;;
     run|build)
+        # The container's ID in the --cidfile, which must not be there yet.
+        if [[ "$*" =~ --cidfile\ ([^ ]+) ]]; then
+            [ ! -e "${BASH_REMATCH[1]}" ] || { echo "container ID file found" >&2; exit 125; }
+            printf %s "${CID-$(printf 'c%.0s' {1..64})}" >"${BASH_REMATCH[1]}"
+        fi
         # A build leaves an image, labelled as asked unless BUILT_LABEL says
         # otherwise, and its ID in the --iidfile.
         if [ "$1" = build ]; then
@@ -354,6 +365,25 @@ every_verb runs
 reports blocked
 # The release is reported only from a file that holds one.
 [[ $out != *release=* ]] || fail "status: a release without a release file: $out"
+# Whether docker can keep a job to its limits. A docker that is down, or answers with
+# an error (its command can then still succeed, with empty values), says nothing.
+says_docker() { # INFO LINE...: status has exactly these lines on docker and limits
+    INFO=$1 run_verb status
+    [[ $rc -eq 0 && $(grep -E '^(docker|limits)=' <<<"$out") == "$(printf '%s\n' "${@:2}")" ]] ||
+        fail "status with '$1' (rc $rc), wanted ${*:2}: $out"
+}
+says_docker '29.0.0|systemd|true|true|true' docker=ok limits=ok
+says_docker '29.0.0|cgroupfs|true|true|true' docker=ok limits=ok
+says_docker '29.0.0|none|false|false|false' docker=ok limits=off
+says_docker '29.0.0|none|true|true|true' docker=ok limits=off
+says_docker '29.0.0|systemd|false|true|true' docker=ok limits=off
+says_docker '29.0.0|systemd|true|false|true' docker=ok limits=off
+says_docker '29.0.0|systemd|true|true|false' docker=ok limits=off
+says_docker '||false|false|false' docker=down
+says_docker '' docker=down
+begun=$SECONDS
+HANG=info says_docker '' docker=down
+[ $((SECONDS - begun)) -lt 5 ] || fail "status waited $((SECONDS - begun))s for docker"
 echo 1.20.3 >"$tmp/installed-release"
 reports blocked
 [[ $'\n'$out$'\n' == *$'\nrelease=1.20.3\n'* ]] || fail "status: wanted release=1.20.3: $out"
@@ -588,7 +618,7 @@ check allow run pulled
 # What runs is the image that was checked, by its ID, whatever becomes of the name.
 : >"$tmp/calls"
 runs "docker $id 30" run --rm mine sh -c 'echo x'
-grep -q '^run .* --pull never --rm id-of-mine sh -c echo x$' "$tmp/calls" || fail "run did not use the ID"
+grep -q '^run .* --pull never id-of-mine sh -c echo x$' "$tmp/calls" || fail "run did not use the ID"
 runs "docker $id 30" run -it -- mine a
 grep -q '^run .* --pull never -it -- id-of-mine a$' "$tmp/calls" || fail "run -- did not use the ID"
 runs "put $id mine"
@@ -659,7 +689,7 @@ check allow run new
 
 : >"$tmp/calls"
 runs "docker $id 30" run --rm img
-called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never --rm id-of-img"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never id-of-img"
 for value in 4g 4G 4gb 4GiB 4096m 1.5g 512m 4294967296 .5g; do
     check allow run --memory "$value" img
     check allow run "-m$value" img
@@ -680,7 +710,7 @@ done
 floor() { # WANT ARGS...: docker gets WANT for the client's ARGS
     : >"$tmp/calls"
     runs "docker $id 30" run "${@:2}" img
-    called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never $1 id-of-img"
+    called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 4 --pids-limit 512 --pull never $1 id-of-img"
 }
 for value in 0.000001 0.009 .001; do
     floor "--cpus 0.01" --cpus "$value"
@@ -690,7 +720,7 @@ for value in 0.01 1.5; do
     floor "--cpus $value" --cpus "$value"
     floor "--cpus=$value" "--cpus=$value"
 done
-floor "--cpus 2 --cpus 0.01 --rm" --cpus 2 --cpus 0.001 --rm
+floor "--cpus 2 --cpus 0.01" --cpus 2 --cpus 0.001 --rm
 # No other option for CPU time.
 for name in --cpu-quota --cpu-period --cpu-shares --cpu-rt-runtime --cpuset-cpus -c; do
     check deny run "$name" 1000 img
@@ -700,7 +730,7 @@ check allow run img --memory 8g --cpus 64
 printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
 : >"$tmp/calls"
 check allow run --cpus 2 img
-called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
 check deny run --cpus 3 img
 
 # --- The owner's limits file --------------------------------------------------
@@ -880,6 +910,103 @@ allows 300 300 "put $id img"
 allows 300 300 "docker $id" run img
 rm "$tmp/bin/timeout" "$limits_file"
 printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
+
+# --- Out of memory ------------------------------------------------------------
+
+# Containers run without --rm, so that docker can be asked why one ended; put, which
+# does not ask, keeps it. Each is then removed with its anonymous volumes.
+cid=$(printf 'c%.0s' {1..64})
+at() { grep -n -- "$1" "$tmp/calls" | head -n 1 | cut -d: -f1 || true; }
+# The container is asked about first and removed after that, and no file is left.
+oom_said() { # STATUS LIMIT VERB-LINE [ARGS...]
+    local asked removed
+    : >"$tmp/calls"
+    JOB_FAILS=$1 OOM=true run_verb "${@:3}"
+    [[ $rc -eq $1 && $out == "taskcrane-shell: the job ran out of memory (limit $2)" ]] ||
+        fail "$3 ${*:4}: wanted status $1 and the limit $2 (rc $rc): $out"
+    asked=$(at '^inspect -f {{.State.OOMKilled}} ') removed=$(at "$removal")
+    [[ -n $asked && -n $removed && $asked -lt $removed ]] || fail "$3: wrong order: $(cat "$tmp/calls")"
+    [ ! -e "$tmp/work/$id.cid" ] || fail "$3 left its container ID file"
+}
+not_said() { # STATUS VERB-LINE [ARGS...]
+    : >"$tmp/calls"
+    run_verb "${@:2}"
+    [[ $rc -eq $1 && $out != *memory* ]] || fail "$2 ${*:3}: wanted status $1 and no word on memory (rc $rc): $out"
+    [ -n "$(at "$removal")" ] || fail "$2 left its container: $(cat "$tmp/calls")"
+}
+asks_not() { [ -z "$(at '^inspect')" ] || fail "asked about a job that $1: $(cat "$tmp/calls")"; }
+echo "$cid" >"$tmp/running" # what docker run's clean-up finds
+for line in "exec $id img" "docker $id 30"; do
+    words=() removal='^rm -f -v tc-'
+    [[ $line == exec* ]] || { words=(run img) removal="^rm -f -v $cid"; }
+    oom_said 137 4g "$line" "${words[@]}"
+    oom_said 1 4g "$line" "${words[@]}"
+    JOB_FAILS=137 not_said 137 "$line" "${words[@]}"
+    JOB_FAILS=3 OOM=true INSPECT_FAILS=1 not_said 3 "$line" "${words[@]}"
+    JOB_FAILS=3 OOM='<no value>' not_said 3 "$line" "${words[@]}"
+    begun=$SECONDS
+    JOB_FAILS=3 OOM=true HANG='inspect -f' not_said 3 "$line" "${words[@]}"
+    [ $((SECONDS - begun)) -lt 5 ] || fail "$line: a slow answer held it up for $((SECONDS - begun))s"
+    OOM=true not_said 0 "$line" "${words[@]}"
+    asks_not "went well"
+    # The limit in time comes first. Its call has the shortest one, 1 s.
+    HOLD=slow OOM=true not_said 124 "${line/%30/1}$([[ $line != exec* ]] || echo ' 1')" "${words[@]}"
+    [[ $out == *'exceeded 1s'* ]] || fail "$line: does not say that time ran out: $out"
+    asks_not "ran out of time"
+    # Nobody listens any more (ssh is gone): the message fails, the removal does not.
+    : >"$tmp/calls"
+    { printf '%s\0' "${words[@]}" | JOB_FAILS=137 OOM=true HOME=$tmp \
+        SSH_ORIGINAL_COMMAND=$line bash "$shell" 2>&1; } | : || true
+    [[ -n $(at '^inspect') && -n $(at "$removal") ]] || fail "$line: left its container when ssh went: $(cat "$tmp/calls")"
+done
+grep -q "^inspect .* $cid\$" "$tmp/calls" || fail "run did not ask about its own container"
+# The limit is the one the container had: the owner's, or less if the client asked for it.
+limits memory=1g
+removal='^rm -f -v tc-' oom_said 137 1g "exec $id img"
+removal="^rm -f -v $cid"
+oom_said 137 1g "docker $id 30" run img
+oom_said 137 512m "docker $id 30" run -m 1g --memory=512m img
+rm "$limits_file"
+# A file of a call that was killed is in nobody's way. An ID that is none is not used.
+echo old >"$tmp/work/$id.cid"
+oom_said 137 4g "docker $id 30" run img
+for bad in '' x "$cid$cid" "--help"; do
+    CID=$bad JOB_FAILS=137 OOM=true not_said 137 "docker $id 30" run img
+    asks_not "has no ID"
+done
+# --rm is only left out: what follows it still counts, and other forms stay refused.
+: >"$tmp/calls"
+runs "docker $id 30" run -d --rm --name n -e --rm img --rm
+called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never -d --name n -e --rm id-of-img --rm"
+[ -n "$(at "$removal")" ] || fail "run -d left its container"
+for bad in --rm=true --rm=false; do check deny run "$bad" img; done
+: >"$tmp/calls"
+runs "exec $id img"
+if grep '^run .*--rm' "$tmp/calls"; then fail "exec still has --rm"; fi
+: >"$tmp/calls"
+JOB_FAILS=137 OOM=true removal='^rm -f -v tc-' not_said 137 "put $id img"
+grep -q '^run --rm -i ' "$tmp/calls" || fail "put lost its --rm: $(cat "$tmp/calls")"
+: >"$tmp/running"
+: >"$tmp/calls"
+JOB_FAILS=137 OOM=true run_verb "docker $id 30" build .
+[[ $rc -eq 137 && $out != *memory* ]] || fail "a failed build (rc $rc): $out"
+asks_not "is a build"
+# With a dependency cache: asked before the clean-up of the cache removes the container.
+echo 0123456789abcdef0123456789abcdef >"$tmp/work/$id.cache"
+removal='^rm -f -v tc-' oom_said 137 4g "exec $id img"
+[ "$(grep -c '^rm -f -v tc-' "$tmp/calls")" -eq 2 ] || fail "wrong removals with a cache: $(cat "$tmp/calls")"
+rm "$tmp/work/$id.cache"
+rm -r "$tmp/cache"
+# end removes what a killed call left, with its volumes, and its file.
+mkdir "$tmp/work/eeeeeeeeeeeeeeee"
+: >"$tmp/work/eeeeeeeeeeeeeeee.cid"
+echo "$cid" >"$tmp/running"
+: >"$tmp/calls"
+run_verb "end eeeeeeeeeeeeeeee"
+[ "$rc" -eq 0 ] || fail "end failed (rc $rc): $out"
+called "rm -f -v $cid"
+[ ! -e "$tmp/work/eeeeeeeeeeeeeeee.cid" ] || fail "end left the container ID file"
+: >"$tmp/running"
 
 # --- The session lock ---------------------------------------------------------
 
@@ -1107,7 +1234,7 @@ finish d7
 : >"$tmp/calls"
 HOLD=p3 shell=$tmp/shell2 run_verb "put $id img"
 [[ $rc -eq 124 && $out == *'put exceeded 2s'* && $out != *RAN* ]] || fail "put: not stopped (rc $rc): $out"
-grep -q '^rm -f tc-' "$tmp/calls" || fail "put left its container"
+grep -q '^rm -f -v tc-' "$tmp/calls" || fail "put left its container"
 
 # --- What a job left is hard to remove ----------------------------------------
 
@@ -1201,10 +1328,11 @@ old "$tmp/work/$id.lock" "$tmp/work/$id.images"
 : >"$tmp/work/$dead.lock"
 : >"$tmp/work/$dead.images"
 : >"$tmp/work/$dead.iid"
+: >"$tmp/work/$dead.cid"
 KIT_FAILS=1 reap
 # Renamed first, as in end, so that no call starts in what is left.
 kept "$a.ending" "$c.ending"
-gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid"
+gone "$a" "$b" "$b.used" "$dead.lock" "$dead.images" "$dead.iid" "$dead.cid"
 kept "$id" "$id.lock" "$id.images" "$other.ending" "$other.images"
 [[ $out == *"cannot remove $tmp/work/$a.ending"* ]] || fail "the reaper does not say what it left: $out"
 for owner in "$id" "$a" "$dead" "$other"; do echo "$owner" >"$tmp/img/sha256:$owner"; done

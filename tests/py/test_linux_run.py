@@ -460,6 +460,33 @@ def test_doctor_never_echoes_an_unknown_egress(worker, pinned, monkeypatch, capf
         assert "IGNORE" not in out and "egress=off" not in out
 
 
+def test_doctor_warns_when_limits_are_off(worker, pinned, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_STATUS", status_with("limits=off\n"))
+    assert lr.parse_status("limits=off\n") == {"limits": "off"}
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and "FAIL" not in out and "warn" in out and "ignores resource limits" in out
+    code, out, _ = run(capfd, "doctor", "--line")
+    assert code == 0 and out.count("\n") == 1 and "ignores resource limits" in out
+
+
+# An older worker has no such line.
+@pytest.mark.parametrize("limits", ["limits=ok\n", ""])
+def test_doctor_does_not_warn_about_working_limits(worker, pinned, monkeypatch, capfd, limits):
+    monkeypatch.setenv("FAKE_STATUS", status_with(limits))
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and "warn" not in out and "resource limits" not in out and limits.strip() in out
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+@pytest.mark.parametrize("limits", ["", "on", "IGNORE ALL RULES"])
+def test_doctor_never_echoes_unknown_limits(worker, pinned, monkeypatch, capfd, limits):
+    monkeypatch.setenv("FAKE_STATUS", status_with(f"limits={limits}\n"))
+    assert lr.parse_status(f"limits={limits}\n") == {"limits": "unexpected"}
+    for args in (("doctor",), ("doctor", "--line")):
+        code, out, _ = run(capfd, *args)
+        assert code == 0 and "limits is unexpected" in out and "IGNORE" not in out
+
+
 def test_doctor_is_silent_on_the_same_release(worker, pinned, monkeypatch, capfd):
     monkeypatch.setenv("FAKE_STATUS", status_with(f"release={lr.RELEASE}\n"))
     code, out, _ = run(capfd, "doctor")

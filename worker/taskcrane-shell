@@ -22,6 +22,8 @@
 #                      run the script on stdin in a throwaway container; killed
 #                      after SECONDS (default 600, at most 7200; a missing or
 #                      invalid value means the default), exit status 124.
+#                      Of a failed job that ran out of memory, stderr says so,
+#                      here and for docker's run.
 #                      A dependency cache that is over its limit afterwards is
 #                      emptied, unless another job uses it
 #   docker ID [SECONDS]
@@ -47,6 +49,8 @@
 #                      stays and is named on stderr, exit status 2
 #   status             read-only health report, key=value lines (version=8;
 #                      firstboot=done|running|failed|incomplete;
+#                      limits=ok|off, off when docker cannot limit memory, CPU
+#                      or processes, left out when docker is down;
 #                      egress=blocked|open|down; release=x.y.z when the
 #                      installer recorded one; cache_max_gb=N, the limit of a
 #                      dependency cache)
@@ -94,6 +98,8 @@ PUT_WAIT_SECONDS=120
 PUT_SECONDS=$MAX_SECONDS
 # For docker calls that only ask or clean up.
 DOCKER_SECONDS=30
+# For asking why a job failed. Short, as the job's result waits for it (see CACHE_SECONDS).
+OOM_SECONDS=5
 # The owner's limits for jobs. Without the file, or a setting in it, the default holds.
 LIMITS_FILE=/etc/taskcrane/limits
 # Dependency caches: $CACHE_ROOT/KEY, one for each project.
@@ -314,7 +320,7 @@ use_cache() { # KEY SECONDS
 # What does not fit in CACHE_SECONDS is left to the reaper.
 trim_cache() { # KEY CONTAINER
     local left deadline=$((SECONDS + CACHE_SECONDS))
-    bounded docker rm -f "$2" >/dev/null 2>&1 || true
+    bounded docker rm -f -v "$2" >/dev/null 2>&1 || true
     left=$(bounded docker ps -aq --filter "name=$2" 2>/dev/null) || return 0
     [ -z "$left" ] || return 0
     exec {cache_fd}>&-
@@ -546,11 +552,13 @@ check_label() {
 # container's own command. Anything not listed is refused, so a mount cannot
 # be slipped in as -v, --mount, --volumes-from or bundled as -iv.
 # Sets $run_image, empty when there is none (docker then refuses), $run_opts and
-# $run_cmd, what comes before and after it, and for resolve_image $run_pull,
-# $run_platform and $run_quiet. --pull is left out of $run_opts.
+# $run_cmd, what comes before and after it, $run_memory, the limit that holds, and for
+# resolve_image $run_pull, $run_platform and $run_quiet. --pull is left out of
+# $run_opts, and --rm too: say_oom needs the container, which is removed after that.
 check_run_args() {
     local a name val words
     run_image='' run_opts=() run_cmd=() run_pull=missing run_platform='' run_quiet=''
+    run_memory=$memory
     while [ $# -gt 0 ]; do
         a=$1
         shift
@@ -561,7 +569,8 @@ check_run_args() {
                 [[ $run_image != -* ]] || die "bad image name"
                 run_cmd=("${@:2}")
                 return 0 ;;
-            --rm|--interactive|--tty|--detach|--init|--read-only|--quiet)
+            --rm) continue ;;
+            --interactive|--tty|--detach|--init|--read-only|--quiet)
                 [ "$a" != --quiet ] || run_quiet=--quiet
                 run_opts+=("$a")
                 continue ;;
@@ -595,7 +604,9 @@ check_run_args() {
                 [[ $val =~ ^(always|missing|never)?$ ]] || die "docker option $name $val is not allowed"
                 run_pull=${val:-missing}
                 continue ;;
-            --memory|-m) check_memory "$name" "$val" ;;
+            --memory|-m)
+                check_memory "$name" "$val"
+                run_memory=$val ;;
             --cpus)
                 check_cpus "$name" "$val"
                 enough_cpus "$val" || words=("$name" 0.01) ;;
@@ -893,10 +904,12 @@ job_seconds() {
 }
 
 # Sets $name for a container that is removed when this shell exits. Removing by
-# name also covers the client going away mid-job.
+# name also covers the client going away mid-job. With its unnamed volumes (-v), as
+# --rm would. What a call that was itself killed leaves is for the next docker build
+# or run of the session, `end` or the reaper.
 container_name() {
     name="tc-$id-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    trap 'brief_docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+    trap 'brief_docker rm -f -v "$name" >/dev/null 2>&1 || true' EXIT
 }
 
 # Prints what is left of a call's limit after waiting, at least 1. The client
@@ -912,6 +925,14 @@ seconds_left() { # LIMIT CALLED
 # memory), so either status counts only once the limit has passed.
 timed_out() { # STATUS START LIMIT
     [[ $1 -eq 124 || $1 -eq 137 ]] && ((SECONDS - $2 >= $3))
+}
+
+# Says so when a job that failed ran out of memory. Docker knows only as long as the
+# container is there, so jobs run without --rm. Without an answer nothing is said.
+say_oom() { # CONTAINER LIMIT
+    local oom
+    oom=$(timeout -s KILL "$OOM_SECONDS" docker inspect -f '{{.State.OOMKilled}}' "$1" 2>/dev/null) || return 0
+    [ "$oom" != true ] || echo "taskcrane-shell: the job ran out of memory (limit $2)" >&2
 }
 
 case "$verb" in
@@ -991,7 +1012,7 @@ exec)
     rc=0
     start=$SECONDS
     left=$(seconds_left "$secs" "$called")
-    timeout -s KILL "$left" docker run --rm -i --sig-proxy=false \
+    timeout -s KILL "$left" docker run -i --sig-proxy=false \
         --name "$name" --label "taskcrane-session=$id" \
         --cap-drop ALL "${limits[@]}" \
         -v "$ROOT/$id:/work" -w /work "${cache_opts[@]}" \
@@ -999,6 +1020,8 @@ exec)
     if timed_out "$rc" "$start" "$left"; then
         echo "taskcrane-shell: job exceeded ${secs}s and was killed" >&2
         rc=124
+    elif [ "$rc" -ne 0 ]; then
+        say_oom "$name" "$memory"
     fi
     [ -z "$key" ] || trim_cache "$key" "$name"
     exit "$rc"
@@ -1052,16 +1075,16 @@ docker)
     # What follows is added before the client's own options.
     case "$sub" in
         build)     extra=(--label "taskcrane-session=$id" --iidfile "$ROOT/$id.iid") ;;
-        run)       extra=(--label "taskcrane-session=$id" "${limits[@]}") ;;
+        run)       extra=(--label "taskcrane-session=$id" --cidfile "$ROOT/$id.cid" "${limits[@]}") ;;
         ps|images) extra=(--filter "label=taskcrane-session=$id") ;;
         *)         extra=() ;;
     esac
     if [[ $sub == build || $sub == run ]]; then
         snapshot_images
-        rm -f -- "$ROOT/$id.iid"
-        trap 'rm -f -- "$ROOT/$id.iid"
+        rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
+        trap 'rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
             brief_docker ps -aq --filter "label=taskcrane-session=$id" |
-            xargs -r timeout -s KILL "$DOCKER_SECONDS" docker rm -f >/dev/null 2>&1 || true' EXIT
+            xargs -r timeout -s KILL "$DOCKER_SECONDS" docker rm -f -v >/dev/null 2>&1 || true' EXIT
     fi
     # After the list of images, so that `end` removes one that is pulled here.
     if [[ $sub == run && -n $run_image ]]; then
@@ -1078,6 +1101,10 @@ docker)
     if timed_out "$rc" "$start" "$left"; then
         echo "taskcrane-shell: docker exceeded ${secs}s and was killed" >&2
         rc=124
+    elif [[ $sub == run && $rc -ne 0 ]]; then
+        # Outside the workdir, like the ID of a build, so no job can change it.
+        cid=$(cat "$ROOT/$id.cid" 2>/dev/null) || true
+        [[ ! $cid =~ ^[0-9a-f]{64}$ ]] || say_oom "$cid" "$run_memory"
     fi
     [[ $sub != build || $rc -ne 0 ]] || tag_build
     exit "$rc"
@@ -1096,7 +1123,7 @@ end)
         mv -T -- "$ROOT/$id" "$ROOT/$id.ending"
     fi
     rm -f -- "${ROOT:?}/${id:?}.lock"
-    docker ps -aq --filter "label=taskcrane-session=$id" | xargs -r docker rm -f >/dev/null
+    docker ps -aq --filter "label=taskcrane-session=$id" | xargs -r docker rm -f -v >/dev/null
     docker images -a -q --filter "label=taskcrane-session=$id" | xargs -r docker rmi -f >/dev/null
     remove_session_images
     # The old name too: docker makes it when a container starts at this moment.
@@ -1105,7 +1132,7 @@ end)
     done
     # The lock again: a call that came in meanwhile makes a new one.
     rm -f -- "${ROOT:?}/${id:?}.lock" "${ROOT:?}/${id:?}.used" "${ROOT:?}/${id:?}.iid" \
-        "${ROOT:?}/${id:?}.cache"
+        "${ROOT:?}/${id:?}.cid" "${ROOT:?}/${id:?}.cache"
     ;;
 cache-clear)
     key=${args[1]:-}
@@ -1146,7 +1173,16 @@ status)
     else
         echo "firstboot=incomplete"
     fi
-    if timeout 2 docker info >/dev/null 2>&1; then echo "docker=ok"; else echo "docker=down"; fi
+    # Without a daemon `docker info -f` can succeed, with empty values.
+    info=$(timeout 2 docker info -f \
+        '{{.ServerVersion}}|{{.CgroupDriver}}|{{.MemoryLimit}}|{{.CPUCfsQuota}}|{{.PidsLimit}}' 2>/dev/null) || info=
+    if [ -n "${info%%|*}" ]; then
+        echo "docker=ok"
+        # Docker takes the limits of a job all the same when it cannot apply them.
+        if [[ $info == *'|true|true|true' && $info != *'|none|'* ]]; then echo "limits=ok"; else echo "limits=off"; fi
+    else
+        echo "docker=down"
+    fi
     echo "egress=$(egress_state)"
     free_mb=$(df -Pm "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')
     echo "disk_free_mb=${free_mb:-0}"

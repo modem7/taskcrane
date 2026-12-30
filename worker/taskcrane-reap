@@ -158,7 +158,7 @@ cache_keys() {
 docker ps -aq --filter "label=taskcrane-session" | while read -r c; do
     created=$(docker inspect -f '{{.Created}}' "$c" 2>/dev/null) || continue
     if [ "$(date -d "$created" +%s)" -lt "$cutoff" ]; then
-        docker rm -f "$c" >/dev/null || true
+        docker rm -f -v "$c" >/dev/null || true
     fi
 done
 # True when a session's last call began more than MAX_HOURS ago. The time is that
@@ -188,7 +188,7 @@ reap_session() { # SESSION
         fi
         rm -f -- "$session.lock"
         docker ps -aq --filter "label=taskcrane-session=${session##*/}" |
-            xargs -r docker rm -f >/dev/null || true
+            xargs -r docker rm -f -v >/dev/null || true
         # ID.used stays with what cannot be removed, so the next run tries again.
         [ ! -d "$session" ] || left+=("$session")
         [ ! -e "$session.ending" ] || remove_tree "$session.ending" || left+=("$session.ending")
@@ -205,7 +205,7 @@ done
 
 # From here on the workdir says whether a session is there, not a file's age: a
 # session makes it first and loses it first. ID.ending: `end` still reads the list.
-for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.used "$ROOT"/*.cache; do
+for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.cid "$ROOT"/*.used "$ROOT"/*.cache; do
     session=${file%.*}
     [ -d "$session" ] || [ -d "$session.ending" ] || rm -f -- "$file"
 done
