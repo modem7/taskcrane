@@ -41,6 +41,7 @@ STATE=/var/lib/taskcrane
 RUNNING=/run/taskcrane-install.running
 IMAGE_LIST=/etc/taskcrane/images
 CACHE_MAX_FILE=/etc/taskcrane/cache-max
+LIMITS_FILE=/etc/taskcrane/limits
 KEY_FILE=/etc/ssh/authorized_keys.d/worker
 DROP_IN=/etc/ssh/sshd_config.d/99-taskcrane.conf
 WORKER_HOME=/home/worker
@@ -280,6 +281,20 @@ install_files() {
         echo "$cache_max_gb" >"$CACHE_MAX_FILE.new"
         mv -f "$CACHE_MAX_FILE.new" "$CACHE_MAX_FILE"
     fi
+    # The owner's to edit, so one that is there stays. Read by the shell for each job.
+    [ -e "$LIMITS_FILE" ] || [ -L "$LIMITS_FILE" ] || cat >"$LIMITS_FILE" <<'EOT'
+# Limits for jobs. To set one, remove the "#" before it and change the value: no
+# spaces around "=", and no comment after it. It counts from the next job. A line that
+# is not valid stops every job until it is corrected.
+# Memory of one job, at least 6m. Default: 4g
+#memory=4g
+# CPUs of one job, never more than the machine has. Default: 4
+#cpus=4
+# Processes and threads of one job. Default: 512
+#pids=512
+# Longest time of one job in seconds; more than 7200 has no effect. Default: 7200
+#max_seconds=7200
+EOT
     # Images the worker keeps pulled, also read by the shell and the reaper. A
     # list that is there already may have been edited, so it stays.
     [ -f "$IMAGE_LIST" ] || printf '%s\n' "$JOB_IMAGE" "$BASE_IMAGE" >"$IMAGE_LIST"

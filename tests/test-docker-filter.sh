@@ -18,6 +18,7 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#"
     -e "s#^RELEASE_FILE=.*#RELEASE_FILE=$tmp/installed-release#"
     -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#"
+    -e "s#^LIMITS_FILE=.*#LIMITS_FILE=$tmp/etc/limits#"
     -e "s#^KB_PER_GB=.*#KB_PER_GB=100#"
     -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
@@ -681,6 +682,182 @@ printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
 check allow run --cpus 2 img
 called "run --label taskcrane-session=$id --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --pull never --cpus 2 id-of-img"
 check deny run --cpus 3 img
+
+# --- The owner's limits file --------------------------------------------------
+
+mkdir "$tmp/etc"
+limits_file=$tmp/etc/limits
+limits() { printf '%s\n' "$@" >"$limits_file"; }
+# Every job verb gets these limits. For put they come after --cap-drop.
+gives() { # MEMORY CPUS PIDS
+    local want="--security-opt no-new-privileges --memory $1 --cpus $2 --pids-limit $3" verb
+    for verb in put exec run; do
+        : >"$tmp/calls"
+        case "$verb" in
+            run) runs "docker $id 30" run img ;;
+            *) runs "$verb $id img" ;;
+        esac
+        grep -q -- "^run .*$want " "$tmp/calls" ||
+            fail "$verb: wanted $want with \"$(cat "$limits_file" 2>/dev/null)\": $(grep '^run' "$tmp/calls")"
+    done
+}
+# A file that is not valid stops the jobs, and nothing else.
+bad_limits() { # TEXT
+    local verb
+    : >"$tmp/calls"
+    says "taskcrane-shell: $1" "put $id img"
+    says "taskcrane-shell: $1" "exec $id img"
+    says "taskcrane-shell: $1" "docker $id 30" run img
+    says "taskcrane-shell: $1" "docker $id 30" build .
+    [ ! -s "$tmp/calls" ] || fail "a job with bad limits used docker: $(cat "$tmp/calls")"
+    for verb in ps images; do
+        run_verb "docker $id 30" "$verb"
+        [ "$rc" -eq 0 ] || fail "$verb with bad limits (rc $rc): $out"
+    done
+    runs "docker $id 30" logs mine
+}
+bad_line() { # LINE
+    limits "$1"
+    bad_limits "bad line in $limits_file: $1"
+}
+
+# nproc says 2, then 8.
+gives 4g 2 512
+printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
+gives 4g 4 512
+: >"$limits_file"
+gives 4g 4 512
+limits '# memory=1g' '' '#cpus=1' '   '
+gives 4g 4 512
+limits memory=1536m
+gives 1536m 4 512
+limits memory=6m
+gives 6m 4 512
+limits memory=16GiB
+gives 16GiB 4 512
+limits cpus=1.5
+gives 4g 1.5 512
+limits cpus=6
+gives 4g 6 512
+limits cpus=64
+gives 4g 8 512
+limits cpus=8.5
+gives 4g 8 512
+limits pids=9999999
+gives 4g 4 9999999
+# As an editor on Windows leaves it, with spaces at the end, without the last newline.
+printf 'memory=1g\r\n\r\n# x\r\ncpus=2 \t\r\npids=99' >"$limits_file"
+gives 1g 2 99
+printf 'pids=99\r' >"$limits_file"
+gives 4g 4 99
+printf 'pids=99\nmemory=9x' >"$limits_file"
+bad_limits "bad line in $limits_file: memory=9x"
+
+for line in memory memory= =1g =  'memory =1g' 'memory= 1g' ' memory=1g' ' # x' Memory=1g swap=1g \
+    build_memory=4g build_cpus=4 \
+    memory=5m memory=5.9m memory=6291455 memory=0 memory=-1 memory=1e9 memory=x memory=8192p 'memory=1g # x' \
+    cpus=0 cpus=0.0 cpus=. cpus=-1 cpus=1e1 cpus=x cpus=1,5 'cpus=1 --privileged' \
+    pids=0 pids=-1 pids=1.5 pids=012 pids=10000000 \
+    max_seconds=0 max_seconds=-1 max_seconds=1.5 max_seconds=060 max_seconds=1000000 max_seconds=5m '*' "\$(touch x)"; do
+    bad_line "$line"
+done
+limits pids=5 memory=1g pids=6
+bad_limits "bad line in $limits_file: pids=6"
+limits pids=5 pids=5
+bad_limits "bad line in $limits_file: pids=5"
+run_verb "status"
+[[ $rc -eq 0 && $out == *version=8* ]] || fail "status with bad limits (rc $rc): $out"
+run_verb begin
+[ "$rc" -eq 0 ] || fail "begin with bad limits (rc $rc): $out"
+new=$out
+HOME=$tmp SSH_ORIGINAL_COMMAND="get $new" bash "$shell" </dev/null 2>&1 | tar -t >/dev/null ||
+    fail "get with bad limits"
+run_verb "end $new"
+[ "$rc" -eq 0 ] || fail "end with bad limits (rc $rc): $out"
+run_verb "cache-clear all"
+[ "$rc" -eq 0 ] || fail "cache-clear with bad limits (rc $rc): $out"
+
+# There, but not to be read: never the defaults.
+limits memory=1g
+chmod 000 "$limits_file"
+# Root can read it all the same, unless it has no capabilities.
+[ -r "$limits_file" ] || bad_limits "cannot read $limits_file"
+chmod 644 "$limits_file"
+chmod 000 "$tmp/etc"
+[ -x "$tmp/etc" ] || bad_limits "cannot read $limits_file"
+chmod 755 "$tmp/etc"
+rm "$limits_file"
+mkdir "$limits_file"
+bad_limits "cannot read $limits_file"
+rmdir "$limits_file"
+ln -s missing "$limits_file"
+bad_limits "cannot read $limits_file"
+rm "$limits_file"
+# A link to a file is as good as the file.
+echo pids=7 >"$tmp/etc/real"
+ln -s real "$limits_file"
+gives 4g 4 7
+rm "$limits_file"
+
+# A client may ask for less than the owner's value, not for more.
+limits memory=1g cpus=1.5
+for value in 1g 1024m 512m; do check allow run --memory "$value" img; done
+for value in 1.1g 1025m 1073741825 4g; do check deny run --memory "$value" img; done
+says 'at most 1g' "docker $id 30" run --memory 2g img
+for value in 1.5 1; do check allow run --cpus "$value" img; done
+says 'at most 1.5' "docker $id 30" run --cpus 1.6 img
+limits memory=8g cpus=64
+check allow run --memory 8g --cpus 8 img
+says 'at most 8g' "docker $id 30" run --memory 8193m img
+says 'at most 8' "docker $id 30" run --cpus 9 img
+
+# max_seconds only lowers, for each of the verbs that have a limit.
+limits max_seconds=5
+start m1 "exec $id img 30"
+start m2 "exec $id img"
+start m3 "put $id img"
+for name in m1 m2 m3; do appears "$tmp/started.$name"; done
+sleep 6
+for name in m1 m2 m3; do
+    [ -e "$tmp/rc.$name" ] || sleep 3
+    finish "$name"
+    [[ $rc -eq 124 && $out == *'exceeded 5s'* && $out != *RAN* ]] || fail "$name: not stopped by max_seconds (rc $rc): $out"
+done
+start m4 "docker $id 7200" run img
+appears "$tmp/started.m4"
+sleep 7
+finish m4
+[[ $rc -eq 124 && $out == *'exceeded 5s'* && $out != *RAN* ]] || fail "m4: not stopped by max_seconds (rc $rc): $out"
+# What docker's timeout gets says how long a call may take.
+cat >"$tmp/bin/timeout" <<'STUB'
+#!/bin/bash
+[[ $* != *' docker run '* ]] || echo "$3" >"$HOME/timeout"
+exec /usr/bin/timeout "$@"
+STUB
+chmod +x "$tmp/bin/timeout"
+allows() { # MAX SECONDS VERB-LINE [ARGS...]: with max_seconds=MAX it gets SECONDS
+    local got
+    limits "max_seconds=$1"
+    [ -n "$1" ] || rm "$limits_file"
+    runs "${@:3}"
+    got=$(cat "$tmp/timeout")
+    # Up to 2 s go to what comes before.
+    [[ $got -le $2 && $got -ge $(($2 - 2)) ]] || fail "max_seconds=$1: $3 got ${got}s, want $2"
+}
+for max in '' 7200 999999; do
+    allows "$max" 600 "exec $id img"
+    allows "$max" 7200 "exec $id img 9999"
+    allows "$max" 7200 "put $id img"
+    allows "$max" 7200 "docker $id 7200" run img
+done
+allows 300 300 "exec $id img"
+allows 300 60 "exec $id img 60"
+allows 1000 600 "exec $id img"
+allows 1000 1000 "exec $id img 7200"
+allows 300 300 "put $id img"
+allows 300 300 "docker $id" run img
+rm "$tmp/bin/timeout" "$limits_file"
+printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
 
 # --- The session lock ---------------------------------------------------------
 

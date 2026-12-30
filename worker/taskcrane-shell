@@ -50,6 +50,9 @@
 #                      egress=blocked|open|down; release=x.y.z when the
 #                      installer recorded one; cache_max_gb=N, the limit of a
 #                      dependency cache)
+# The machine's owner can set the memory, CPUs, processes and longest time of a job
+# in /etc/taskcrane/limits (see read_limits). put, exec and docker's build and run
+# read it each time, and are refused while a line in it is not valid.
 # Jobs are kept off the local network by taskcrane-egress, which runs as root.
 # This shell cannot load its rules; it refuses work when they are not there.
 # One `docker` build or run has a session to itself; `exec` and `put` calls can
@@ -91,7 +94,8 @@ PUT_WAIT_SECONDS=120
 PUT_SECONDS=$MAX_SECONDS
 # For docker calls that only ask or clean up.
 DOCKER_SECONDS=30
-MAX_MEMORY_GB=4
+# The owner's limits for jobs. Without the file, or a setting in it, the default holds.
+LIMITS_FILE=/etc/taskcrane/limits
 # Dependency caches: $CACHE_ROOT/KEY, one for each project.
 CACHE_ROOT="$HOME/cache"
 CACHE_MAX_FILE=/etc/taskcrane/cache-max
@@ -436,23 +440,68 @@ resolve_image() { # IMAGE POLICY SECONDS [PLATFORM [--quiet]]
     [[ -z $owner || $owner == "$id" ]] || die "image $1 belongs to another session"
 }
 
-# Sets $cpus and $limits, for the containers that run a job's own code.
-set_limits() {
+# True when SIZE is one that docker takes for memory, from MIN to MAX.
+size_within() { # SIZE MIN MAX
+    [[ ${1,,} =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)([bkmgtp]?)(i?b)?$ ]] &&
+        LC_ALL=C awk -v size="${1,,}" -v min="${2,,}" -v max="${3,,}" '
+            function bytes(s) {
+                return s * 1024 ^ (match(s, /[bkmgtp]/) ? index("bkmgtp", substr(s, RSTART, 1)) - 1 : 0)
+            }
+            BEGIN { b = bytes(size); exit !(b >= bytes(min) && b <= bytes(max)) }'
+}
+
+# Sets $memory, $cpus, $pids and $max_seconds from the owner's file: key=value lines,
+# blank ones and comments. A file that is there but is not understood in full ends the
+# call: the owner wanted a limit, so the job must not run with another one. Not for use
+# in $(...), where that would end only the subshell.
+read_limits() {
+    local text='' line key value known='^(memory|cpus|pids|max_seconds)$' seen=' ' machine
+    memory=4g cpus=4 pids=512 max_seconds=$MAX_SECONDS
+    if [ -e "$LIMITS_FILE" ] || [ -L "$LIMITS_FILE" ]; then
+        if [ ! -f "$LIMITS_FILE" ] || ! text=$(cat -- "$LIMITS_FILE" 2>/dev/null); then
+            die "cannot read $LIMITS_FILE"
+        fi
+    elif [ -d "${LIMITS_FILE%/*}" ] && [ ! -x "${LIMITS_FILE%/*}" ]; then
+        # Whether the file is there cannot be seen.
+        die "cannot read $LIMITS_FILE"
+    fi
+    while IFS= read -r line; do
+        # With the CR that an editor on Windows leaves.
+        line=${line%"${line##*[![:space:]]}"}
+        [[ -n $line && $line != '#'* ]] || continue
+        key=${line%%=*} value=${line#*=}
+        [[ $line == *=* && $key =~ $known && $seen != *" $key "* ]] || die "bad line in $LIMITS_FILE: $line"
+        seen+="$key "
+        case "$key" in
+            # Docker's least, and what still fits in its number of bytes.
+            memory) size_within "$value" 6m 8191p ;;
+            cpus) [[ $value =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ && $value == *[1-9]* ]] ;;
+            pids) [[ $value =~ ^[1-9][0-9]{0,6}$ ]] ;;
+            max_seconds) [[ $value =~ ^[1-9][0-9]{0,5}$ ]] ;;
+        esac || die "bad line in $LIMITS_FILE: $line"
+        case "$key" in
+            memory) memory=$value ;;
+            cpus) cpus=$value ;;
+            pids) pids=$value ;;
+            # The client does not wait longer than MAX_SECONDS.
+            max_seconds) [ "$value" -ge "$MAX_SECONDS" ] || max_seconds=$value ;;
+        esac
+    done <<<"$text"
     # Docker refuses more CPUs than the machine has.
-    cpus=$(nproc)
-    [ "$cpus" -le 4 ] || cpus=4
+    machine=$(nproc)
+    if LC_ALL=C awk -v n="$cpus" -v max="$machine" 'BEGIN { exit !(n > max) }'; then cpus=$machine; fi
+}
+
+# Sets $limits from what read_limits found, for every container of a job.
+set_limits() {
     limits=(--security-opt no-new-privileges
-        --memory "${MAX_MEMORY_GB}g" --cpus "$cpus" --pids-limit 512)
+        --memory "$memory" --cpus "$cpus" --pids-limit "$pids")
 }
 
 # The last --memory or --cpus wins, so a value from the client replaces ours. To
 # docker 0 means no limit, and it rounds a fraction of a byte down to 0.
 check_memory() { # OPTION VALUE
-    if ! [[ ${2,,} =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)([bkmgtp]?)(i?b)?$ ]] ||
-        ! LC_ALL=C awk -v n="${BASH_REMATCH[1]}" -v unit="${BASH_REMATCH[2]:-b}" -v max="$MAX_MEMORY_GB" \
-            'BEGIN { b = n * 1024 ^ (index("bkmgtp", unit) - 1); exit !(b >= 1 && b <= max * 1024 ^ 3) }'; then
-        die "docker option $1 $2 is not allowed: at most ${MAX_MEMORY_GB}g"
-    fi
+    size_within "$2" 1b "$memory" || die "docker option $1 $2 is not allowed: at most $memory"
 }
 check_cpus() { # OPTION VALUE
     if ! [[ $2 =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] ||
@@ -826,15 +875,16 @@ workdir() {
 check_image() { [[ ${1:-} =~ ^[a-z0-9][a-z0-9._/:@-]{0,199}$ ]] || die "bad image name"; }
 
 # Prints the limit in seconds: a plain positive integer, clamped to the maximum.
+# After read_limits, which sets that.
 job_seconds() {
     local s=${1:-}
     if [[ $s =~ ^[0-9]{1,6}$ ]] && [ "$((10#$s))" -gt 0 ]; then
         s=$((10#$s))
-        [ "$s" -le "$MAX_SECONDS" ] || s=$MAX_SECONDS
-        echo "$s"
     else
-        echo "$DEFAULT_SECONDS"
+        s=$DEFAULT_SECONDS
     fi
+    [ "$s" -le "$max_seconds" ] || s=$max_seconds
+    echo "$s"
 }
 
 # Sets $name for a container that is removed when this shell exits. Removing by
@@ -875,10 +925,14 @@ put)
     workdir
     image=${args[2]:-}
     check_image "$image"
+    read_limits
+    set_limits
+    secs=$PUT_SECONDS
+    [ "$secs" -le "$max_seconds" ] || secs=$max_seconds
     take_lock -s "$PUT_WAIT_SECONDS"
     require_egress
     refresh_image "$image" "$PULL_SECONDS"
-    resolve_image "$image" missing "$PUT_SECONDS"
+    resolve_image "$image" missing "$secs"
     # Again: `end` can come during the pull, and docker makes a missing folder.
     workdir
     container_name
@@ -886,13 +940,13 @@ put)
     start=$SECONDS
     # Extract inside a container that sees only the workdir, so a symlink in
     # the archive resolves in the container's filesystem, never on this host.
-    timeout -s KILL "$PUT_SECONDS" docker run --rm -i \
+    timeout -s KILL "$secs" docker run --rm -i \
         --name "$name" --label "taskcrane-session=$id" \
-        --network none --cap-drop ALL --security-opt no-new-privileges \
+        --network none --cap-drop ALL "${limits[@]}" \
         -v "$ROOT/$id:/work" -w /work \
         --pull never "$image_id" tar -x -f - --no-same-owner -C /work || rc=$?
-    if timed_out "$rc" "$start" "$PUT_SECONDS"; then
-        echo "taskcrane-shell: put exceeded ${PUT_SECONDS}s and was killed" >&2
+    if timed_out "$rc" "$start" "$secs"; then
+        echo "taskcrane-shell: put exceeded ${secs}s and was killed" >&2
         rc=124
     fi
     exit "$rc"
@@ -901,6 +955,8 @@ exec)
     workdir
     image=${args[2]:-}
     check_image "$image"
+    read_limits
+    set_limits
     secs=$(job_seconds "${args[3]:-}")
     called=$SECONDS
     take_lock -s "$secs"
@@ -928,7 +984,6 @@ exec)
     # On expiry timeout kills the docker client with KILL (it ignores TERM) and
     # the trap above removes the container, whose PID 1 (sh) would ignore TERM.
     rc=0
-    set_limits
     start=$SECONDS
     left=$(seconds_left "$secs" "$called")
     timeout -s KILL "$left" docker run --rm -i --sig-proxy=false \
@@ -945,7 +1000,6 @@ exec)
     ;;
 docker)
     workdir
-    secs=$(job_seconds "${args[2]:-}")
     # The arguments are NUL-separated on stdin, so no quoting problems.
     dargs=()
     while IFS= read -r -d '' a; do dargs+=("$a"); done
@@ -955,6 +1009,12 @@ docker)
         build|run|images|ps|logs) ;;
         *) die "docker $sub is not allowed" ;;
     esac
+    # ps, images and logs run no job, so a bad file does not stop them.
+    max_seconds=$MAX_SECONDS
+    case "$sub" in
+        build|run) read_limits ;;
+    esac
+    secs=$(job_seconds "${args[2]:-}")
     called=$SECONDS
     # ps, images and logs only look, so they neither wait for a run or build nor
     # clean up after one, and leave the list of images to the first of those.
@@ -965,11 +1025,12 @@ docker)
     # Only now: the client decides how long the read above takes, another call how
     # long the lock takes, and the rules or the mode can change meanwhile.
     require_egress
-    set_limits
     # Only known options pass (see check_run_args and check_build_args): the
     # rootless Docker is the only thing between a job and this machine's files.
     case "$sub" in
-        run) check_run_args "${dargs[@]:1}" ;;
+        run)
+            set_limits
+            check_run_args "${dargs[@]:1}" ;;
         build)
             # The lock ends with the call that took it. A container can outlive
             # that call, when it was killed, and still change the build's paths.
