@@ -19,6 +19,10 @@ The worker changes need a worker upgraded with `install.sh --upgrade`.
 - A `docker run --cpus` below 0.01 is raised to 0.01.
 - `exec` and `docker run` containers are removed by the worker after the call instead of with `--rm`. If a call ends abnormally, a stopped container can stay until the session's next `docker run` or `build`, `end` or the clean-up.
 
+### Fixed
+
+- The worker removes a container's anonymous volumes, such as for an image's `VOLUME`, with the container. Volumes that v0.7.0 or earlier left are not removed.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added

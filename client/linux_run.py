@@ -549,8 +549,8 @@ def health_problems(st: dict[str, str]) -> list[tuple[str, str]]:
         found.append(("FAIL", "egress is unexpected on the worker"))
     # Absent on an older worker, and while docker is down.
     if st.get("limits") == "off":
-        found.append(("warn", "the worker ignores resource limits: its Docker cannot limit "
-                              "memory, CPU or processes"))
+        found.append(("warn", "the worker cannot apply resource limits (memory, CPU or "
+                              "processes): jobs may run without them or be refused"))
     elif st.get("limits") == "unexpected":
         found.append(("warn", "limits is unexpected on the worker"))
     # Absent on an older worker: nothing to compare with.

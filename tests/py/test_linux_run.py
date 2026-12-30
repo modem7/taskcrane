@@ -464,9 +464,9 @@ def test_doctor_warns_when_limits_are_off(worker, pinned, monkeypatch, capfd):
     monkeypatch.setenv("FAKE_STATUS", status_with("limits=off\n"))
     assert lr.parse_status("limits=off\n") == {"limits": "off"}
     code, out, _ = run(capfd, "doctor")
-    assert code == 0 and "FAIL" not in out and "warn" in out and "ignores resource limits" in out
+    assert code == 0 and "FAIL" not in out and "warn" in out and "cannot apply resource limits" in out
     code, out, _ = run(capfd, "doctor", "--line")
-    assert code == 0 and out.count("\n") == 1 and "ignores resource limits" in out
+    assert code == 0 and out.count("\n") == 1 and "cannot apply resource limits" in out
 
 
 # An older worker has no such line.

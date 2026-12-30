@@ -1271,7 +1271,7 @@ status)
         '{{.ServerVersion}}|{{.CgroupDriver}}|{{.MemoryLimit}}|{{.CPUCfsQuota}}|{{.PidsLimit}}' 2>/dev/null) || true
     if [ -n "${info%%|*}" ]; then
         echo "docker=ok"
-        # Docker takes the limits of a job all the same when it cannot apply them.
+        # When it cannot apply a limit, docker runs the job without it or refuses it.
         if [[ $info == *'|true|true|true' && $info != *'|none|'* ]]; then
             echo "limits=ok"
         elif [[ $info == *'|'*'|'*'|'*'|'?* ]]; then

@@ -84,7 +84,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
 - A stopped container that an abnormal end of a call left keeps what the job wrote in it until the session's next `docker run` or `build`, `end` or the clean-up.
-- Data in an image's `VOLUME` can stay on the worker after `end`, and the clean-up does not remove it.
+- Anonymous volumes, such as for an image's `VOLUME`, go with their container (`worker/taskcrane-shell`, `worker/taskcrane-reap`; `tests/test-docker-filter.sh` and `tests/test-reap-disk.sh` check the removal command, not real Docker). Those that v0.7.0 or earlier left stay, because nothing here prunes old volumes.
 
 **The network**
 
@@ -149,7 +149,6 @@ Do not upgrade a compromised worker; make a new one.
 | Shared image names serve another session's image to `FROM` | M9: close |
 | Shared build cache | M9: close, or offer a build without the shared cache |
 | Shared network between sessions | M9: give each session its own network |
-| Volumes stay after `end` | M9: remove them with their container |
 | Protections with no test (see the tables above) | M9: add tests |
 | No record of blocked network attempts | M9: optional log |
 | `worker`'s folder first on `PATH`, at upgrade too | M9: use system paths for system programs. This does not contain an escape |

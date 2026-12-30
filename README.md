@@ -437,11 +437,12 @@ Write one `key=value` on each line, without spaces around `=` and without a comm
 **Builds** have no limit of their own, only one cap that all builds share, and only once you set `build_memory` or `build_cpus`. It does not cover `exec` or `docker run` containers, and it has no process limit.
 
 - It also covers the Docker daemons, with what they do for other jobs. Leave memory for them: when it runs out, any build can fail, and running jobs can be affected.
-- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if the cap has no effect.
+- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if no cap is in force.
+- The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again.
 - After you remove a build key, the next build sets "no limit" on `app.slice`. That hides a limit of your own on `app.slice` until the user manager restarts, for example at a reboot.
 - A failed build says `the build ran out of memory (limit 8g, shared by all builds)` when a process under the cap was killed for want of memory while it ran, which another build can have caused. This message is best effort too.
 
-`linux-run doctor` warns if the worker's Docker cannot limit memory, CPU or processes, so that jobs would run without these limits.
+`linux-run doctor` warns if the worker's Docker cannot limit memory, CPU or processes: jobs may then run without these limits or be refused.
 
 ## Sessions
 
