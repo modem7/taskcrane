@@ -492,6 +492,23 @@ done
 client --image tc-e2e-own put "$a" --src "$tmp/own" || die "put with a session's own image failed"
 own_build "$a" 'FROM ubuntu:24.04 AS TC-e2e-own\nRUN echo stage >/own\nFROM tc-e2e-own\nRUN grep -x stage /own\n' --no-cache
 [ "$rc" -eq 0 ] || die "an image took the place of a stage of the same name"
+# A stage may have the name of the image that it comes from, when that has another tag.
+own_build "$a" "FROM tc-e2e-own:1.0 AS tc-e2e-own\nRUN grep -x $a /own && echo stage >/own\nFROM tc-e2e-own\nRUN grep -x stage /own\n" --no-cache
+[ "$rc" -eq 0 ] || die "a stage with the name of its image: not the session's own ($rc)"
+# The image's ID in FROM, for its own session only.
+own_id=$(client docker --id "$a" -- images -q --no-trunc tc-e2e-own:1.0)
+[[ $own_id == sha256:* ]] || die "no ID of the session's own image: $own_id"
+for name in tc-e2e-own:1.0 tc-e2e-own docker.io/library/tc-e2e-own:1.0; do
+    own_build "$a" "FROM $name@$own_id\nRUN grep -x $a /own\n" --no-cache
+    [ "$rc" -eq 0 ] || die "a build FROM $name@$own_id: not the session's own ($rc)"
+    own_build "$b" "FROM $name@$own_id\nRUN grep -x $a /own\n" --no-cache
+    [ "$rc" -ne 0 ] || die "a build FROM $name@$own_id got another session's image"
+done
+# A name that only docker's tag would refuse does not break the builds after it.
+rc=0
+client docker --id "$a" -- build -t ghcr.io//tc-e2e-own . 2>"$tmp/err" || rc=$?
+cat "$tmp/err" >&2
+[ "$rc" -eq 2 ] || die "a tag with an empty part: want exit 2, got $rc"
 for line in 'FROM tc-e2e-app' 'FROM scratch\nCOPY --from=tc-e2e-app /built /'; do
     own_build "$b" "$line\n"
     [ "$rc" -ne 0 ] || die "$line: a build got another session's image"
@@ -504,7 +521,16 @@ for line in 'FROM tc-e2e-app' 'FROM scratch\nCOPY --from=tc-e2e-app /built /'; d
 done
 [ "$(client docker --id "$a" -- images -q tc-e2e-own:1.0 | wc -l)" -eq 1 ] || die "docker images does not find a session's own name"
 [ -z "$(client docker --id "$b" -- images -q tc-e2e-app)" ] || die "docker images shows another session's image"
+client docker --id "$b" -- run tc-e2e-own sleep 300 >/dev/null 2>&1 &
+sleeper=$!
+for _ in $(seq 1 30); do
+    left=$(client docker --id "$b" -- ps -q --filter ancestor=tc-e2e-own)
+    [ -z "$left" ] || break
+    sleep 1
+done
+[ -n "$left" ] || die "docker ps does not find a container by the session's own image name"
 client end "$b"
+wait "$sleeper" || true
 left=$(worker_docker images --format '{{.Repository}}:{{.Tag}}' | grep -F "tc.invalid/$b/") || true
 [ -z "$left" ] || die "names left after end: $left"
 [ "$(client docker --id "$a" -- run localhost:5000/tc-e2e-own:1 cat /own)" = "$a" ] || die "the names went with another session's"

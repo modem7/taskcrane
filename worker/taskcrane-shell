@@ -434,13 +434,29 @@ refresh_image() { # IMAGE SECONDS
 # True when docker takes the first part of an image name for a registry.
 is_registry() { [[ $1 == *[.:]* || $1 == localhost || $1 != "${1,,}" ]]; }
 
+# What docker takes as the path in an image name.
+REPO_PATH='[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*'
+REPO_PATH="$REPO_PATH(/$REPO_PATH)*"
+
+# True when docker takes $repo from name_image as the name of an image: a path of at most
+# 255 characters, after a registry or not.
+is_repo() {
+    local label='[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?' path=$repo
+    [[ $repo =~ ^(($label(\.$label)*|\[[a-fA-F0-9:]+])(:[0-9]+)?/)?$REPO_PATH$ ]] || return 1
+    if [[ $repo != */* ]]; then
+        path=library/$repo
+    elif is_registry "${repo%%/*}"; then
+        path=${repo#*/}
+    fi
+    [ "${#path}" -le 255 ]
+}
+
 # Sets $repo to an image name as docker shows it, without the default registry and the
 # tag, and $tag to its tag. Sets $private to the name under which docker has such an image
 # of this session; ".invalid" is never a registry. Docker takes no port and no capitals
 # inside a path, and at most 255 characters after the registry: such a name goes by its
 # hash.
 name_image() { # IMAGE
-    local part='[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*'
     repo=${1%%@*} tag=latest
     if [[ ${repo##*/} == *:* ]]; then tag=${repo##*:} repo=${repo%:*}; fi
     if [[ $repo == docker.io/* || $repo == index.docker.io/* ]]; then
@@ -450,7 +466,7 @@ name_image() { # IMAGE
     fi
     [[ $repo == library/*/* ]] || repo=${repo#library/}
     private=tc.invalid/$id/n/$repo
-    if [[ ! $repo =~ ^$part(/$part)*$ || ${#private} -gt 266 ]]; then
+    if [[ ! $repo =~ ^$REPO_PATH$ || ${#private} -gt 266 ]]; then
         private=tc.invalid/$id/h/$(printf %s "$repo" | sha256sum | cut -c1-32)
     fi
     if [[ $1 == *@* ]]; then private+=@${1#*@}; else private+=:$tag; fi
@@ -821,15 +837,16 @@ check_logs_args() {
     dargs[at]=$cid
 }
 
-# `docker images`: a name or a pattern for names, also in a filter, is changed to the
-# session's own names when it finds one of those.
-map_images_args() {
-    local i before='' lead name
+# `docker images` and `docker ps`: a name or a pattern for names, also in a filter, is
+# changed to the session's own names when it finds one of those.
+map_image_args() {
+    local i before='' lead name filter='^((--filter=|-[aq]*f=?)?(reference|before|since)=)(.+)$'
+    [ "$sub" = images ] || filter='^((--filter=|-[aqls]*f=?)?(ancestor)=)(.+)$'
     for i in "${!dargs[@]}"; do
         lead='' name=${dargs[i]}
-        if [[ $name =~ ^((--filter=|-[aq]*f=?)?(reference|before|since)=)(.+)$ ]]; then
+        if [[ $name =~ $filter ]]; then
             lead=${BASH_REMATCH[1]} name=${BASH_REMATCH[4]}
-        elif [[ $i -eq 0 || $name == -* || $before =~ ^(--filter|--format|-[aq]*f)$ ]]; then
+        elif [[ $sub == ps || $i -eq 0 || $name == -* || $before =~ ^(--filter|--format|-[aq]*f)$ ]]; then
             before=$name
             continue
         fi
@@ -941,10 +958,11 @@ check_build_args() {
                 continue ;;
             --tag|-t)
                 check_tag "$val"
-                # Docker would say so only after the build, and of a digest or an ID as
-                # the name not at all, as it gets the private name.
-                [[ $val != *@* && $repo != sha256 && ! $val =~ ^[0-9a-f]{64}$ &&
-                    $(brief_docker image inspect "$val" 2>&1 >/dev/null) != *'invalid reference format'* ]] ||
+                # Docker would say so only after the build, and of some names not at all,
+                # as it gets the private one: a digest, an ID, or a//b, that it looks for
+                # as a/b. A name that is not valid would fail every later build.
+                [[ $val != *@* && $repo != sha256 && ! $val =~ ^[0-9a-f]{64}$ ]] && is_repo &&
+                    [[ $(brief_docker image inspect "$val" 2>&1 >/dev/null) != *'invalid reference format'* ]] ||
                     die "docker tag $val is not valid"
                 build_tags+=("$val")
                 continue ;;
@@ -991,14 +1009,15 @@ check_build_args() {
 }
 
 # Sets $contexts to the options that make a build find the session's own images by the
-# names it gave them. Such an option also replaces a stage of that name, so the names of
-# the Dockerfile's stages are left out; without a list of those there is no build. With
-# --pull the client asks for the registry's images.
+# names it gave them, also with the image's ID as the digest. For the tag latest such an
+# option also replaces a stage of that name, so those of the Dockerfile's stages are left
+# out; without a list of the stages there is no build. With --pull the client asks for the
+# registry's images.
 set_contexts() { # LIMIT CALLED
-    local names name ref list stages start left rc=0
+    local names name ref image list stages start left form forms rc=0
     contexts=()
     [ -z "$build_pull" ] || return 0
-    names=$(brief_docker images --filter "label=taskcrane-session=$id" --format '{{.Repository}}:{{.Tag}}') ||
+    names=$(brief_docker images --filter "label=taskcrane-session=$id" --format '{{.Repository}}:{{.Tag}} {{.ID}}' --no-trunc) ||
         die "docker did not answer"
     names=$(grep -F "tc.invalid/$id/" <<<"$names" | sort -u) || return 0
     start=$SECONDS
@@ -1018,17 +1037,25 @@ set_contexts() { # LIMIT CALLED
     rm -f -- "${ROOT:?}/${id:?}.iid"
     # Quotes inside a string of the JSON have a backslash, so this finds only keys.
     stages=$(grep -oE '"name": *"[^"]*"' <<<"$list" | cut -d'"' -f4) || true
-    while read -r ref; do
+    while read -r ref image; do
         name=${ref#tc.invalid/"$id"/n/}
         if [ "$name" = "$ref" ]; then
             name=$(awk -v ref="$ref" '$1 == ref { print $2; exit }' "$ROOT/$id.names") || die "cannot read the names that this session gave"
         fi
         repo=${name%:*}
-        if grep -qixF -- "$repo" <<<"$stages"; then continue; fi
         # The frontend does not take capitals, or "_" in a registry: the build would fail.
-        if [[ $repo != "${repo,,}" || ($repo == */* && ${repo%%/*} == *_* && ${repo%%/*} == *.*) ]]; then continue; fi
-        contexts+=(--build-context "$name=docker-image://$ref")
-        [[ $name != *:latest ]] || contexts+=(--build-context "$repo=docker-image://$ref")
+        # It shortens docker.io/a.b/c to a.b/c, which is another registry's.
+        if [[ $repo != "${repo,,}" || ($repo == */* && ${repo%%/*} == *_* && ${repo%%/*} == *.*) || $repo == docker.io/* ]]; then
+            continue
+        fi
+        forms=("$name@$image")
+        if [[ $name != *:latest ]]; then
+            forms+=("$name")
+        else
+            forms+=("$repo@$image")
+            grep -qixF -- "$repo" <<<"$stages" || forms+=("$name" "$repo")
+        fi
+        for form in "${forms[@]}"; do contexts+=(--build-context "$form=docker-image://$ref"); done
     done <<<"$names"
 }
 
@@ -1327,7 +1354,7 @@ docker)
             # After the client's options: docker uses the last value of an arg. The
             # frontend puts the second one before the id of every cache mount.
             fixed_args=("${FRONTEND[@]}" --build-arg "BUILDKIT_CACHE_MOUNT_NS=$id" --policy disabled=true) ;;
-        images) map_images_args ;;
+        ps|images) map_image_args ;;
         logs) check_logs_args "${dargs[@]:1}" ;;
     esac
     cd "$ROOT/$id"

@@ -127,7 +127,7 @@ case "$1" in
                 [ "$(cat "$f")" = "${BASH_REMATCH[2]}" ] || continue
                 # shellcheck disable=SC2053
                 if [ "${BASH_REMATCH[3]}" = format ]; then
-                    echo "$f"
+                    if [[ $* == *--no-trunc* ]]; then echo "$f sha256:$(printf 'e%.0s' {1..64})"; else echo "$f eeeeeeeeeeee"; fi
                 elif [[ $f == $want || ${f%:*} == $want ]]; then
                     echo 0a1b2c
                 fi
@@ -821,6 +821,19 @@ digest=sha256:$(printf 'd%.0s' {1..64})
 for name in "app@$digest" "$digest" sha256 sha256:1 "${digest#*:}"; do
     says 'is not valid' "docker $id 30" build -t "$name" .
 done
+# These docker looks for as if they were names, and only its tag refuses them. A hash of
+# one would give every later build a context that fails it.
+for name in ghcr.io//app a//b foo/ foo/:1 /foo library//app docker.io//app docker.io/ ghcr.io/ host:5000/ host:x/app \
+    host:/app -host.a/app a..b/app:1 localhost:5000/a//b localhost:5000/-a localhost:5000/a_-b a:b:c ghcr.io/a.. \
+    docker.io/localhost:5000/x "a$(printf 'a%.0s' {1..247})" "ghcr.io/$(printf 'a%.0s' {1..256})"; do
+    says 'is not valid' "docker $id 30" build -t "$name" .
+done
+if grep -E '^(build|tag)' "$tmp/calls"; then fail "built for a name that is not valid"; fi
+# These are names.
+stored "${long}aaaaaaaaaaa:1" "$(hashed "${long}aaaaaaaaaaa" 1)"
+stored "ghcr.io/${long}aaaaaaaaaaaaaaaaaaa:1" "$(hashed "ghcr.io/${long}aaaaaaaaaaaaaaaaaaa" 1)"
+for name in '[2001:db8::1]:5000/app' a-b.C.d:5000/x/y__z--1 LOCALHOST/app; do stored "$name:1" "$(hashed "$name" 1)"; done
+: >"$tmp/calls"
 # Only the shell makes and uses private names.
 for call in "put $id" "exec $id"; do says 'is not allowed' "$call $ours/app:latest"; done
 says 'is not allowed' "docker $id 30" run "$ours/app:latest"
@@ -877,8 +890,8 @@ check allow build -t app .
 check deny build -t docker.io/library/app:latest -t ubuntu .
 rm "$tmp/img/app"
 
-# A build finds them by a named context for each. That would also replace a stage of the
-# same name, so the Dockerfile's stages are listed first, and their names left out.
+# A build finds them by named contexts. One for the tag latest would also replace a stage
+# of the same name, so the Dockerfile's stages are listed first, and those left out.
 contexts() { # WANT ARGS...: the build gets exactly these named contexts
     : >"$tmp/calls"
     runs "docker $id 30" build "${@:2}"
@@ -890,21 +903,31 @@ rm -rf "$tmp/img/tc.invalid"
 contexts '' .
 [ -z "$(lists)" ] || fail "listed the stages for a session without images"
 TARGETS='{"targets": [{"name": "x"}]}' runs "docker $id 30" build -t a -t a:1.0 -t b:2 -t localhost:5000/c:1 \
-    -t Host/d:1 -t a_b.c/d:1 -t my_org/e:1 -t ghcr.io/x/f:1 .
-all="a=docker-image://$ours/a:latest
-a:latest=docker-image://$ours/a:latest
-a:1.0=docker-image://$ours/a:1.0
-b:2=docker-image://$ours/b:2
-localhost:5000/c:1=docker-image://$(hashed localhost:5000/c 1)
-my_org/e:1=docker-image://$ours/my_org/e:1
-ghcr.io/x/f:1=docker-image://$ours/ghcr.io/x/f:1"
+    -t Host/d:1 -t a_b.c/d:1 -t my_org/e:1 -t ghcr.io/x/f:1 -t z -t foo.bar/x:2 -t docker.io/foo.bar/x:1 .
+image=sha256:$(printf 'e%.0s' {1..64})
+# Docker's short form of docker.io/foo.bar/x is another registry's name, so it has none.
+all=$(while read -r name ref; do printf '%s=docker-image://%s\n' "$name" "$ref" "$name@$image" "$ref"; done <<EOF
+a $ours/a:latest
+a:latest $ours/a:latest
+a:1.0 $ours/a:1.0
+b:2 $ours/b:2
+localhost:5000/c:1 $(hashed localhost:5000/c 1)
+my_org/e:1 $ours/my_org/e:1
+ghcr.io/x/f:1 $ours/ghcr.io/x/f:1
+z $ours/z:latest
+z:latest $ours/z:latest
+foo.bar/x:2 $ours/foo.bar/x:2
+EOF
+)
 contexts "$all" .
 export TARGETS='{ "targets": [
-    { "name": "A", "default": true, "description": "say \"name\": \"b\" or", "base": "f:1" },
+    { "name": "A", "default": true, "description": "say \"name\": \"z\" or", "base": "f:1" },
     { "base": "b:2" }, { "name": "e" } ], "sources": [ "Yg==" ] }'
-contexts "$(grep -v '^a[=:]' <<<"$all")" .
+# Other tags and digests replace no stage.
+unstaged=$(grep -v -e '^a=' -e '^a:latest=' <<<"$all")
+contexts "$unstaged" .
 # The list is made from the same files and arguments, and with the same frontend.
-contexts "$(grep -v '^a[=:]' <<<"$all")" -q --no-cache --target e --label l=1 --platform linux/amd64 -t g -f Dockerfile --build-arg A=1 .
+contexts "$unstaged" -q --no-cache --target e --label l=1 --platform linux/amd64 -t g -f Dockerfile --build-arg A=1 .
 fixed="--build-arg BUILDKIT_SYNTAX=$frontend --build-arg BUILDKIT_CACHE_MOUNT_NS=$id --policy disabled=true"
 [ "$(lists)" = "build -f ./Dockerfile --build-arg A=1 $fixed --call=targets,format=json -- ." ] ||
     fail "the list of stages: $(lists)"
@@ -947,6 +970,16 @@ shows "--filter reference=$ours/a --format a" --filter reference=a --format a
 shows "--filter=reference=$ours/a -aqf before=$ours/a:1.0 -fsince=$ours/b:2" \
     --filter=reference=a -aqf before=a:1.0 -fsince=b:2
 shows "a:3 --filter label=a -f dangling=true" a:3 --filter label=a -f dangling=true
+# So does the filter of `docker ps` for an image.
+lists_jobs() { # WANT ARGS...
+    : >"$tmp/calls"
+    run_verb "docker $id 30" ps "${@:2}"
+    called "ps --filter label=taskcrane-session=$id $1"
+}
+lists_jobs "-a --filter ancestor=$ours/a" -a --filter ancestor=a
+lists_jobs "--filter=ancestor=$ours/a:1.0 -aqf ancestor=$ours/b:2" --filter=ancestor=a:1.0 -aqf ancestor=docker.io/library/b:2
+lists_jobs "-f ancestor=$(hashed localhost:5000/c 1)" -f ancestor=localhost:5000/c:1
+lists_jobs "-f ancestor=a:3 --filter name=a --format a -n 1" -f ancestor=a:3 --filter name=a --format a -n 1
 rm -rf "$tmp/img/tc.invalid"
 
 # --- Limits of docker run -----------------------------------------------------
