@@ -57,7 +57,8 @@ usage() {
 usage: sudo ./install.sh --key <public-key-file> [--allow-lan] [--cache-max-gb N]
        sudo ./install.sh --upgrade [--cache-max-gb N]
        sudo ./install.sh --uninstall
-  --key        the public ssh key that may use the worker
+  --key        the public ssh key that may use the worker. Over an older
+               worker it can restart Docker once, which stops running jobs.
   --allow-lan  let jobs reach the local network. Without it they cannot; a
                later --key run without it turns the filter back on.
   --cache-max-gb
