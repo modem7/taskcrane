@@ -6,8 +6,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 The worker changes need a worker upgraded with `install.sh --upgrade`.
 
+### Added
+
+- An optional log of the connections that the network filter blocks, off by default. A file of root's, `/etc/taskcrane/egress-log`, turns it on, and `journalctl -k` shows it. The addresses that jobs try are then in the worker's kernel log. See [Network access](README.md#network-access).
+- Tests for the key's restrictions, the worker's checks of verbs, session ids and image names, links in an archive that `put` unpacks, and a container's root being `worker` outside it.
+
 ### Changed
 
+- `doctor --line` names a project's config file by its path from the current folder, not its full path. `doctor` and `doctor --line --json` still give the full path.
 - `exec` and `docker run` jobs are on a network of their session's own instead of Docker's default one. The installer gives Docker the address range `10.201.0.0/16` for these, enough for about 255 open sessions, unless a `daemon.json` or a `--default-address-pool` flag is there already (Docker's own ranges are enough for about 30). Jobs of new sessions are refused when the range is used up.
 - The first run of the installer over an older worker restarts Docker when it adds that range, with `--key` too, so running jobs stop.
 - A name given with `docker build -t` is the session's own. `docker images` shows it as `tc.invalid/...`; `run`, `exec`, `put`, `FROM` and `COPY --from` find it by the name given. A name that another session uses is no longer refused.
@@ -17,6 +23,7 @@ The worker changes need a worker upgraded with `install.sh --upgrade`.
 ### Security
 
 - Job code of one session could reach a service that another's job ran, and could give an image a name that another's `FROM` used. Both are closed for `exec` and `docker run` jobs and for names given with `-t`. What sessions still share is in the [threat model](docs/threat-model.md).
+- The installer and the worker's scripts are hardened in how they find and run programs.
 
 ## [0.8.0] - 2026-12-30
 

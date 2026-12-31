@@ -227,7 +227,7 @@ sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
 
 [Behind a proxy](#behind-a-proxy), use `sudo --preserve-env=http_proxy,https_proxy,no_proxy`.
 
-It needs a finished install, and no `--key`. Your keys, the filter setting, the cache limit, the limits file, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+It needs a finished install, and no `--key`. Your keys, the filter setting, the setting for its log, the cache limit, the limits file, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
 
 **Uninstall the worker.** On the worker, from a release that has the option:
 
@@ -235,7 +235,7 @@ It needs a finished install, and no `--key`. Your keys, the filter setting, the 
 sudo ./install.sh --uninstall
 ```
 
-It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists and your limits file. The apt packages stay; it lists them. If it fails, run it again.
+It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists, your limits file and the setting for the filter's log. The apt packages stay; it lists them. If it fails, run it again.
 
 **Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`. For the plugin, run `claude plugin marketplace remove taskcrane`.
 
@@ -379,6 +379,23 @@ sudo systemctl restart taskcrane-egress
 ```sh
 sudo ./install.sh --key <public-key-file> --allow-lan
 ```
+
+**Log blocked connections.** Off by default, and not in v0.8.0 or earlier. To turn it on, make a file on the worker, as root, and load the rules again:
+
+```sh
+sudo touch /etc/taskcrane/egress-log
+sudo systemctl restart taskcrane-egress
+```
+
+Then read the kernel log:
+
+```sh
+sudo journalctl -k -g taskcrane-blocked
+```
+
+`DST=` and `DPT=` are the address and port that a job tried. `SRC=` is the worker's own address: a line does not say which job or session it was. At most 30 packets a minute are logged after the first 30, for all jobs together, and one connection makes several, so busy jobs can hide others.
+
+With the log on, the addresses that jobs try are in the worker's kernel log, for whoever can read that log and for as long as the system keeps it. To turn it off, remove the file and restart the service again; what is in the log stays. The file counts, not what is in it. One that root does not own, a link or a folder leaves the log off, with a message in the journal. `--upgrade` keeps the file and `--uninstall` removes it. If the kernel cannot log, the filter is loaded without the log, with a message in the journal of `taskcrane-egress`.
 
 `sudo taskcrane-egress show` prints the rules.
 
