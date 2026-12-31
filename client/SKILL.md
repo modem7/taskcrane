@@ -105,7 +105,7 @@ The args after `--` go to the worker's own rootless Docker through its `docker` 
 
 To test a commit, commit it, then `put --src .` with a clean `git status` (`put` also sends untracked files). Do not make a scratch copy of the source first, unless the repo's own instructions say to. If you must remove a temporary folder, delete it by its literal path, in a command of its own.
 
-On Windows use `py -3` in place of `python3`.
+On Windows use `py -3` in place of `python3`. Git Bash rewrites path-like arguments before `linux_run.py` receives them: `/work` arrives as `C:/Program Files/Git/work`, and `^https://github\.com/` as `^https://github/.com/`. From Git Bash, put a regex or a container path in a script file and pass it with `-f` (`exec` and `run`), not on the command line.
 
 | Option | Default | Effect |
 |---|---|---|
