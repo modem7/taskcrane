@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
 The worker changes need a worker upgraded with `install.sh --upgrade`.
 
 ### Added
@@ -148,6 +150,7 @@ The first published release.
 
 - Relicensed from MIT to AGPL-3.0-or-later, with attribution terms in `NOTICE`. Versions before the change remain available under MIT.
 
+[0.9.0]: https://github.com/modem7/taskcrane/releases/tag/v0.9.0
 [0.8.0]: https://github.com/modem7/taskcrane/releases/tag/v0.8.0
 [0.7.0]: https://github.com/modem7/taskcrane/releases/tag/v0.7.0
 [0.6.2]: https://github.com/modem7/taskcrane/releases/tag/v0.6.2
