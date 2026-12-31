@@ -64,6 +64,10 @@ from typing import NamedTuple
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,199}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,252}$")
+WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+# A session id as the user holds it: the worker's hex, and `@NAME` for a named worker.
+SESSION_RE = re.compile(r"[0-9a-f]{16}(?:@(?P<worker>" + WORKER_NAME_RE.pattern[1:-1] + "))?")
+ARCHES = ("amd64", "arm64")
 
 # This release; the same as in pyproject.toml and install.sh.
 RELEASE = "0.10.0"
@@ -77,8 +81,11 @@ LOW_DISK_MB = 2048
 BACKENDS = ("static-vm",)
 MAX_DEPTH = 64  # path parts in a name `get` accepts
 CONFIG_SECTION = "linux-run"
+WORKER_SECTION = "worker:"  # [worker:NAME]
+WORKER_KEYS = ("host", "arch")
+SELECTORS = ("host", "worker", "arch")  # what can name the worker
 PROJECT_FILE = ".linux-run.ini"
-USER_KEYS = ("host", "image", "timeout", "cache", "project_images")
+USER_KEYS = ("host", "worker", "image", "timeout", "cache", "project_images")
 PROJECT_KEYS = ("image", "timeout", "cache")
 # 1/yes/true/on and 0/no/false/off, in any case.
 BOOLEANS = configparser.ConfigParser.BOOLEAN_STATES
@@ -113,7 +120,7 @@ class Failure(Exception):
 
 
 def check_id(value: str) -> str:
-    if not ID_RE.match(value):
+    if not SESSION_RE.fullmatch(value):
         raise Failure(f"bad session id {value!r}: expected 16 hex digits")
     return value
 
@@ -203,8 +210,15 @@ def config_exists(path: Path) -> bool:
     return True
 
 
-def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list[str]]:
-    """The non-empty values of `keys` in one config file, and warnings. No
+class Worker(NamedTuple):
+    host: str
+    arch: str | None
+
+
+def read_config(path: Path, keys: tuple[str, ...]
+                ) -> tuple[dict[str, str], list[str], dict[str, Worker]]:
+    """The non-empty values of `keys` in one config file, warnings, and its
+    workers in file order: only a file that may name a `worker` has any. No
     message quotes the file: it may hold, or link to, anything."""
     def broken(why: str) -> Failure:
         return Failure(f"broken config file {show_path(path)}: {why}")
@@ -236,8 +250,28 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
 
     values: dict[str, str] = {}
     warnings: list[str] = []
-    others = [n for n in parser.sections() if n != CONFIG_SECTION]
+    workers: dict[str, Worker] = {}
+    sections = [n for n in parser.sections() if n.startswith(WORKER_SECTION)]
+    others = [n for n in parser.sections() if n != CONFIG_SECTION and n not in sections]
     unknown = bool(others)
+    if sections and "worker" not in keys:
+        warnings.append(f"{show_path(path)}: worker sections cannot be set in a "
+                        "project file; ignored")
+        sections = []
+    for section in sections:
+        name = section.removeprefix(WORKER_SECTION)
+        if not WORKER_NAME_RE.fullmatch(name):
+            raise broken("bad worker name")
+        found = dict(parser.items(section))
+        unknown = unknown or any(key not in WORKER_KEYS for key in found)
+        host, arch = found.get("host", ""), found.get("arch") or None
+        if not host:
+            raise broken(f"worker {name} has no host")
+        if not HOST_RE.fullmatch(host):
+            raise broken(f"worker {name} has a bad host")
+        if arch and arch not in ARCHES:
+            raise broken(f"worker {name}: arch must be {' or '.join(ARCHES)}")
+        workers[name] = Worker(host, arch)
     if not parser.has_section(CONFIG_SECTION):
         if any(parser.options(n) for n in others):
             raise broken(f"no [{CONFIG_SECTION}] header")
@@ -269,7 +303,12 @@ def read_config(path: Path, keys: tuple[str, ...]) -> tuple[dict[str, str], list
     entries = image_patterns(allowed)
     if "*" in entries and len(entries) > 1:
         raise broken("project_images has a * beside other entries: it must be the only one")
-    return values, warnings
+    if "worker" in values:
+        if "host" in values:
+            raise broken("has both host and worker: give one")
+        if values["worker"] not in workers:
+            raise broken(f"worker names no [{WORKER_SECTION}NAME] section")
+    return values, warnings, workers
 
 
 class Setting(NamedTuple):
@@ -277,16 +316,83 @@ class Setting(NamedTuple):
     source: str  # "option", "$LINUX_RUN_X", "default" or the file's path
 
 
+def named_by_id(args: argparse.Namespace, name: str,
+                workers: dict[str, Worker]) -> Worker:
+    """The worker that a session id names. The environment and the default are
+    not looked at; an option that disagrees is refused."""
+    worker = workers.get(name)
+    if worker is None:
+        raise Failure(
+            f"no worker named {name} in {user_config_name()}; to end the session, run "
+            f"`--host ALIAS end {args.id.partition('@')[0]}` with that worker's ssh alias")
+    for key, own in (("worker", name), ("arch", worker.arch), ("host", worker.host)):
+        option = getattr(args, key, None)
+        if option and option != own:
+            raise Failure(f"--{key} {option!r} disagrees with the session id, "
+                          f"which names worker {name}")
+    return worker
+
+
+def choose_worker(args: argparse.Namespace, values: dict[str, str], path: str,
+                  workers: dict[str, Worker]) -> tuple[Setting, Setting]:
+    """The `worker` and `host` settings. `values` and `workers` are the user
+    file's and `path` its name."""
+    named = SESSION_RE.fullmatch(getattr(args, "id", None) or "")
+    if named and named["worker"]:
+        name = named["worker"]
+        return (Setting(name, "session id"),
+                Setting(named_by_id(args, name, workers).host, path))
+    places = (  # (selector, what it is called there, its value, the source)
+        [(k, f"--{k}", getattr(args, k, None), "option") for k in SELECTORS],
+        [(k, f"LINUX_RUN_{k.upper()}", os.environ.get(f"LINUX_RUN_{k.upper()}"),
+          f"$LINUX_RUN_{k.upper()}") for k in SELECTORS],
+        [(k, k, values.get(k), path) for k in ("host", "worker")],
+    )
+    for place in places:
+        given = [p for p in place if p[2]]
+        if len(given) > 1:
+            raise Failure(f"{' and '.join(p[1] for p in given)} each choose a worker: "
+                          "give one of them")
+        if given:
+            break
+    else:
+        if len(workers) > 1:
+            raise Failure(f"several workers and no default: pass --worker or --arch, or "
+                          f"set worker in {user_config_name()} ({', '.join(workers)})")
+        if not workers:
+            return Setting(None, "default"), Setting(None, "default")
+        name = next(iter(workers))
+        return Setting(name, "default"), Setting(workers[name].host, path)
+    key, _, value, source = given[0]
+    if key == "host":
+        return Setting(None, "default"), Setting(value, source)
+    if key == "arch":
+        if value not in ARCHES:
+            raise Failure(f"{source}: arch must be {' or '.join(ARCHES)}, not {value!r}")
+        # The default worker first, then the file's order.
+        order = [n for n in (values.get("worker"), *workers) if n]
+        name = next((n for n in order if workers[n].arch == value), None)
+        if name is None:
+            raise Failure(f"no worker in {user_config_name()} declares arch {value}")
+    elif value in workers:
+        name = value
+    else:
+        raise Failure(f"{source}: no worker named {value!r} in {user_config_name()}")
+    return Setting(name, source), Setting(workers[name].host, path)
+
+
 def resolve_settings(args: argparse.Namespace,
                      cwd: Path | None) -> tuple[dict[str, Setting], list[str]]:
     """host, image, timeout and cache, each from the first place that has it: option,
     environment, project file, user file, default. Empty counts as unset.
-    Sets `args.image_refusal` when the project file's image may not be used."""
+    The host and the worker's name are chosen together, by `choose_worker`.
+    Sets `args.worker_name`, `args.worker_arch`, `args.workers`, and
+    `args.image_refusal` when the project file's image may not be used."""
     warnings: list[str] = []
     files: list[tuple[Path, dict[str, str]]] = []
     project = find_project_config(cwd) if cwd else None
     if project:
-        values, found = read_config(project, PROJECT_KEYS)
+        values, found, _ = read_config(project, PROJECT_KEYS)
         warnings += found
         if int(values.get("timeout", 0)) > MAX_JOB_SECONDS:
             values["timeout"] = str(MAX_JOB_SECONDS)
@@ -300,11 +406,13 @@ def resolve_settings(args: argparse.Namespace,
         files.append((project, values))
     user = user_config_path()
     allowed = ""  # only the user's own file can allow an image
+    own: dict[str, str] = {}
+    workers: dict[str, Worker] = {}
     if user and config_exists(user):
-        values, found = read_config(user, USER_KEYS)
+        own, found, workers = read_config(user, USER_KEYS)
         warnings += found
-        allowed = values.get("project_images", "")
-        files.append((user, values))
+        allowed = own.get("project_images", "")
+        files.append((user, own))
 
     def pick(key: str, default: str | int | None) -> Setting:
         option = getattr(args, key, None)  # `cache` is only on `begin` and `run`
@@ -318,7 +426,12 @@ def resolve_settings(args: argparse.Namespace,
                 return Setting(values[key], str(path))
         return Setting(default, "default")
 
-    settings = {"host": pick("host", None),
+    worker, host = choose_worker(args, own, str(user), workers)
+    args.workers = workers
+    args.worker_name = worker.value
+    args.worker_arch = workers[worker.value].arch if worker.value else None
+    settings = {"host": host,
+                "worker": worker,
                 "image": pick("image", DEFAULT_IMAGE),
                 "timeout": pick("timeout", DEFAULT_TIMEOUT),
                 "cache": pick("cache", False)}
@@ -398,11 +511,18 @@ class Report:
         }, separators=(",", ":"))
 
 
-class StaticVm:
-    """One long-lived worker VM reached through an ssh alias."""
+def bare_id(sid: str) -> str:
+    """The session id as the worker knows it."""
+    return sid.partition("@")[0]
 
-    def __init__(self, host: str):
+
+class StaticVm:
+    """One long-lived worker VM reached through an ssh alias. With a `name`, its
+    session ids end in `@name`; the worker itself only ever sees the hex."""
+
+    def __init__(self, host: str, name: str | None = None):
         self.host = host
+        self.name = name
 
     def _argv(self, *remote: str, connect: int | None = None) -> list[str]:
         # "--" keeps the host from ever being read as an ssh option.
@@ -425,13 +545,14 @@ class StaticVm:
         if proc.returncode != 0:
             raise Failure(f"begin failed: {worker_error(proc.stderr)}", proc.returncode)
         sid = proc.stdout.strip()
-        check_id(sid)
-        return sid
+        if not ID_RE.fullmatch(sid):  # bare hex: the worker never names itself
+            raise Failure(f"bad session id {sid!r}: expected 16 hex digits")
+        return f"{sid}@{self.name}" if self.name else sid
 
     def put(self, sid: str, image: str, src: Path, timeout: int,
             include_secrets: bool = False, hashes: dict[str, bytes] | None = None) -> int:
         data = pack(src, include_secrets, hashes)
-        proc = subprocess.run(self._argv("put", sid, image), input=data,
+        proc = subprocess.run(self._argv("put", bare_id(sid), image), input=data,
                               capture_output=True, timeout=timeout)
         if proc.returncode != 0:
             raise Failure(f"put failed: {worker_error(proc.stderr)}", proc.returncode)
@@ -444,7 +565,7 @@ class StaticVm:
             # the local wait is longer so that answer arrives first. An old
             # worker ignores the extra word and only the local wait applies.
             proc = subprocess.run(
-                self._argv("exec", sid, image, str(min(timeout, MAX_JOB_SECONDS))),
+                self._argv("exec", bare_id(sid), image, str(min(timeout, MAX_JOB_SECONDS))),
                 input=script, stdout=stdout, timeout=timeout + EXEC_GRACE)
         except subprocess.TimeoutExpired:
             raise Failure(
@@ -459,7 +580,7 @@ class StaticVm:
         data = b"".join(a.encode() + b"\0" for a in argv)
         try:
             proc = subprocess.run(
-                self._argv("docker", sid, str(min(timeout, MAX_JOB_SECONDS))),
+                self._argv("docker", bare_id(sid), str(min(timeout, MAX_JOB_SECONDS))),
                 input=data, stdout=stdout, timeout=timeout + EXEC_GRACE)
         except subprocess.TimeoutExpired:
             raise Failure(
@@ -470,7 +591,7 @@ class StaticVm:
     def get(self, sid: str, dest: Path, timeout: int,
             selection: Selection = Selection(), report: Report | None = None) -> int:
         with tempfile.TemporaryFile() as spool:
-            proc = subprocess.run(self._argv("get", sid), stdout=spool,
+            proc = subprocess.run(self._argv("get", bare_id(sid)), stdout=spool,
                                   stderr=subprocess.PIPE, timeout=timeout)
             if proc.returncode != 0:
                 raise Failure(f"get failed: {worker_error(proc.stderr)}", proc.returncode)
@@ -478,7 +599,7 @@ class StaticVm:
             return unpack(spool, dest, selection, report)
 
     def end(self, sid: str) -> None:
-        proc = subprocess.run(self._argv("end", sid), capture_output=True,
+        proc = subprocess.run(self._argv("end", bare_id(sid)), capture_output=True,
                               text=True, timeout=120)
         if proc.returncode != 0:
             raise Failure(f"end failed: {worker_error(proc.stderr)}", proc.returncode)
@@ -632,6 +753,8 @@ def run_doctor(args: argparse.Namespace,
 
     # Paths and values are cleaned: a console may not be able to print them.
     for key, (value, source) in args.settings.items():
+        if key == "worker" and value is None:  # no named worker: nothing to show
+            continue
         if key == "image":
             try:
                 need_image(args)
@@ -694,7 +817,7 @@ def run_doctor(args: argparse.Namespace,
         add("FAIL", "host key", f"{name} is not in known_hosts; pin it first "
             "(compare the fingerprint with the worker's)")
         return rows
-    backend = StaticVm(host)
+    backend = StaticVm(host, args.worker_name)
     connect = max(1, min(15, int(left()) - 1)) if line else None
     try:
         p = subprocess.run(backend._argv("status", connect=connect),
@@ -812,10 +935,11 @@ def hook_json(line: str) -> str:
     })
 
 
-def make_backend(name: str, host: str, host_file: str | None = None) -> StaticVm:
+def make_backend(name: str, host: str, host_file: str | None = None,
+                 worker: str | None = None) -> StaticVm:
     if name not in BACKENDS:
         raise Failure(f"unknown backend {name!r}; available: {', '.join(BACKENDS)}")
-    return StaticVm(check_host(host, host_file))
+    return StaticVm(check_host(host, host_file), worker)
 
 
 def is_secret(parts: tuple[str, ...]) -> bool:
@@ -1525,6 +1649,11 @@ def build_parser() -> argparse.ArgumentParser:
     # No defaults here: resolve_settings fills what is not given.
     p.add_argument("--host",
                    help="worker ssh alias (default: $LINUX_RUN_HOST, else the user config file)")
+    p.add_argument("--worker", metavar="NAME",
+                   help="named worker from the user config file (default: $LINUX_RUN_WORKER, "
+                        "else the config file)")
+    p.add_argument("--arch", choices=(*ARCHES, ""), metavar="{%s}" % ",".join(ARCHES),
+                   help="a named worker of this architecture (default: $LINUX_RUN_ARCH)")
     p.add_argument("--backend", default=os.environ.get("LINUX_RUN_BACKEND", "static-vm"),
                    help="backend name (default: static-vm)")
     p.add_argument("--image",
@@ -1648,7 +1777,7 @@ def dispatch(args: argparse.Namespace) -> int:
             return doctor(args)  # it shows the warnings as rows
         for warning in args.warnings:
             print(f"linux-run: warning: {warning}", file=sys.stderr)
-        backend = make_backend(args.backend, args.host, args.host_file)
+        backend = make_backend(args.backend, args.host, args.host_file, args.worker_name)
         if args.verb == "docker":
             return run_docker(backend, args)
         if args.verb == "run":
