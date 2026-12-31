@@ -206,6 +206,7 @@ client() { python3 "$root/client/linux_run.py" "$@"; }
 # What an owner adds, which an upgrade has to keep.
 echo busybox:1.37 | sudo tee -a /etc/taskcrane/images >/dev/null
 echo 192.0.2.7 | sudo tee -a /etc/taskcrane/egress-allow >/dev/null
+sudo touch /etc/taskcrane/egress-log
 cp /etc/ssh/authorized_keys.d/worker "$tmp/keys.before"
 cp /etc/taskcrane/images "$tmp/images.before"
 cp /etc/taskcrane/egress-allow "$tmp/allow.before"
@@ -237,6 +238,7 @@ cmp "$tmp/keys.before" /etc/ssh/authorized_keys.d/worker || die "upgrade changed
 cmp "$tmp/images.before" /etc/taskcrane/images || die "upgrade changed the image list"
 cmp "$tmp/allow.before" /etc/taskcrane/egress-allow || die "upgrade changed the allow list"
 [ "$(cat /etc/taskcrane/egress)" = open ] || die "upgrade turned the filter on"
+[ -f /etc/taskcrane/egress-log ] || die "upgrade turned the log of blocked connections off"
 [ "$(dockerd_made)" != "$made" ] || die "upgrade did not reinstall rootless Docker"
 release=$(sed -n 's/^RELEASE=//p' "$root/install.sh")
 status=$("$tmp/ssh" tc status)
@@ -465,6 +467,37 @@ lan_refused() {
 }
 fetch https://github.com || die "a job cannot reach the internet"
 lan_refused "after the install"
+
+# The log of blocked connections: nothing without the owner's file.
+blocked_lines() {
+    sudo journalctl --sync
+    sudo journalctl -q -k --no-pager -o cat -g taskcrane-blocked || true
+}
+[ -z "$(blocked_lines)" ] || die "blocked connections are logged after an install"
+sudo touch /etc/taskcrane/egress-log
+sudo systemctl restart taskcrane-egress.service
+[[ $(canary || true) == *'Operation not permitted'* ]] || die "the filter is not loaded with the log on"
+fetch https://github.com || die "a job cannot reach the internet with the log on"
+lan_refused "with the log on"
+lines=$(blocked_lines)
+echo "$lines"
+for host in "${lan[@]}"; do
+    grep -F " DST=$host " <<<"$lines" | grep -F ' DPT=8099 ' >/dev/null || {
+        sudo journalctl --no-pager -n 20 -u taskcrane-egress.service
+        die "a blocked connection to $host is not in the log"
+    }
+done
+# Neither the worker's own probe nor what may pass.
+if grep -F ' DST=127.255.255.254 ' <<<"$lines"; then die "the probe is in the log"; fi
+if grep -E ' DST=[0-9.]+ .* DPT=443 ' <<<"$lines"; then die "an allowed connection is in the log"; fi
+# Off again.
+sudo rm /etc/taskcrane/egress-log
+sudo systemctl restart taskcrane-egress.service
+lines=$(blocked_lines)
+rc=0
+fetch http://10.99.0.2:8099/ || rc=$?
+[ "$rc" -eq 28 ] || die "with the log off again: want curl exit 28, got $rc"
+[ "$(blocked_lines)" = "$lines" ] || die "a blocked connection is logged with the log off again"
 
 # --- A network for each session -----------------------------------------------
 
