@@ -1,6 +1,6 @@
 # Threat model
 
-What Taskcrane protects, what it does not, and which gaps are planned to be closed. It describes release 0.9.0.
+What Taskcrane protects, what it does not, and which gaps are planned to be closed. It describes release 0.10.0.
 
 In short: Taskcrane keeps a job off your local network and keeps your coding agent's SSH key from being a login on the worker. It is **not** a security sandbox for code you do not trust, and what separates the sessions of one worker is not a boundary.
 
