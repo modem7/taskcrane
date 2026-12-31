@@ -244,7 +244,8 @@ our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane
     /usr/local/bin/taskcrane-shell /usr/local/bin/taskcrane-reap
     /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer
     /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
-    /etc/taskcrane/images /etc/taskcrane/egress /etc/taskcrane/limits /run/taskcrane-install.running
+    /etc/taskcrane/images /etc/taskcrane/egress /etc/taskcrane/egress-log /etc/taskcrane/limits
+    /run/taskcrane-install.running
     /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker
     /var/lib/systemd/linger/worker)
 installed() {
@@ -317,6 +318,14 @@ wants "upgrade, open" 0 "egress=open"
 rm "$R/etc/taskcrane/egress"
 box "$upgrade"
 wants "upgrade, no filter setting" 0 "egress=blocked"
+# The installer does not turn the log of blocked connections on or off.
+mkdir -p "$R/usr/local/sbin"
+box "src='$root/worker' uid=1001; install_egress"
+wants "the filter, with the log on" 0 "blocked"
+[ -f "$R/etc/taskcrane/egress-log" ] || fail "installing the filter removed the log's setting"
+rm -f "$R/etc/taskcrane/egress-log"
+box "src='$root/worker' uid=1001; install_egress"
+if [ -e "$R/etc/taskcrane/egress-log" ]; then fail "installing the filter turned the log on"; fi
 for file in /etc/taskcrane/images /etc/ssh/authorized_keys.d/worker; do
     installed
     rm "$R$file"

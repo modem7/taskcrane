@@ -19,6 +19,9 @@
 #                 blocked. Written by install.sh (--allow-lan).
 #   egress-allow  addresses that jobs may reach all the same: one IP or CIDR
 #                 per line, # for comments. A bad line is ignored.
+#   egress-log    if there is such a file, whatever is in it, blocked packets are
+#                 noted in the kernel log, 30 a minute at most for all jobs
+#                 together. Read them with: journalctl -k -g taskcrane-blocked
 # After a change: systemctl restart taskcrane-egress
 #
 #   taskcrane-egress apply   load the rules, or delete them when open (default)
@@ -38,6 +41,7 @@ SUBUID=/etc/subuid
 RESOLV=(/run/systemd/resolve/resolv.conf /etc/resolv.conf)
 LOCK=/run/taskcrane-egress.lock
 TABLE=taskcrane
+LOG_PREFIX='taskcrane-blocked: '
 PRIVATE=(10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15)
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -105,13 +109,13 @@ allow_rules() {
 # A route shorter than /8 is a default route or a VPN's half of the internet,
 # not a local subnet. Only the main routing table is read: a subnet that is
 # only in another table (policy routing, a VRF) is not seen here.
-connected_rules() {
+connected_rules() { # VERDICT
     local net _ routes
     routes=$(ip -4 route show scope link)
     while read -r net _; do
         valid_v4 "$net" || continue
         [[ $net != */[0-7] ]] || continue
-        echo "ip daddr $net drop"
+        echo "ip daddr $net $1"
     done <<<"$routes"
 }
 
@@ -124,16 +128,36 @@ subuid_rules() {
         printf "meta skuid %d-%d jump worker\n", $2, $2 + $3 - 1 }' "$SUBUID"
 }
 
+# Sets $logging if the owner wants blocked packets logged.
+logging=''
+read_log_setting() {
+    local file=$CONF/egress-log
+    if [ ! -L "$file" ] && [ ! -e "$file" ]; then return 0; fi
+    if [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c %u -- "$file")" = 0 ]; then
+        logging=yes
+    else
+        warn "ignoring $file: it is not a file of root's"
+    fi
+}
+
 is_open() { [ -r "$CONF/egress" ] && [ "$(<"$CONF/egress")" = open ]; }
 
 # With "none", the allow list is left out. Each address has a rule of its own:
 # nft refuses a set whose ranges overlap. The parts are collected first, so
 # that a failure prints no rules.
 ruleset() { # [none]
-    local dns allow='' connected subuids
+    local dns allow='' connected subuids blocked='' verdict=drop
+    if [ -n "$logging" ]; then
+        verdict='goto blocked'
+        blocked="
+chain blocked {
+limit rate 30/minute burst 30 packets log prefix \"$LOG_PREFIX\" level info
+drop
+}"
+    fi
     dns=$(dns_rules)
     [ "${1:-}" = none ] || allow=$(allow_rules)
-    connected=$(connected_rules)
+    connected=$(connected_rules "$verdict")
     subuids=$(subuid_rules)
 
     # The first line makes the delete work when there is no table yet. nft
@@ -142,7 +166,7 @@ ruleset() { # [none]
     echo "delete table inet $TABLE"
     if is_open; then return 0; fi
     cat <<RULES
-table inet $TABLE {
+table inet $TABLE {$blocked
 chain worker {
 ct direction reply ct state established,related accept
 ip daddr 127.255.255.254 udp dport 9 drop
@@ -150,9 +174,9 @@ ip daddr 127.0.0.0/8 accept
 ip6 daddr ::1 accept
 $dns
 $allow
-meta nfproto ipv6 drop
-fib daddr type { local, broadcast, multicast } drop
-$(printf 'ip daddr %s drop\n' "${PRIVATE[@]}")
+meta nfproto ipv6 $verdict
+fib daddr type { local, broadcast, multicast } $verdict
+$(printf "ip daddr %s $verdict\\n" "${PRIVATE[@]}")
 $connected
 }
 chain output {
@@ -171,6 +195,14 @@ apply() {
     umask 077
     exec 9>"$LOCK"
     flock -w 30 9 || { warn "another run holds $LOCK"; return 1; }
+    read_log_setting
+    if [ -n "$logging" ]; then
+        rules=$(ruleset)
+        if nft -f - <<<"$rules"; then return 0; fi
+        # The kernel may have no logging for nftables. The filter matters more.
+        warn "nft refused the rules, loading them without the log"
+        logging=''
+    fi
     rules=$(ruleset)
     if ! nft -c -f - <<<"$rules"; then
         warn "nft refused the rules, loading them without the allow list"
@@ -203,7 +235,10 @@ watch() {
 
 case "${1:-apply}" in
 apply) apply ;;
-show) ruleset ;;
+show)
+    read_log_setting
+    ruleset
+    ;;
 remove) nft delete table inet "$TABLE" 2>/dev/null || true ;;
 watch) watch ;;
 *)
