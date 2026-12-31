@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 Alex Lane (modem7)
 
-# Installs v0.1.0 on this machine, upgrades it to this checkout and uninstalls
-# it; then installs this checkout, runs jobs on it over ssh with the client, and
-# uninstalls it again. It runs install.sh with sudo, so it changes the machine:
-# it is for a throwaway one, such as a GitHub Actions Ubuntu runner, and
-# refuses to start unless CI=true. Run: bash tests/e2e.sh
+# Installs v0.1.0 on this machine (this checkout on arm64, which v0.1.0 refuses),
+# upgrades it to this checkout and uninstalls it; then installs this checkout,
+# runs jobs on it over ssh with the client, and uninstalls it again. It runs
+# install.sh with sudo, so it changes the machine: it is for a throwaway one, such
+# as a GitHub Actions Ubuntu runner, and refuses to start unless CI=true.
+# Run: bash tests/e2e.sh
 set -euo pipefail
 
 die() {
@@ -176,10 +177,16 @@ uninstall_and_check() {
 
 # --- Upgrade from the first release -------------------------------------------
 
-git -C "$root" fetch --depth 1 https://github.com/modem7/taskcrane tag v0.1.0
-mkdir "$tmp/old"
-git -C "$root" archive v0.1.0 | tar -x -C "$tmp/old"
-sudo "$tmp/old/install.sh" --key "$tmp/key.pub" --allow-lan || { docker_log; die "install of v0.1.0 failed"; }
+machine=$(uname -m)
+if [ "$machine" = aarch64 ]; then
+    old=$root
+else
+    old=$tmp/old
+    git -C "$root" fetch --depth 1 https://github.com/modem7/taskcrane tag v0.1.0
+    mkdir "$old"
+    git -C "$root" archive v0.1.0 | tar -x -C "$old"
+fi
+sudo "$old/install.sh" --key "$tmp/key.pub" --allow-lan || { docker_log; die "install of the old version failed"; }
 
 # install.sh reloads sshd but does not start it.
 sudo systemctl start ssh.service
@@ -208,7 +215,9 @@ echo busybox:1.37 | sudo tee -a /etc/taskcrane/images >/dev/null
 echo 192.0.2.7 | sudo tee -a /etc/taskcrane/egress-allow >/dev/null
 sudo touch /etc/taskcrane/egress-log
 cp /etc/ssh/authorized_keys.d/worker "$tmp/keys.before"
-cp /etc/taskcrane/images "$tmp/images.before"
+# The upgrade puts its own job image in the place of the old one.
+job_image() { sed -n 's/^JOB_IMAGE=//p' "$1/install.sh"; }
+sed "s#^$(job_image "$old")\$#$(job_image "$root")#" /etc/taskcrane/images >"$tmp/images.want"
 cp /etc/taskcrane/egress-allow "$tmp/allow.before"
 # When the file was made: a download keeps the time of its content.
 dockerd_made() { sudo stat -c %z /home/worker/bin/dockerd; }
@@ -216,7 +225,7 @@ made=$(dockerd_made)
 # A session that goes on after the upgrade.
 old_session=$("$tmp/ssh" tc begin)
 status=$("$tmp/ssh" tc status)
-if grep '^release=' <<<"$status"; then die "v0.1.0 reports a release, so the upgrade check proves nothing"; fi
+if [ "$machine" != aarch64 ] && grep '^release=' <<<"$status"; then die "v0.1.0 reports a release, so the upgrade check proves nothing"; fi
 
 # Programs in worker's own folder do not stand in for the system's. Each notes its
 # use and then does its work. Only names that Docker's own scripts do not use.
@@ -237,7 +246,7 @@ as_worker rm /home/worker/tc-e2e-planted
 
 sudo "$root/install.sh" --upgrade || { docker_log; die "upgrade failed"; }
 cmp "$tmp/keys.before" /etc/ssh/authorized_keys.d/worker || die "upgrade changed the key file"
-cmp "$tmp/images.before" /etc/taskcrane/images || die "upgrade changed the image list"
+cmp "$tmp/images.want" /etc/taskcrane/images || die "upgrade: the image list is not as it should be"
 cmp "$tmp/allow.before" /etc/taskcrane/egress-allow || die "upgrade changed the allow list"
 [ "$(cat /etc/taskcrane/egress)" = open ] || die "upgrade turned the filter on"
 [ -f /etc/taskcrane/egress-log ] || die "upgrade turned the log of blocked connections off"
@@ -258,7 +267,7 @@ client put "$id" --src "$tmp/src"
 in_pool "$id" "after the upgrade"
 client end "$id"
 client put "$old_session" --src "$tmp/src"
-[ "$(client exec "$old_session" -- cat in.txt)" = sent ] || die "no job runs in a session of v0.1.0"
+[ "$(client exec "$old_session" -- cat in.txt)" = sent ] || die "no job runs in a session from before the upgrade"
 client end "$old_session"
 (cd / && sudo runuser -u worker -- env HOME=/home/worker /usr/local/bin/taskcrane-reap) || die "the reaper failed after the upgrade"
 ran=$(planted_ran) || true
@@ -914,18 +923,21 @@ for name in tc-e2e-foreign tc-e2e-second:v1; do
     [ "$(client docker --id "$f" -- run "$name" cat /built)" = foreign ] || die "$name does not run"
     other_lacks docker --id "$g" -- run "$name" true
 done
-# A run is by image ID; the pull options still work.
-client docker --id "$f" -- run --rm --pull always --platform linux/386 busybox:1.37 true ||
+# A run is by image ID; the pull options still work. An arm64 machine may not be able
+# to run 32-bit programs, so there it is its own platform.
+runs=linux/386 other=linux/arm64
+[ "$machine" != aarch64 ] || runs=linux/arm64 other=linux/amd64
+client docker --id "$f" -- run --rm --pull always --platform "$runs" busybox:1.37 true ||
     die "a run with --pull and --platform failed"
-client docker --id "$f" -- run --rm --platform linux/386 busybox:1.37 true || die "a second run with --platform failed"
+client docker --id "$f" -- run --rm --platform "$runs" busybox:1.37 true || die "a second run with --platform failed"
 rc=0
 client docker --id "$f" -- run --pull never tc-e2e-absent true || rc=$?
 [ "$rc" -eq 125 ] || die "a run of a missing image: want exit 125, got $rc"
 # So does a build for another platform, whose image is not this machine's kind.
 printf 'FROM scratch\nCOPY Dockerfile /\n' >"$tmp/app/Dockerfile"
 client put "$f" --src "$tmp/app"
-client docker --id "$f" -- build --platform linux/arm64 -t tc-e2e-arm . || die "a build for arm64 failed"
-worker_docker image inspect "tc.invalid/$f/n/tc-e2e-arm" >/dev/null || die "the arm64 build has no name"
+client docker --id "$f" -- build --platform "$other" -t tc-e2e-other . || die "a build for $other failed"
+worker_docker image inspect "tc.invalid/$f/n/tc-e2e-other" >/dev/null || die "the build for $other has no name"
 # A name that docker cannot take is refused before the work is done.
 rc=0
 client docker --id "$f" -- build -t 'Not:A:Name' . 2>"$tmp/err" || rc=$?

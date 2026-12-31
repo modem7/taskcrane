@@ -120,7 +120,7 @@ jobs:
         run: |
           # There is no worker: doctor must accept the config and then fail to connect.
           cd "$RUNNER_TEMP"
-          export LINUX_RUN_HOST=taskcrane LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+          export LINUX_RUN_HOST=taskcrane LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.4.0
           if /bin/zsh -lic 'linux-run doctor' >doctor.txt 2>&1; then
               cat doctor.txt; echo "doctor passed without a worker"; exit 1
           fi
@@ -144,7 +144,11 @@ jobs:
           env -i HOME="$HOME" /bin/zsh -lic 'command -v linux-run && linux-run --help >/dev/null'
 
   e2e:
-    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
