@@ -22,14 +22,16 @@ PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
 
 # This release; the same as in pyproject.toml.
 RELEASE=0.8.0
-# The job image is modem7/tooling's linux-worker, at tag linux-worker-v0.3.0.
-JOB_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+# The job image is modem7/tooling's linux-worker, at tag linux-worker-v0.4.0.
+JOB_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.4.0
 # The job image of the releases that did not record theirs in job-image.
 FIRST_JOB_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
 BASE_IMAGE=ubuntu:24.04
 BUILDX_VERSION=v0.39.1
-# linux-amd64, from the release's checksums.txt. Change it with the version.
-BUILDX_SHA256=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+# From the release's checksums.txt. Renovate changes these with the version, and
+# needs the version after each of them.
+BUILDX_SHA256_AMD64=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4 # v0.39.1
+BUILDX_SHA256_ARM64=05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8 # v0.39.1
 
 PACKAGES=(uidmap iptables nftables dbus-user-session slirp4netns ca-certificates curl
     tar xz-utils rsync openssh-server procps iproute2 kmod)
@@ -190,7 +192,10 @@ check_machine() {
     # First: a run that is still going has made half of what is checked here.
     take_run_lock
     check_os
-    [ "$(uname -m)" = x86_64 ] || die "needs an amd64 machine, this is: $(uname -m)"
+    case "$(uname -m)" in
+        x86_64|aarch64) ;;
+        *) die "needs an amd64 or arm64 machine, this is: $(uname -m)" ;;
+    esac
     [ -d /run/systemd/system ] || die "needs a machine that runs systemd"
     check_account
     [ "$mode" != upgrade ] || check_installed
@@ -553,8 +558,11 @@ install_docker() {
 # still work, so a failure here only warns.
 install_buildx() {
     local plugin=$WORKER_HOME/.docker/cli-plugins/docker-buildx
-    local asset=buildx-$BUILDX_VERSION.linux-amd64
-    if as_worker sha256sum "$plugin" 2>/dev/null | grep "^$BUILDX_SHA256 " >/dev/null &&
+    local asset=buildx-$BUILDX_VERSION.linux-amd64 sum=$BUILDX_SHA256_AMD64
+    if [ "$(uname -m)" = aarch64 ]; then
+        asset=buildx-$BUILDX_VERSION.linux-arm64 sum=$BUILDX_SHA256_ARM64
+    fi
+    if as_worker sha256sum "$plugin" 2>/dev/null | grep "^$sum " >/dev/null &&
         [ -x "$plugin" ]; then
         return 0
     fi
@@ -562,7 +570,7 @@ install_buildx() {
     if ! {
         curl -fsSL -o "$tmp/buildx" \
             "https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/$asset" &&
-            echo "$BUILDX_SHA256  $tmp/buildx" | sha256sum -c --quiet - &&
+            echo "$sum  $tmp/buildx" | sha256sum -c --quiet - &&
             as_worker mkdir -p "${plugin%/*}" &&
             as_worker tee "$plugin.new" <"$tmp/buildx" >/dev/null &&
             as_worker chmod 755 "$plugin.new" &&
