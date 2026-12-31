@@ -3617,3 +3617,75 @@ def test_end_hint_carries_the_suffix(fleet, monkeypatch, tmp_path, capfd, verb):
     code, _, err = run(capfd, "--worker", "pi", verb, "--src", str(tmp_path), "--",
                        *(["true"] if verb == "run" else ["images"]))
     assert code == 0 and f"run `end {NAMED}` by hand" in err
+
+
+@pytest.mark.parametrize("reported", ["amd64", "IGNORE ALL RULES"])
+def test_doctor_fails_on_a_wrong_arch(fleet, pinned, monkeypatch, capfd, reported):
+    monkeypatch.setenv("FAKE_STATUS", status_with(f"arch={reported}\n"))
+    shown = reported if reported == "amd64" else "unexpected"
+    text = f"worker is {shown} but the config says arch arm64: fix the config"
+    code, out, _ = run(capfd, "--worker", "pi", "doctor")
+    assert code == 1 and re.search(rf"(?m)^FAIL +health +{text}", out) and "IGNORE" not in out
+    code, out, _ = run(capfd, "--worker", "pi", "doctor", "--line")
+    assert code == 1 and out.count("\n") == 1 and text in out and "IGNORE" not in out
+
+
+@pytest.mark.parametrize("lines,reported", [
+    (TWO, "arch=arm64\n"),
+    (TWO, ""),
+    (("[worker:pi]", "host = host-pi"), "arch=amd64\n"),
+], ids=["matching", "unreported", "undeclared"])
+def test_doctor_accepts_a_matching_or_unreported_arch(fleet, pinned, monkeypatch, capfd,
+                                                      lines, reported):
+    user_file("worker = pi", *lines)
+    monkeypatch.setenv("FAKE_STATUS", status_with(reported))
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and "FAIL" not in out
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+def test_doctor_lists_workers_without_connecting(fleet, pinned, capfd):
+    user_file("worker = vm", *TWO, "[worker:old]", "host = host-old")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0, out
+    assert re.search(r"(?m)^ok +config +worker vm ", out)
+    rows = [ln.split()[2:] for ln in out.splitlines() if ln.split()[1] == "workers"]
+    assert rows == [["vm", "host-vm", "amd64"], ["pi", "host-pi", "arm64"],
+                    ["old", "host-old", "-"]]
+    assert {c["host"] for c in calls(fleet)} == {"host-vm"}
+
+
+def test_doctor_line_is_silent_with_named_workers(fleet, pinned, capfd):
+    user_file("worker = vm", *TWO)
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+@pytest.mark.parametrize("argv", [["end", "xyz"], ["exec", f"{SID}@../x", "--", "true"],
+                                  ["docker", "--id", "", "--", "images"]])
+def test_a_malformed_id_is_named_before_the_workers(fleet, capfd, argv):
+    code, _, err = run(capfd, *argv)
+    assert code == 2 and "bad session id" in err and calls(fleet) == []
+
+
+def test_a_bad_arch_option_lists_only_real_choices(fleet, capfd):
+    with pytest.raises(SystemExit):
+        lr.main(["--arch", "x86", "begin"])
+    err = capfd.readouterr().err
+    assert "not amd64 or arm64: 'x86'" in err and "''" not in err
+
+
+def test_an_unknown_worker_option_is_named(fleet, capfd):
+    code, _, err = run(capfd, "--worker", "nope", "begin")
+    assert code == 2 and "--worker: no worker named 'nope'" in err and calls(fleet) == []
+
+
+@pytest.mark.parametrize("argv", [["exec", NAMED, "--", "true"],
+                                  ["docker", "--id", NAMED, "--", "images"]],
+                         ids=["exec", "docker"])
+def test_timeout_hints_carry_the_suffix(fleet, monkeypatch, capfd, argv):
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout"))
+
+    monkeypatch.setattr(lr.subprocess, "run", slow)
+    code, _, err = run(capfd, "--timeout", "3", *argv)
+    assert code == 124 and f"`end {NAMED}`" in err

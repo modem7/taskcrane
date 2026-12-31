@@ -337,7 +337,9 @@ def choose_worker(args: argparse.Namespace, values: dict[str, str], path: str,
                   workers: dict[str, Worker]) -> tuple[Setting, Setting]:
     """The `worker` and `host` settings. `values` and `workers` are the user
     file's and `path` its name."""
-    named = SESSION_RE.fullmatch(getattr(args, "id", None) or "")
+    sid = getattr(args, "id", None)
+    # A malformed id is refused as one, not as a setup with no worker chosen.
+    named = None if sid is None else SESSION_RE.fullmatch(check_id(sid))
     if named and named["worker"]:
         name = named["worker"]
         return (Setting(name, "session id"),
@@ -377,7 +379,8 @@ def choose_worker(args: argparse.Namespace, values: dict[str, str], path: str,
     elif value in workers:
         name = value
     else:
-        raise Failure(f"{source}: no worker named {value!r} in {user_config_name()}")
+        where = "--worker" if source == "option" else source
+        raise Failure(f"{where}: no worker named {value!r} in {user_config_name()}")
     return Setting(name, source), Setting(workers[name].host, path)
 
 
@@ -617,7 +620,8 @@ class StaticVm:
 
 
 STATUS_ENUMS = {"firstboot": {"done", "incomplete", "running", "failed"}, "docker": {"ok", "down"},
-                "egress": {"blocked", "open", "down"}, "limits": {"ok", "off"}}
+                "egress": {"blocked", "open", "down"}, "limits": {"ok", "off"},
+                "arch": set(ARCHES)}
 STATUS_NUMBERS = {"version", "disk_free_mb", "work_dirs", "cache_max_gb"}
 
 
@@ -652,9 +656,14 @@ def parse_status(text: str) -> dict[str, str]:
     return out
 
 
-def health_problems(st: dict[str, str]) -> list[tuple[str, str]]:
-    """(FAIL|warn, text) for a parsed `status`; empty when healthy."""
+def health_problems(st: dict[str, str], arch: str | None = None) -> list[tuple[str, str]]:
+    """(FAIL|warn, text) for a parsed `status`; empty when healthy. `arch` is
+    what the config says the worker is."""
     found = []
+    # Absent on an older worker, and on another kind of machine: no check.
+    if arch and st.get("arch") not in (None, arch):
+        found.append(("FAIL", f"worker is {st['arch']} but the config says arch {arch}: "
+                              "fix the config"))
     if st.get("firstboot") == "running":
         found.append(("FAIL", "install.sh is still running on the worker: "
                               "wait for it to finish and do not reboot the worker"))
@@ -778,6 +787,9 @@ def run_doctor(args: argparse.Namespace,
         add("ok", "config", clean(f"{key} {value} ({show_path(source)})", 1000))
     for warning in args.warnings:
         add("warn", "config", clean(warning, 1000))
+    if not line:  # from the config alone: none of them is contacted
+        for worker_name, (worker_host, arch) in args.workers.items():
+            add("ok", "workers", clean(f"{worker_name}  {worker_host}  {arch or '-'}", 1000))
 
     if not host:
         add("FAIL", "host", clean(f"LINUX_RUN_HOST is not set and {user_config_name()} "
@@ -837,7 +849,7 @@ def run_doctor(args: argparse.Namespace,
     add("ok", "worker", "reachable, key accepted")
     if p.returncode == 0:
         st = parse_status(p.stdout)
-        problems = health_problems(st)
+        problems = health_problems(st, args.worker_arch)
         if not problems:
             add("ok", "health", ", ".join(f"{k}={v}" for k, v in st.items()))
         for state, text in problems:
@@ -1599,6 +1611,13 @@ def _seconds(value) -> int | None:
         raise argparse.ArgumentTypeError(f"not a number of seconds: {value!r}")
 
 
+def _arch(value: str) -> str:
+    # Not `choices`: argparse would list "" (unset) as one of them.
+    if value and value not in ARCHES:
+        raise argparse.ArgumentTypeError(f"not {' or '.join(ARCHES)}: {value!r}")
+    return value
+
+
 def install_skill(dest: str | None, force: bool) -> int:
     """Copy this file and SKILL.md beside it into a skill folder. Contacts no worker."""
     target = Path(dest) if dest else Path.home() / ".claude" / "skills" / "linux-run"
@@ -1652,7 +1671,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--worker", metavar="NAME",
                    help="named worker from the user config file (default: $LINUX_RUN_WORKER, "
                         "else the config file)")
-    p.add_argument("--arch", choices=(*ARCHES, ""), metavar="{%s}" % ",".join(ARCHES),
+    p.add_argument("--arch", type=_arch, metavar="{%s}" % ",".join(ARCHES),
                    help="a named worker of this architecture (default: $LINUX_RUN_ARCH)")
     p.add_argument("--backend", default=os.environ.get("LINUX_RUN_BACKEND", "static-vm"),
                    help="backend name (default: static-vm)")
