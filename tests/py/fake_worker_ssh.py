@@ -5,7 +5,7 @@
 Called as: fake_worker_ssh.py [-o OPT ...] -- HOST "VERB ARGS". State lives in
 $FAKE_WORKER_ROOT. No shell, no docker: `docker` records its NUL-separated stdin and `exec` records the script it was given
 and exits with $FAKE_EXEC_RC; both first write the files named in $FAKE_EXEC_WRITES (separated by spaces). `status` prints $FAKE_STATUS (or a healthy default); FAKE_OLD_WORKER makes it an
-unknown verb. $FAKE_GET_TAR names a file that `get` sends instead of the workdir. $FAKE_FAIL names a verb that fails with $FAKE_STDERR. Every call is appended to calls.jsonl.
+unknown verb. $FAKE_JOB_SLOW makes both create `job-started` and wait that many seconds. $FAKE_GET_TAR names a file that `get` sends instead of the workdir. $FAKE_FAIL names a verb that fails with $FAKE_STDERR. Every call is appended to calls.jsonl.
 """
 import json
 import os
@@ -53,6 +53,10 @@ def job_writes(d):
     for name in os.environ.get("FAKE_EXEC_WRITES", "").split():
         (d / name).parent.mkdir(parents=True, exist_ok=True)
         (d / name).write_text("from the job")
+    if os.environ.get("FAKE_JOB_SLOW"):
+        import time
+        (root / "job-started").touch()
+        time.sleep(float(os.environ["FAKE_JOB_SLOW"]))
 
 
 if verb == os.environ.get("FAKE_FAIL"):

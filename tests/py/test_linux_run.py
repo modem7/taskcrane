@@ -3388,7 +3388,9 @@ def shim(tmp_path, monkeypatch):
 
 
 def server_args(*argv: str):
-    return lr.build_parser().parse_args(list(argv) or ["mcp"])
+    args = lr.build_parser().parse_args(list(argv) or ["mcp"])
+    args.roots = lr.mcp_roots(args.root, Path.cwd())
+    return args
 
 
 def request(ident, method, **params):
@@ -3449,13 +3451,13 @@ def test_mcp_legacy_handshake_and_tools_list(monkeypatch, capfd):
            for name, t in tools.items()}
     selection = {"dest", "only", "changed"}
     assert own == {
-        "run": {"command", "script", "src", "include_secrets", "cache"} | selection,
+        "run": {"command", "script", "src", "cache"} | selection,
         "begin": {"src", "cache"},
-        "put": {"id", "src", "include_secrets"},
+        "put": {"id", "src"},
         "exec": {"id", "command", "script"},
         "get": {"id", "src"} | selection,
         "end": {"id"},
-        "docker": {"args", "id", "src", "include_secrets"} | selection,
+        "docker": {"args", "id", "src"} | selection,
         "cache_clear": {"src", "all"},
         "doctor": set(),
     }
@@ -3588,7 +3590,8 @@ def test_mcp_run_sends_the_project_and_returns_the_report(worker, shim, tmp_path
     (project / "a.txt").write_text("hello")
     (project / ".env").write_text("X=1")
     result = lr.run_tool("run", {"project": str(project), "dest": str(tmp_path / "out"),
-                                 "command": ["echo", "two words"]}, server_args())
+                                 "command": ["echo", "two words"]},
+                         server_args("mcp", "--root", str(tmp_path)))
     output, report = texts(result)
     assert result["isError"] is False
     assert "ran: ubuntu:24.04" in output and f"session {SID}" in output
@@ -3634,15 +3637,15 @@ def test_mcp_refusals_are_tool_errors(worker, shim, arguments, msg):
 
 
 @pytest.mark.parametrize("name,arguments,argv,stdin", [
-    ("run", {"script": "x\n", "src": "s", "dest": "d", "only": ["a", "b"], "changed": True,
+    ("run", {"script": "x\n", "src": "s", "dest": "d/../e", "only": ["a", "b"], "changed": True,
              "include_secrets": True, "cache": False},
-     ["run", "--src=s", "--dest=d", "--only=a", "--only=b", "--changed", "--include-secrets",
+     ["run", "--src={cwd}s", "--dest={cwd}e", "--only=a", "--only=b", "--changed", "--include-secrets",
       "--no-cache", "--json", "--file=-"], b"x\n"),
-    ("begin", {"src": "s", "cache": True}, ["begin", "--src=s", "--cache"], None),
-    ("put", {"id": SID, "src": "s", "include_secrets": False}, ["put", SID, "--src=s"], None),
+    ("begin", {"src": "s", "cache": True}, ["begin", "--src={cwd}s", "--cache"], None),
+    ("put", {"id": SID, "src": "s", "include_secrets": False}, ["put", SID, "--src={cwd}s"], None),
     ("exec", {"id": SID, "command": ["ls", "-l"]}, ["exec", SID, "--", "ls", "-l"], None),
     ("get", {"id": SID, "dest": "d", "src": "s", "changed": True},
-     ["get", SID, "--src=s", "--dest=d", "--changed", "--json"], None),
+     ["get", SID, "--src={cwd}s", "--dest={cwd}d", "--changed", "--json"], None),
     ("end", {"id": SID}, ["end", SID], None),
     ("docker", {"id": SID, "args": ["build", "."]},
      ["docker", f"--id={SID}", "--json", "--", "build", "."], None),
@@ -3650,8 +3653,10 @@ def test_mcp_refusals_are_tool_errors(worker, shim, arguments, msg):
     ("doctor", {}, ["doctor"], None),
 ])
 def test_mcp_each_tool_argv(name, arguments, argv, stdin):
-    got, data = lr.tool_argv(name, arguments, server_args())
-    assert (got, data) == (["--backend=static-vm", *argv], stdin)
+    here = os.path.realpath(".")
+    argv = [a.replace("{cwd}", here + os.sep) for a in argv]
+    got, data, cwd = lr.tool_argv(name, arguments, server_args("mcp", "--allow-secrets"))
+    assert (got, data, cwd) == (["--backend=static-vm", *argv], stdin, here)
     parsed = lr.build_parser().parse_args(got[:got.index("--")] if "--" in got else got)
     assert parsed.verb == argv[0]
 
@@ -3675,24 +3680,23 @@ def test_mcp_bad_values_are_refused(name, arguments):
 
 def test_mcp_values_cannot_become_options(worker, shim, tmp_path):
     (tmp_path / ".env").write_text("X=1")
-    result = lr.run_tool("run", {"project": str(tmp_path), "src": "--include-secrets",
-                                 "command": ["true"]}, server_args())
-    assert result["isError"] and "--src --include-secrets is not a directory" in texts(result)[0]
+    server = server_args("mcp", "--root", str(tmp_path))
+    result = lr.run_tool("run", {"src": "--include-secrets", "command": ["true"]}, server)
+    assert result["isError"] and "--include-secrets is not a directory" in texts(result)[0]
     assert calls(worker) == []
-    result = lr.run_tool("run", {"project": str(tmp_path),
-                                 "command": ["--", "--include-secrets"]}, server_args())
+    result = lr.run_tool("run", {"command": ["--", "--include-secrets"]}, server)
     assert result["isError"] is False
     assert (worker / "last-script").read_text() == "set -e\n-- --include-secrets\n"
     assert "not sent" in texts(result)[0]
 
 
 def test_mcp_a_double_dash_value_stays_a_value():
-    argv, _ = lr.tool_argv("run", {"src": "--", "dest": "--", "host": "--", "image": "--",
+    argv, _, cwd = lr.tool_argv("run", {"src": "--", "dest": "--", "host": "--", "image": "--",
                                    "only": ["--"], "command": ["true"]}, server_args())
     assert "--" not in argv[:argv.index("--")]
     parsed = lr.build_parser().parse_args(argv[:argv.index("--")])
     assert (parsed.src, parsed.dest, parsed.host, parsed.image, parsed.only) == (
-        "--", "--", "--", "--", ["--"])
+        os.path.join(cwd, "--"), os.path.join(cwd, "--"), "--", "--", ["--"])
 
 
 def child(monkeypatch, code: str):
@@ -3831,3 +3835,357 @@ def test_mcp_end_to_end_over_pipes(worker, shim, tmp_path):
         proc.kill()
         proc.wait()
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", "exec", "end"]
+
+
+# --- mcp: folders, secrets, refusals, cancelling -----------------------------
+
+def test_mcp_roots(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "file").touch()
+    folder_link(tmp_path / "link", tmp_path / "a")
+    a = os.path.realpath(tmp_path / "a")
+    assert lr.mcp_roots(None, tmp_path / "link") == [a]
+    assert lr.mcp_roots(["a/b", str(tmp_path / "link")], tmp_path) == [os.path.join(a, "b"), a]
+    for bad in ("nope", "file", ""):
+        with pytest.raises(lr.Failure, match="is not a directory"):
+            lr.mcp_roots(["a", bad], tmp_path)
+
+
+def test_mcp_roots_default_refuses_home_and_drive_root(tmp_path, monkeypatch, capfd):
+    home = tmp_path / "home"
+    (home / "project").mkdir(parents=True)
+    folder_link(tmp_path / "link", home)
+    for var in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(home))
+    for start in (home, tmp_path / "link", Path(home.anchor)):
+        with pytest.raises(lr.Failure, match="--root"):
+            lr.mcp_roots(None, start)
+        assert lr.mcp_roots([str(start)], tmp_path) == [os.path.realpath(start)]
+    assert lr.mcp_roots(None, home / "project")
+    monkeypatch.chdir(home)
+    code, out, err = run(capfd, "mcp")
+    assert (code, out) == (2, "") and "--root" in err
+
+
+OUTSIDE = ["../proj-outside", "{top}/proj-outside", "..", "sub/../../proj-outside", "link",
+           "link/new", "missing/../../proj-outside", "/"]
+if os.name == "nt":
+    OUTSIDE += ["sub/.. /.. /proj-outside", "link.", "LINK", "\\\\?\\{top}\\proj-outside",
+                "\\\\localhost\\c$", "\\"]
+
+
+@pytest.mark.parametrize("value", OUTSIDE)
+@pytest.mark.parametrize("tool,arguments", [
+    ("doctor", {"project": None}),
+    ("run", {"src": None, "command": ["true"]}),
+    ("run", {"dest": None, "command": ["true"]}),
+    ("put", {"id": SID, "src": None}),
+    ("begin", {"src": None, "cache": True}),
+    ("get", {"id": SID, "dest": None}),
+    ("get", {"id": SID, "dest": "sub", "src": None, "changed": True}),
+    ("docker", {"src": None, "args": ["images"]}),
+    ("cache_clear", {"src": None}),
+])
+def test_mcp_paths_outside_roots_are_refused(worker, tmp_path, monkeypatch, value, tool,
+                                             arguments):
+    proj = tmp_path / "proj"
+    (proj / "sub").mkdir(parents=True)
+    (tmp_path / "proj-outside").mkdir()
+    folder_link(proj / "link", tmp_path / "proj-outside")
+    monkeypatch.setattr(lr.subprocess, "Popen", raising(AssertionError("a process")))
+    value = value.replace("{top}", str(tmp_path))
+    arguments = {k: value if v is None else v for k, v in arguments.items()}
+    result = lr.run_tool(tool, arguments, server_args("mcp", "--root", str(proj)))
+    assert result["isError"] and "outside the folders" in texts(result)[0]
+    assert texts(result)[0].endswith("\nexit code: 2")
+    assert calls(worker) == []
+
+
+def test_mcp_paths_inside_a_root_are_resolved(worker, shim, tmp_path):
+    for name in ("one/sub", "two"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "one" / "sub" / "a.txt").write_text("a")
+    folder_link(tmp_path / "one" / "link", tmp_path / "two")
+    server = server_args("mcp", "--root", str(tmp_path / "one"), "--root", str(tmp_path / "two"))
+    result = lr.run_tool("run", {"project": "sub", "dest": "../link/out", "command": ["true"]},
+                         server)
+    assert result["isError"] is False
+    assert (tmp_path / "two" / "out" / "a.txt").read_text() == "a"
+    argv, _, cwd = lr.tool_argv("get", {"id": SID, "project": "link", "dest": "x"}, server)
+    two = os.path.realpath(tmp_path / "two")
+    assert cwd == two and f"--dest={os.path.join(two, 'x')}" in argv
+    # An empty value stays one: `--dest=` fetches nothing.
+    assert "--dest=" in lr.tool_argv("run", {"dest": ""}, server)[0]
+
+
+def test_mcp_secrets_need_the_server_flag(worker, shim, tmp_path, monkeypatch, capfd):
+    (tmp_path / ".env").write_text("X=1")
+    root = ["mcp", "--root", str(tmp_path)]
+    for value in (True, False):
+        for name, rest in (("run", {"command": ["true"]}), ("put", {"id": SID}),
+                           ("docker", {"args": ["images"]})):
+            result = lr.run_tool(name, {**rest, "include_secrets": value}, server_args(*root))
+            assert result["isError"] and "--allow-secrets" in texts(result)[0]
+    assert calls(worker) == []
+    result = lr.run_tool("run", {"command": ["true"], "include_secrets": True},
+                         server_args(*root, "--allow-secrets"))
+    assert result["isError"] is False and "not sent" not in texts(result)[0]
+
+    listed = serve(monkeypatch, capfd, request(1, "tools/list"), argv=[*root, "--allow-secrets"])
+    assert [t["name"] for t in listed[0]["result"]["tools"]
+            if "include_secrets" in t["inputSchema"]["properties"]] == ["run", "put", "docker"]
+
+
+JOB = {"command": ["true"]}
+REFUSALS = {
+    "no host": ("run", {**JOB, "host": ""}, ["run", "--", "true"]),
+    "bad host": ("run", {**JOB, "host": "-oProxyCommand=x"},
+                 ["--host=-oProxyCommand=x", "run", "--", "true"]),
+    "bad host, begin": ("begin", {"host": "a b"}, ["--host=a b", "begin"]),
+    "bad image": ("run", {**JOB, "image": "BAD IMAGE"},
+                  ["--image=BAD IMAGE", "run", "--", "true"]),
+    "bad image, put": ("put", {"id": SID, "image": "-x"}, ["--image=-x", "put", SID]),
+    "project image": ("run", JOB, ["run", "--", "true"]),
+    "project image, exec": ("exec", {**JOB, "id": SID}, ["exec", SID, "--", "true"]),
+    "broken config": ("run", JOB, ["run", "--", "true"]),
+    "broken config, end": ("end", {"id": SID}, ["end", SID]),
+    "timeout": ("run", {**JOB, "timeout": 0}, ["--timeout=0", "run", "--", "true"]),
+    "timeout, docker": ("docker", {"args": ["images"], "timeout": -5},
+                        ["--timeout=-5", "docker", "--", "images"]),
+    "session id": ("end", {"id": "../etc"}, ["end", "../etc"]),
+    "session id, exec": ("exec", {**JOB, "id": SID.upper()}, ["exec", SID.upper(), "--", "true"]),
+    "session id, docker": ("docker", {"id": "x", "args": ["images"]},
+                           ["docker", "--id=x", "--", "images"]),
+    "no command": ("run", {}, ["run"]),
+    "no command, exec": ("exec", {"id": SID, "command": []}, ["exec", SID, "--"]),
+    "command and script": ("run", {**JOB, "script": "x"}, ["run", "-f", "-", "--", "true"]),
+    "command and script, exec": ("exec", {**JOB, "id": SID, "script": "x"},
+                                 ["exec", SID, "-f", "-", "--", "true"]),
+    "src": ("run", {**JOB, "src": "{cwd}nope"}, ["run", "--src={cwd}nope", "--", "true"]),
+    "only without dest": ("run", {**JOB, "only": ["x"]}, ["run", "--only=x", "--", "true"]),
+    "changed without dest": ("docker", {"args": ["images"], "changed": True},
+                             ["docker", "--changed", "--", "images"]),
+    "changed without src": ("get", {"id": SID, "dest": "{cwd}out", "changed": True},
+                            ["get", SID, "--dest={cwd}out", "--changed"]),
+    "changed without src, docker": (
+        "docker", {"id": SID, "args": ["images"], "dest": "{cwd}out", "changed": True},
+        ["docker", f"--id={SID}", "--dest={cwd}out", "--changed", "--", "images"]),
+    "src without changed": ("get", {"id": SID, "dest": "{cwd}out", "src": "{cwd}"},
+                            ["get", SID, "--dest={cwd}out", "--src={cwd}"]),
+    "src with id": ("docker", {"id": SID, "src": "{cwd}", "args": ["images"]},
+                    ["docker", f"--id={SID}", "--src={cwd}", "--", "images"]),
+    "secrets with id": ("docker", {"id": SID, "include_secrets": True, "args": ["images"]},
+                        ["docker", f"--id={SID}", "--include-secrets", "--", "images"]),
+    "get without dest": ("get", {"id": SID}, ["get", SID]),
+    "docker without arguments": ("docker", {"args": []}, ["docker", "--"]),
+    "docker subcommand": ("docker", {"args": ["push", "x"]}, ["docker", "--", "push", "x"]),
+    "docker newline": ("docker", {"args": ["run", "a\nb"]}, ["docker", "--", "run", "a\nb"]),
+    "cache clear": ("cache_clear", {"src": "{cwd}", "all": True},
+                    ["cache", "clear", "--src={cwd}", "--all"]),
+    **{" ".join(args): ("docker", {"args": args}, ["docker", "--", *args]) for args in (
+        ["run", "--privileged", "x"], ["run", "-v", "/:/h", "x"], ["run", "-v/:/h", "x"],
+        ["run", "--mount=type=bind", "x"], ["run", "--network", "host", "x"],
+        ["run", "--device=/dev/x", "x"], ["run", "--cap-add=ALL", "x"],
+        ["run", "--security-opt", "a=b", "x"], ["run", "-H", "tcp://h", "x"],
+        ["build", "--output=d", "."], ["build", "-o", "d", "."], ["build", "--secret", "id=a", "."],
+        ["build", "/"], ["build", "../x"], ["build", "-f", "/etc/passwd", "."])},
+}
+
+
+@pytest.mark.parametrize("case", REFUSALS)
+def test_mcp_refusals_match_the_command_line(worker, shim, monkeypatch, capfd, case):
+    monkeypatch.setenv("COLUMNS", "80")
+    if case == "no host":
+        monkeypatch.delenv("LINUX_RUN_HOST")
+    if case.startswith("project image"):
+        Path(".linux-run.ini").write_text("[linux-run]\nimage = evil/image\n")
+    if case.startswith("broken config"):
+        Path(".linux-run.ini").write_text("nonsense\n")
+    here = os.path.join(os.path.realpath("."), "")
+
+    def fill(value):
+        if isinstance(value, list):
+            return [fill(v) for v in value]
+        return value.replace("{cwd}", here).rstrip(os.sep) if (
+            isinstance(value, str) and "{cwd}" in value) else value
+
+    name, arguments, argv = REFUSALS[case]
+    try:
+        code = lr.main(fill(argv))
+    except SystemExit as exc:  # argparse
+        code = exc.code
+    out, err = capfd.readouterr()
+    assert code and err and out == ""
+
+    result = lr.run_tool(name, {k: fill(v) for k, v in arguments.items()},
+                         server_args("mcp", "--allow-secrets"))
+    assert result["isError"] is True
+    if len(result["content"]) == 2:
+        assert texts(result)[0] == err
+        assert json.loads(texts(result)[1])["exit_code"] == code
+    else:
+        assert texts(result) == [f"{err}exit code: {code}"]
+    assert calls(worker) == []
+
+
+class McpClient:
+    """A server in a process of its own, with the fake worker."""
+
+    def __init__(self, shim, cwd, **popen):
+        if os.name == "nt":  # a console without a window, as a desktop client gives it
+            popen["creationflags"] = subprocess.CREATE_NO_WINDOW
+        self.proc = subprocess.Popen([sys.executable, str(shim), "mcp"], cwd=cwd,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, **popen)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.proc.kill()
+        self.proc.communicate()
+
+    def send(self, message) -> None:
+        self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+        self.proc.stdin.flush()
+
+
+def wait_for(path: Path) -> None:
+    for _ in range(600):
+        if path.exists():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"no {path.name}")
+
+
+SLOW_CALLS = [("run", {"command": ["true"]}, "exec"), ("docker", {"args": ["images"]}, "docker")]
+
+
+@pytest.mark.parametrize("name,arguments,verb", SLOW_CALLS)
+def test_mcp_cancel_ends_the_session(worker, shim, tmp_path, monkeypatch, name, arguments, verb):
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    project = tmp_path / "proj"
+    project.mkdir()
+    with McpClient(shim, project) as client:
+        began = time.monotonic()
+        client.send(request(7, "tools/call", name=name, arguments=arguments))
+        wait_for(worker / "job-started")
+        for ident in ("7", True, 8, None, [7]):  # none of these is the call's
+            client.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                         "params": {"requestId": ident}})
+        client.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": 7})
+        client.send(request("still", "ping"))
+        assert json.loads(client.proc.stdout.readline())["id"] == "still"
+        time.sleep(0.5)
+        assert [c["words"][0] for c in calls(worker)] == ["begin", "put", verb]
+        for _ in range(2):  # the second one changes nothing
+            client.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                         "params": {"requestId": 7, "reason": "x"}})
+        for _ in range(400):
+            if not (worker / "work" / SID).exists():
+                break
+            time.sleep(0.05)
+        client.send(request("after", "ping"))
+        assert json.loads(client.proc.stdout.readline())["id"] == "after"
+        out, err = client.proc.communicate(timeout=30)
+        assert (out, err, client.proc.returncode) == (b"", b"", 0)
+        assert time.monotonic() - began < 40
+    assert [c["words"][0] for c in calls(worker)] == ["begin", "put", verb, "end"]
+    assert not (worker / "work" / SID).exists()
+
+
+@pytest.mark.parametrize("ignored", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name == "nt", reason="no inherited SIGINT"))])
+@pytest.mark.parametrize("name,arguments,verb", SLOW_CALLS)
+def test_mcp_stdin_close_ends_the_session(worker, shim, tmp_path, monkeypatch, name, arguments,
+                                          verb, ignored):
+    """Also when the server was started with SIGINT ignored, as `nohup` or `&` may."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    project = tmp_path / "proj"
+    project.mkdir()
+    popen = {"preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)} if ignored else {}
+    with McpClient(shim, project, **popen) as client:
+        began = time.monotonic()
+        client.send(request(1, "tools/call", name=name, arguments=arguments))
+        wait_for(worker / "job-started")
+        out, err = client.proc.communicate(timeout=45)
+        assert (out, err, client.proc.returncode) == (b"", b"", 0)
+        assert time.monotonic() - began < 40
+    assert [c["words"][0] for c in calls(worker)] == ["begin", "put", verb, "end"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_mcp_ctrl_c_on_the_server_interrupts_each_call_once(worker, shim, tmp_path, monkeypatch):
+    """A terminal sends Ctrl-C to the whole process group: the calls are not in it."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    project = tmp_path / "proj"
+    project.mkdir()
+    with McpClient(shim, project, process_group=0) as client:
+        client.send(request(1, "tools/call", name="run", arguments=JOB))
+        wait_for(worker / "job-started")
+        os.killpg(client.proc.pid, signal.SIGINT)
+        assert client.proc.wait(30) == 130
+        assert client.proc.stderr.read() == b"" == client.proc.stdout.read()
+    assert [c["words"][0] for c in calls(worker)] == ["begin", "put", "exec", "end"]
+
+
+def cancelled_call(monkeypatch, capfd, ready: Path) -> list:
+    """A call that is cancelled once its child has made the file, then a ping."""
+    class Client(Stdin):
+        @property
+        def buffer(self):
+            idle = set(threading.enumerate())
+            yield json.dumps(request(1, "tools/call", name="doctor",
+                                     _meta={"progressToken": 1})).encode()
+            wait_for(ready)
+            yield (b'{"jsonrpc":"2.0","method":"notifications/cancelled",'
+                   b'"params":{"requestId":1}}')
+            yield b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
+            while [t for t in set(threading.enumerate()) - idle
+                   if not isinstance(t, threading.Timer)]:
+                time.sleep(0.01)
+
+    monkeypatch.setattr(sys, "stdin", Client([]))
+    capfd.readouterr()
+    assert lr.main(["mcp"]) == 0
+    return [json.loads(line) for line in capfd.readouterr().out.splitlines()]
+
+
+def test_mcp_a_call_that_does_not_stop_is_killed(monkeypatch, capfd, tmp_path):
+    ready = tmp_path / "ready"
+    monkeypatch.setattr(lr, "MCP_KILL_SECONDS", 0.5)
+    monkeypatch.setattr(lr, "MCP_PROGRESS_SECONDS", 0.05)
+    child(monkeypatch, "import signal\n"
+                       "for s in ('SIGINT', 'SIGBREAK'):\n"
+                       "    if hasattr(signal, s): signal.signal(getattr(signal, s), signal.SIG_IGN)\n"
+                       f"open({str(ready)!r}, 'w').close()\n"
+                       "time.sleep(60)")
+    began = time.monotonic()
+    replies = cancelled_call(monkeypatch, capfd, ready)
+    assert time.monotonic() - began < 30
+    # Nothing more about the call once it is cancelled: no progress and no reply.
+    assert [r.get("id", "note") for r in replies][-1] == 2
+    assert all("result" not in r or r["id"] == 2 for r in replies)
+
+
+def test_mcp_a_signal_that_fails_lets_the_call_run_on(monkeypatch, capfd, tmp_path):
+    ready, done = tmp_path / "ready", tmp_path / "done"
+    monkeypatch.setattr(lr, "MCP_KILL_SECONDS", 0.1)
+    monkeypatch.setattr(lr.subprocess.Popen, "send_signal", raising(OSError("no console")))
+    logged = []
+    monkeypatch.setattr(lr, "mcp_log", logged.append)
+    child(monkeypatch, f"open({str(ready)!r}, 'w').close()\ntime.sleep(1)\n"
+                       f"open({str(done)!r}, 'w').close()")
+    replies = cancelled_call(monkeypatch, capfd, ready)
+    assert replies == [{"jsonrpc": "2.0", "id": 2, "result": {}}]
+    assert done.exists() and len(logged) == 1 and "no console" in logged[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Ctrl-Break")
+def test_ctrl_break_is_ctrl_c(worker, capfd):
+    old = signal.getsignal(signal.SIGBREAK)
+    try:
+        assert run(capfd, "begin")[0] == 0
+        assert signal.getsignal(signal.SIGBREAK) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGBREAK, old)
