@@ -444,9 +444,8 @@ as_worker() {
 
 # Stops the running command of as_worker with all of its session, then this shell.
 stop_step() { # SIGNAL
-    local pid pids found own sids='' _
+    local pid pids found sids='' _
     trap '' INT TERM HUP
-    own=$(ps -o sid= -p "$$" | tr -d ' ')
     # A command that has only just started may have no session of its own yet.
     for _ in $(seq 1 20); do
         # Empty when no command runs.
@@ -454,7 +453,8 @@ stop_step() { # SIGNAL
         [ -n "$pid" ] || break
         pids=$pid found=$pid
         while found=$(pgrep -d, -P "$found"); do pids+=,$found; done
-        sids=$(ps -o sid= -p "$pids" | tr -d ' ' | grep -vxF "$own" | sort -u | paste -sd, -) || true
+        # Only a session that one of these processes leads: never the caller's own.
+        sids=$(ps -o pid=,sid= -p "$pids" | awk '$1 == $2 { print $1 }' | paste -sd, -) || true
         [ -z "$sids" ] || break
         sleep 0.1
     done

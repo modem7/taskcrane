@@ -738,6 +738,51 @@ uid=1001; '"$command" 2>&1 </dev/null) || rc=$?
         if pkill -KILL -f "^sleep 6[12]\.$$\$"; then fail "$signal during $command left a process"; fi
     done
 done
+# The same for a signal to all of install.sh's process group, where the step runs in
+# a subshell that can outlive install.sh. The rest of the caller's session stays. All
+# of it is in a session made for the test, and only the group in it is signalled.
+cat >"$tmp/login.py" <<'EOF'
+import os, signal, subprocess, sys, time
+
+name, code, up, mark = sys.argv[1:]
+os.setsid()
+other = subprocess.Popen(["sleep", "63." + mark], process_group=0)
+install = subprocess.Popen(["bash", "-c", code], process_group=0)
+def wait_until(what, check):
+    for _ in range(100):
+        if check():
+            return
+        time.sleep(0.1)
+    print("after 10 seconds, not", what, flush=True)
+wait_until("started", lambda: os.path.exists(up))
+os.killpg(install.pid, getattr(signal, "SIG" + name))
+# At once, as a login shell does; the alarm ends a wait that takes too long.
+signal.alarm(20)
+install.wait()
+signal.alarm(0)
+step = ["pgrep", "-f", rf"^sleep 6[12]\.{mark}$"]
+wait_until("stopped", lambda: subprocess.run(step, stdout=subprocess.DEVNULL).returncode)
+print("status", install.returncode, "other", other.poll(), flush=True)
+other.kill()
+EOF
+for signal in INT TERM HUP; do
+    for command in \
+        'x=$(as_worker bash -c ": >\"$up\"; sleep 61.$mark | sh" || true)' \
+        'if grep -q x <<<"$(as_worker bash -c ": >\"$up\"; sleep 61.$mark" || true)"; then :; fi' \
+        'if as_worker bash -c ": >\"$up\"; sleep 61.$mark" | grep x; then :; fi' \
+        'as_worker bash -c ": >\"$up\"; sleep 61.$mark & sleep 62.$mark" </dev/null || true'; do
+        rm -f "$tmp/up"
+        rc=0
+        # As runuser does, the stub outlives the signal; the command gets it as usual.
+        out=$(LIB=$lib up=$tmp/up mark=$$ python3 "$tmp/login.py" "$signal" '. "$LIB"
+runuser() { trap : INT TERM HUP; shift 3; "$@"; }
+uid=1001; '"$command; echo went on" "$tmp/up" "$$" 2>/dev/null </dev/null) || rc=$?
+        want=-$(kill -l "$signal")
+        [ "$rc" -eq 0 ] && [ "$out" = "status $want other None" ] ||
+            fail "$signal to the group during $command: exit $rc, got: $out"
+        if pkill -KILL -f "^sleep 6[123]\.$$\$"; then fail "$signal to the group during $command left a process"; fi
+    done
+done
 # The system's programs come before those in worker's home, which are still found.
 mkdir -p "$tmp/planted/bin"
 for name in cat tc-only-here; do printf '#!/bin/sh\necho planted\n' >"$tmp/planted/bin/$name"; done
