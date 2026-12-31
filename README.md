@@ -28,7 +28,7 @@ On your PC, your agent runs the client (`client/linux_run.py`), which talks to t
 
 ### Platforms: your PC and a worker
 
-- **A worker:** an amd64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image, all build cache and the dependency caches that no job uses). On Proxmox, [a script makes the VM](#proxmox).
+- **A worker:** an amd64 or arm64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image, all build cache and the dependency caches that no job uses). arm64 is not in v0.9.0 or earlier; it is tested in CI on GitHub's runners, not on a board or a cloud VM. On Proxmox, [a script makes the VM](#proxmox) (amd64 only).
 - **A PC:** Python 3.12 or later, [uv](https://docs.astral.sh/uv/getting-started/installation/) or [pipx](https://pipx.pypa.io/) to install the client, Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git astral-sh.uv Python.Python.3.13` installs all three; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git. macOS is tested in CI only: on a GitHub macOS runner, the client from the current source installs with uv and pipx and its tests pass. It has not been tried on a real Mac, and no job has been run from macOS to a worker. On a Mac, follow the Linux quick start.
 
 ## Quick start (Windows)
@@ -91,7 +91,7 @@ New-Item -ItemType Directory -Force taskcrane-test
 cd taskcrane-test
 Set-Content hello.txt "hello from my PC"
 $env:LINUX_RUN_HOST = "taskcrane"
-$env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.3.0"
+$env:LINUX_RUN_IMAGE = "ghcr.io/modem7/tooling-linux-worker:0.4.0"
 linux-run doctor
 $id = linux-run begin
 linux-run put $id --src .
@@ -105,11 +105,11 @@ linux-run end $id
 linux-run run --src . -- cat hello.txt
 ```
 
-`doctor` names the first check that fails. The image is one the installer has already pulled, with common build and test tools; without `LINUX_RUN_IMAGE` (or `image` in a [config file](#config-file)) jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
+`doctor` names the first check that fails. The image has common build and test tools, and the installer has already pulled it (v0.9.0 and earlier pull `0.3.0`, so there `0.4.0` is pulled again in each session); without `LINUX_RUN_IMAGE` (or `image` in a [config file](#config-file)) jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
 
 ```powershell
 [Environment]::SetEnvironmentVariable("LINUX_RUN_HOST", "taskcrane", "User")
-[Environment]::SetEnvironmentVariable("LINUX_RUN_IMAGE", "ghcr.io/modem7/tooling-linux-worker:0.3.0", "User")
+[Environment]::SetEnvironmentVariable("LINUX_RUN_IMAGE", "ghcr.io/modem7/tooling-linux-worker:0.4.0", "User")
 ```
 
 **5. Give it to Claude Code.** Install it as a plugin or with `install-skill`, not both: with both, Claude Code lists the skill twice.
@@ -186,7 +186,7 @@ mkdir -p taskcrane-test
 cd taskcrane-test
 echo 'hello from my PC' >hello.txt
 export LINUX_RUN_HOST=taskcrane
-export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.3.0
+export LINUX_RUN_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.4.0
 linux-run doctor
 id=$(linux-run begin)
 linux-run put "$id" --src .
@@ -248,7 +248,7 @@ Instead of the two variables, you can keep the settings in a file:
 ```ini
 [linux-run]
 host = taskcrane
-image = ghcr.io/modem7/tooling-linux-worker:0.3.0
+image = ghcr.io/modem7/tooling-linux-worker:0.4.0
 ```
 
 On Windows it is `%APPDATA%\linux-run\config.ini`:

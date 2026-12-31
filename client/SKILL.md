@@ -156,7 +156,7 @@ Optional INI files, so that the variables need not be set. Each value comes from
 # user file
 [linux-run]
 host = taskcrane
-image = ghcr.io/modem7/tooling-linux-worker:0.3.0
+image = ghcr.io/modem7/tooling-linux-worker:0.4.0
 project_images = python:3.12 ghcr.io/your-name/*
 ```
 
@@ -208,7 +208,7 @@ python3 "$S" cache clear --all                 # every project's
 
 ## Browser tests
 
-Browser or Playwright tests need `--image ghcr.io/modem7/tooling-linux-worker-browser`; without its libraries Chromium does not start (exit 127). Install the browser for the project's own Playwright version in the same job as the tests:
+Browser or Playwright tests need an amd64 worker and `--image ghcr.io/modem7/tooling-linux-worker-browser`; without its libraries Chromium does not start (exit 127). Install the browser for the project's own Playwright version in the same job as the tests:
 
 ```bash
 python3 "$S" --image ghcr.io/modem7/tooling-linux-worker-browser exec "$ID" -f browser-test.sh

@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+The worker changes need a worker upgraded with `install.sh --upgrade`.
+
+### Added
+
+- arm64 workers: the installer takes an arm64 machine as well as an amd64 one. It is tested in CI on GitHub's arm64 runners, not on a board or a cloud VM.
+
+### Changed
+
+- The job image is `ghcr.io/modem7/tooling-linux-worker:0.4.0`, which is built for amd64 and arm64. `install.sh --upgrade` replaces the old one in the worker's image list: if `LINUX_RUN_IMAGE` or `image` in a config file names `0.3.0`, change it.
+
 ## [0.9.0] - 2026-12-31
 
 The worker changes need a worker upgraded with `install.sh --upgrade`.

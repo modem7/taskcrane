@@ -13,7 +13,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 lib=$tmp/lib.sh
-sed -e '/^# --- Main -/,$d' -e "s#/usr/sbin/sshd#$tmp/sshd#" "$root/install.sh" >"$lib"
+sed -e '/^# --- Main -/,$d' -e "s#/usr/sbin/sshd#$tmp/sshd#" \
+    -e "s#/run/systemd/system#$tmp#" "$root/install.sh" >"$lib"
 if grep -q '^parse_args "' "$lib"; then
     echo "FAIL: the main part of install.sh was not cut off"
     exit 1
@@ -80,6 +81,36 @@ for os in "debian 12" "ubuntu 25.10" "fedora 43"; do
     system "${os% *}" "${os#* }"
     wants "$os" 1 "needs Ubuntu 24.04 or 26.04, or Debian 13, this is: $os"
 done
+
+# --- Supported machines -------------------------------------------------------
+
+# machine NAME CODE: runs CODE on a machine for which uname -m says NAME.
+machine() {
+    step "uname() { echo $1; }; $2"
+}
+checks='id() { echo 0; }; take_run_lock() { :; }; check_os() { :; }
+check_account() { :; }; mode=install src=$tmp; : >"$tmp/taskcrane-shell"; check_machine'
+for name in x86_64 aarch64; do
+    machine "$name" "$checks"
+    wants "a machine $name" 0 ""
+done
+for name in armv7l riscv64; do
+    machine "$name" "$checks"
+    wants "a machine $name" 1 "needs an amd64 or arm64 machine, this is: $name"
+done
+rm "$tmp/taskcrane-shell"
+
+# buildx NAME ASSET SUM: the download and the checksum it is checked against.
+buildx() {
+    machine "$1" 'as_worker() { [ "$1" != sha256sum ] || return 1; }
+        curl() { echo "${@: -1}"; echo x >"$tmp/buildx"; }; sha256sum() { cat; }
+        WORKER_HOME=$tmp/home; install_buildx; rm "$tmp/buildx"'
+    wants "buildx on $1" 0 "/download/$version/buildx-$version.$2"$'\n'"$3  $tmp/buildx"
+    [[ $out != *warning* ]] || fail "buildx on $1: $out"
+}
+version=$(sed -n 's/^BUILDX_VERSION=//p' "$root/install.sh")
+buildx x86_64 linux-amd64 "$(sed -nE 's/^BUILDX_SHA256_AMD64=([0-9a-f]{64}) .*/\1/p' "$root/install.sh")"
+buildx aarch64 linux-arm64 "$(sed -nE 's/^BUILDX_SHA256_ARM64=([0-9a-f]{64}) .*/\1/p' "$root/install.sh")"
 
 # --- apt ----------------------------------------------------------------------
 

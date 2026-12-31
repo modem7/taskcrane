@@ -10,6 +10,17 @@
         "\\nFRONTEND_IMAGE=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})\\n"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The buildx that the installer downloads: its version, and the checksum for each architecture",
+      "managerFilePatterns": ["/^install\\.sh$/"],
+      "matchStrings": [
+        "\\nBUILDX_VERSION=(?<currentValue>v\\S+)",
+        "\\nBUILDX_SHA256_[A-Z0-9]+=(?<currentDigest>[a-f0-9]{64}) # (?<currentValue>v\\S+)"
+      ],
+      "depNameTemplate": "docker/buildx",
+      "datasourceTemplate": "github-release-attachments"
     }
   ]
 }
