@@ -419,13 +419,14 @@ prepare_kernel() {
 # that a job managed to leave there must not lead root elsewhere. Nothing of the
 # caller's environment is passed on but the proxy settings: some of it points into
 # the caller's own home. Nor is fd 9: a child that stays would hold the run lock.
+# Each command gets a session of its own, and the system's programs before ~/bin.
 as_worker() {
-    runuser -u worker -- env -i \
+    runuser -u worker -- setsid --wait env -i \
         HOME="$WORKER_HOME" USER=worker LOGNAME=worker \
         XDG_RUNTIME_DIR="/run/user/$uid" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
         DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
-        PATH="$WORKER_HOME/bin:/usr/local/bin:/usr/bin:/bin" \
+        PATH="/usr/local/bin:/usr/bin:/bin:$WORKER_HOME/bin" \
         ${http_proxy:+"http_proxy=$http_proxy"} \
         ${https_proxy:+"https_proxy=$https_proxy"} \
         ${no_proxy:+"no_proxy=$no_proxy"} \
@@ -531,11 +532,13 @@ install_buildx() {
 
 # A registry outage must not make the worker unusable, so this only warns.
 pull_images() {
-    local img
+    local img docker=$WORKER_HOME/bin/docker
+    # As in taskcrane-shell.
+    as_worker test -x "$docker" || docker=docker
     while read -r img; do
         [ -n "$img" ] || continue
         say "pulling $img"
-        as_worker timeout 600 docker pull --quiet "$img" >/dev/null </dev/null ||
+        as_worker timeout 600 "$docker" pull --quiet "$img" >/dev/null </dev/null ||
             warn "could not pull $img"
     done <"$IMAGE_LIST"
 }
