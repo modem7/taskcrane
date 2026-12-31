@@ -1866,8 +1866,36 @@ def test_doctor_shows_config_warnings_as_rows(worker, pinned, isolated_config, c
     warning = f"{path}: host cannot be set in a project file; ignored"
     code, out, err = run(capfd, "doctor")
     assert (code, err) == (0, "") and f"warn  config           {warning}\n" in out
+    code, out, err = run(capfd, "doctor", "--line", "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out)["systemMessage"] == f"linux-run worker host-a: {warning}"
     code, out, err = run(capfd, "doctor", "--line")
+    warning = ".linux-run.ini: host cannot be set in a project file; ignored"
     assert (code, err) == (0, "") and out == f"linux-run worker host-a: {warning}\n"
+
+
+# A long path and one that is not ASCII are cut and changed when they are printed.
+@pytest.mark.parametrize("name", ["private", "priv\u00e9", "/".join(["p" * 100] * 11)])
+@pytest.mark.parametrize("up", [0, 2])
+@pytest.mark.parametrize("line", ["host = h", "timeout = s3cret"])
+def test_doctor_line_shortens_the_project_files_path(
+        worker, pinned, isolated_config, monkeypatch, capfd, name, up, line):
+    if sys.platform != "linux" and len(name) > 100:
+        pytest.skip("the path is too long for this system")
+    folder = isolated_config / name
+    start = folder.joinpath("a", "b") if up else folder
+    start.mkdir(parents=True)
+    (folder / ".git").mkdir()
+    project_file(folder, line)
+    monkeypatch.chdir(start)
+    _, out, err = run(capfd, "doctor", "--line")
+    path = "../" * up + ".linux-run.ini"
+    assert err == "" and out == {
+        "host = h": f"linux-run worker host-a: {path}: host cannot be set in a project "
+                    "file; ignored\n",
+        "timeout = s3cret": f"linux-run config: broken config file {path}: timeout must be "
+                            "a whole number of at least 1\n",
+    }[line]
 
 
 def test_doctor_line_names_a_failure_before_a_warning(
@@ -1889,7 +1917,8 @@ def test_doctor_reports_a_broken_file(worker, isolated_config, capfd, where, for
     if not form:
         assert out == f"FAIL  config           {message}\n"
     elif form == ["--line"]:
-        assert out == f"linux-run config: {message}\n"
+        shown = message if where == "user" else message.replace(str(path), ".linux-run.ini")
+        assert out == f"linux-run config: {shown}\n"
     else:
         assert json.loads(out)["systemMessage"] == f"linux-run config: {message}"
     assert calls(worker) == []
