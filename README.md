@@ -105,7 +105,7 @@ linux-run end $id
 linux-run run --src . -- cat hello.txt
 ```
 
-`doctor` names the first check that fails. The image has common build and test tools, and the installer has already pulled it (v0.9.0 and earlier pull `0.3.0`, so there `0.4.0` is pulled on first use); without `LINUX_RUN_IMAGE` (or `image` in a [config file](#config-file)) jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
+`doctor` names the first check that fails. The image has common build and test tools, and the installer has already pulled it (v0.9.0 and earlier pull `0.3.0`, so there `0.4.0` is pulled again in each session); without `LINUX_RUN_IMAGE` (or `image` in a [config file](#config-file)) jobs run in a bare `ubuntu:24.04`. To keep the two variables for new terminals:
 
 ```powershell
 [Environment]::SetEnvironmentVariable("LINUX_RUN_HOST", "taskcrane", "User")
