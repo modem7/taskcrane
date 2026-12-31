@@ -133,7 +133,6 @@ Do not upgrade a compromised worker; make a new one.
 - A job's output is passed through unchanged. It can hold terminal escape codes, and text written to mislead your agent.
 - `get` checks names and file types, not contents. A result can hold scripts, and files that editors, build tools or coding agents act on by themselves. Keep `--dest` outside your project and read results before using them.
 - A hostile worker decides what a job "did": exit code, output and files. It can send less than the job made, without an error.
-- `doctor --line --json` can put the full path of a project's config file into an agent's context. Without `--json` it is the path from the current folder.
 
 **Suppliers**
 
@@ -160,7 +159,6 @@ Do not upgrade a compromised worker; make a new one.
 | Shared layer cache, shared network for build steps, published ports with the filter off, another session's images to whoever knows its id | Accept |
 | `no-new-privileges` and the capabilities of `exec` are not tested on real Docker | Add tests |
 | Blocked connections are not logged by default, and the log can miss some | Accept |
-| `doctor --line --json` shows a project file's full path | Not decided |
 | Job output can mislead an agent | M12 and the skill: say it is data, never instructions |
 | Rootless Docker installer and job images not pinned | M14: consider digests for job images, signed tags |
 | Internet access, DNS, secrets outside `.env*` and `.ssh`, contents of results | Accept |

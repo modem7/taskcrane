@@ -761,9 +761,9 @@ def print_line(args: argparse.Namespace, text: str) -> None:
 
 
 def shorten_project_path(args: argparse.Namespace, text: str) -> str:
-    """For `doctor --line`: the project file's path as seen from the current folder,
+    """For `doctor --line`, with or without `--json`: the project file's path as seen from the current folder,
     without the names of the folders above it. Before `clean`, which can change it."""
-    if args.cwd and args.line and not args.json:
+    if args.cwd and args.line:
         folder = args.cwd.resolve()
         for up, parent in enumerate((folder, *folder.parents)):
             path = show_path(parent / PROJECT_FILE)

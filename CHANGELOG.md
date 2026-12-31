@@ -13,7 +13,7 @@ The worker changes need a worker upgraded with `install.sh --upgrade`.
 
 ### Changed
 
-- `doctor --line` names a project's config file by its path from the current folder, not its full path. `doctor` and `doctor --line --json` still give the full path.
+- `doctor --line` names a project's config file by its path from the current folder, not its full path. `doctor --line --json` does the same; `doctor` still gives the full path.
 - `exec` and `docker run` jobs are on a network of their session's own instead of Docker's default one. The installer gives Docker the address range `10.201.0.0/16` for these, enough for about 255 open sessions, unless a `daemon.json` or a `--default-address-pool` flag is there already (Docker's own ranges are enough for about 30). Jobs of new sessions are refused when the range is used up.
 - The first run of the installer over an older worker restarts Docker when it adds that range, with `--key` too, so running jobs stop.
 - A name given with `docker build -t` is the session's own. `docker images` shows it as `tc.invalid/...`; `run`, `exec`, `put`, `FROM` and `COPY --from` find it by the name given. A name that another session uses is no longer refused.
