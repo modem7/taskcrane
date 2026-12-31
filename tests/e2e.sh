@@ -217,6 +217,21 @@ old_session=$("$tmp/ssh" tc begin)
 status=$("$tmp/ssh" tc status)
 if grep '^release=' <<<"$status"; then die "v0.1.0 reports a release, so the upgrade check proves nothing"; fi
 
+# Programs in worker's own folder do not stand in for the system's. Each notes its
+# use and then does its work. Only names that Docker's own scripts do not use.
+planted=(tee timeout sha256sum flock df curl)
+for name in "${planted[@]}"; do
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\necho %s >>/home/worker/tc-e2e-planted\nPATH=/usr/bin:/bin exec %s "$@"\n' "$name" "$name" |
+        as_worker tee "/home/worker/bin/$name" >/dev/null
+    as_worker chmod 755 "/home/worker/bin/$name"
+done
+planted_ran() { as_worker cat /home/worker/tc-e2e-planted 2>/dev/null; }
+# So that the check below can fail.
+as_worker /home/worker/bin/df / >/dev/null
+[ "$(planted_ran)" = df ] || die "a planted program does not note its use"
+as_worker rm /home/worker/tc-e2e-planted
+
 sudo "$root/install.sh" --upgrade || { docker_log; die "upgrade failed"; }
 cmp "$tmp/keys.before" /etc/ssh/authorized_keys.d/worker || die "upgrade changed the key file"
 cmp "$tmp/images.before" /etc/taskcrane/images || die "upgrade changed the image list"
@@ -241,6 +256,22 @@ client end "$id"
 client put "$old_session" --src "$tmp/src"
 [ "$(client exec "$old_session" -- cat in.txt)" = sent ] || die "no job runs in a session of v0.1.0"
 client end "$old_session"
+(cd / && sudo runuser -u worker -- env HOME=/home/worker /usr/local/bin/taskcrane-reap) || die "the reaper failed after the upgrade"
+ran=$(planted_ran) || true
+[ -z "$ran" ] || die "ran programs from worker's own folder: $ran"
+for name in "${planted[@]}"; do as_worker rm "/home/worker/bin/$name"; done
+
+# install.sh's own as_worker, with the real sudo and runuser: a session of its own,
+# and the exit status, stdin and output of the command.
+rc=0
+# For the shells that it starts to expand.
+# shellcheck disable=SC2016
+got=$(cd / && echo sent | sudo bash -c "WORKER_HOME=/home/worker uid=$(id -u worker)
+$(sed -n '/^as_worker() {/,/^}/p' "$root/install.sh")"'
+read -r _ _ _ _ _ mine _ </proc/$$/stat
+as_worker bash -c "read -r line; read -r _ _ _ _ _ sid _ </proc/\$\$/stat
+    [ \$sid = $mine ] || echo \"\$(id -un), own session, \$line\"; exit 7"') || rc=$?
+[[ $rc -eq 7 && $got == "worker, own session, sent" ]] || die "as_worker: want exit 7, got $rc: $got"
 left=$(networks)
 [ -z "$left" ] || die "networks left after end: $left"
 
@@ -253,6 +284,39 @@ sudo "$root/install.sh" --key "$tmp/key.pub" || { docker_log; die "install faile
 sudo "$root/install.sh" --key "$tmp/key.pub"
 lines=$(wc -l </etc/ssh/authorized_keys.d/worker)
 [ "$lines" -eq 1 ] || die "want 1 key line after two installs, got $lines"
+
+# --- What the key can do ------------------------------------------------------
+
+[ "$(stat -c '%U:%G %a' /etc/ssh/authorized_keys.d/worker)" = "root:root 644" ] ||
+    die "the key file is not root's"
+# What sshd itself sets for worker, whatever the key's line says.
+sshd_says=$(sudo /usr/sbin/sshd -T -C user=worker,host=localhost,addr=127.0.0.1)
+for line in 'forcecommand /usr/local/bin/taskcrane-shell' 'authorizedkeysfile /etc/ssh/authorized_keys.d/%u' \
+    'allowtcpforwarding no' 'allowagentforwarding no' 'x11forwarding no' 'permituserrc no' 'passwordauthentication no'; do
+    grep -ixF "$line" <<<"$sshd_says" >/dev/null || die "sshd does not say '$line' for worker"
+done
+# Only the verbs, and no shell.
+for line in 'cat /etc/passwd' 'sh -c begin' ''; do
+    rc=0
+    "$tmp/ssh" tc ${line:+"$line"} </dev/null >"$tmp/out" 2>"$tmp/err" || rc=$?
+    cat "$tmp/err" >&2
+    [[ $rc -eq 2 && ! -s $tmp/out ]] || die "'$line' over ssh: want exit 2 and no output, got $rc: $(cat "$tmp/out")"
+    grep -F 'unknown verb' "$tmp/err" >/dev/null || die "'$line' over ssh: no message"
+done
+# No terminal. ssh gives up when it asked for one with -tt.
+"$tmp/ssh" -tt tc status </dev/null >"$tmp/out" 2>"$tmp/err" || true
+cat "$tmp/err" >&2
+grep -F 'PTY allocation request failed' "$tmp/err" >/dev/null || die "the key got a terminal"
+# No forwarding: neither to a server that answers there, nor back from the worker.
+no_forward() { # MESSAGE SSH-ARGS...
+    local rc=0
+    timeout 30 "$tmp/ssh" "${@:2}" </dev/null >"$tmp/out" 2>"$tmp/err" || rc=$?
+    cat "$tmp/err" >&2
+    [[ $rc -eq 255 && ! -s $tmp/out ]] || die "ssh ${*:2}: want exit 255 and no output, got $rc: $(cat "$tmp/out")"
+    grep -F "$1" "$tmp/err" >/dev/null || die "ssh ${*:2}: failed, but not on the forwarding"
+}
+no_forward 'administratively prohibited' -W localhost:22 tc
+no_forward 'remote port forwarding failed' -o ExitOnForwardFailure=yes -R 0:localhost:22 tc status
 
 id=$(client begin)
 client put "$id" --src "$tmp/src"
@@ -289,6 +353,65 @@ client exec "$id" -- sh -c 'exit 137' 2>"$tmp/err" || rc=$?
 cat "$tmp/err" >&2
 [ "$rc" -eq 137 ] || die "job exiting 137: want exit 137, got $rc"
 if grep -F 'was killed' "$tmp/err" >/dev/null; then die "job exiting 137 reported as a timeout"; fi
+
+# --- A container's files and its root -----------------------------------------
+
+# A link in an archive leads to the container's files, not the worker's. The first
+# archive brings the links, the second one files that go through them. Both sides have
+# a /tmp, and busybox's tar follows such links (GNU's does not), so only the container
+# keeps the files off the worker. The worker's shell with a container that sees the
+# worker's /tmp shows that this proof can fail.
+mkdir -p "$tmp/links" "$tmp/through/absolute" "$tmp/through/relative"
+ln -s /tmp "$tmp/links/absolute"
+ln -s ../../../../tmp "$tmp/links/relative"
+touch "$tmp/through/absolute/tc-e2e-absolute" "$tmp/through/relative/tc-e2e-relative"
+outside=(/tmp/tc-e2e-absolute /tmp/tc-e2e-relative)
+through=(tar -c -C "$tmp/through" absolute/tc-e2e-absolute relative/tc-e2e-relative)
+l=$(client begin)
+tar -c -C "$tmp/links" absolute relative | "$tmp/ssh" tc "put $l busybox:1.37" || die "put of an archive with links failed"
+for name in absolute relative; do
+    [ "$(sudo readlink -f "/home/worker/work/$l/$name")" = /tmp ] || die "the link '$name' is not in the workdir"
+done
+"${through[@]}" | "$tmp/ssh" tc "put $l busybox:1.37" || die "put through links failed"
+for path in "${outside[@]}"; do
+    if sudo test -e "$path"; then die "put wrote $path on the worker"; fi
+done
+shared=$(mktemp)
+sed 's#--network none --cap-drop ALL#-v /tmp:/tmp &#' /usr/local/bin/taskcrane-shell >"$shared"
+[ "$(diff "$shared" /usr/local/bin/taskcrane-shell | grep -c '^>')" -eq 1 ] || die "the shell's put is not as expected"
+chmod 644 "$shared"
+"${through[@]}" | (cd / && sudo runuser -u worker -- env HOME=/home/worker \
+    SSH_ORIGINAL_COMMAND="put $l busybox:1.37" bash "$shared") || die "put with the worker's /tmp failed"
+for path in "${outside[@]}"; do
+    sudo test -e "$path" || die "no $path with the worker's /tmp, so the check of put proves nothing"
+    as_worker rm "$path"
+done
+rm -f "$shared"
+client exec "$l" -- touch made
+[ "$(sudo stat -c %u "/home/worker/work/$l/made")" = "$uid" ] || die "a file of a container's root is not worker's"
+client end "$l"
+
+# Root in a container is worker outside it. The number of seconds finds the process.
+root_is_worker() { # SECONDS SESSION CLIENT-ARGS...
+    local owners='' job
+    # The container's shell expands this, not this one.
+    # shellcheck disable=SC2016
+    client "${@:3}" sh -c '[ "$(id -u)" -ne 0 ] || exec sleep '"$1" >/dev/null 2>&1 &
+    job=$!
+    for _ in $(seq 1 60); do
+        owners=$(ps -e -o ruid=,euid=,args= |
+            awk -v want="sleep $1" '{ ids = $1 " " $2; $1 = $2 = ""; sub(/^ +/, "") } $0 == want { print ids }')
+        [ -z "$owners" ] || break
+        sleep 1
+    done
+    [ "$owners" = "$uid $uid" ] || die "${*:3}: root of the container is '$owners' outside, want '$uid $uid'"
+    client end "$2"
+    wait "$job" || true
+}
+l=$(client begin)
+root_is_worker 602 "$l" exec "$l" --
+l=$(client begin)
+root_is_worker 603 "$l" docker --id "$l" -- run ubuntu:24.04
 
 # --- The network filter -------------------------------------------------------
 
