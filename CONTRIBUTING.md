@@ -12,6 +12,14 @@
 - Ensure your changes don't break existing functionality.
 - Update documentation if needed.
 
+## Running the checks
+
+`bash tests/run-all.sh` runs what CI's lint and test jobs run: shellcheck, pytest, the packaged client check and the shell tests. It takes about 11 minutes, so give it a time limit of 20 minutes or more.
+
+- It needs Linux, shellcheck, Python 3.12 or later with `venv`, and access to PyPI.
+- It does not run `tests/e2e.sh`, which installs a worker, or the macOS install job.
+- CI runs pytest on Windows, macOS and two Python versions; the script runs it once, with your `python3`.
+
 ## Releasing
 
 - Set the version in `pyproject.toml`, `install.sh`, `client/linux_run.py` and `client/.claude-plugin/plugin.json`; a test checks that they agree.
