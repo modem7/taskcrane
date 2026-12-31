@@ -14,10 +14,12 @@ ended=0123456789abcdef
 sed -e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/job-images#" \
     -e "s#^EGRESS_FILE=.*#EGRESS_FILE=$tmp/egress#" \
     -e "s#^CACHE_MAX_FILE=.*#CACHE_MAX_FILE=$tmp/cache-max#" \
-    -e "s#^KB_PER_GB=.*#KB_PER_GB=100#" "$src" >"$tmp/reap"
+    -e "s#^KB_PER_GB=.*#KB_PER_GB=100#" \
+    -e "s#^export PATH=\"#&$tmp/sys:#" "$src" >"$tmp/reap"
 echo open >"$tmp/egress"
 printf '%s\n' job:latest base:1 >"$tmp/job-images"
-mkdir "$tmp/bin" "$tmp/img" "$tmp/ctr"
+# In sys: stand-ins for system programs.
+mkdir "$tmp/bin" "$tmp/sys" "$tmp/img" "$tmp/ctr"
 # The stub logs its arguments. An image with a session label is a file in img,
 # with the label's value in it, and a line in "labelled". No job image is there.
 cat >"$tmp/bin/docker" <<'STUB'
@@ -46,14 +48,21 @@ case "$1 ${2:-}" in
         fi ;;
 esac
 STUB
-cat >"$tmp/bin/df" <<'STUB'
+cat >"$tmp/sys/df" <<'STUB'
 #!/bin/sh
 printf 'header\nfs 0 0 %s 0%% /\n' "$(cat "$HOME/free_mb")"
 STUB
 # $* and $HOME are for the stub to expand.
 # shellcheck disable=SC2016
-printf '#!/bin/sh\necho "sleep $*" >>"$HOME/calls"\n' >"$tmp/bin/sleep"
-chmod +x "$tmp/bin/docker" "$tmp/bin/df" "$tmp/bin/sleep"
+printf '#!/bin/sh\necho "sleep $*" >>"$HOME/calls"\n' >"$tmp/sys/sleep"
+chmod +x "$tmp/bin/docker" "$tmp/sys/df" "$tmp/sys/sleep"
+# Planted in the worker's own folder: never used in place of the system's.
+planted=(id date cat grep sort awk rm mv chmod touch find flock xargs timeout sleep df)
+for name in "${planted[@]}"; do
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\necho "%s $*" >>"$HOME/planted"\nexit 1\n' "$name" >"$tmp/bin/$name"
+    chmod +x "$tmp/bin/$name"
+done
 
 fails=0
 fail() {
@@ -241,11 +250,29 @@ reap 500
 empty "$big"
 [ -d "$tmp/cache/other" ] || fail "removed a folder that is no cache"
 
+step="which docker"
+# The system's only when there is no rootless one.
+sed 's#calls#system-calls#' "$tmp/bin/docker" >"$tmp/sys/docker"
+chmod +x "$tmp/sys/docker"
+: >"$tmp/system-calls"
+reap 50000
+called "$old_prune"
+[ ! -s "$tmp/system-calls" ] || fail "used the system's docker: $(cat "$tmp/system-calls")"
+mv "$tmp/bin/docker" "$tmp/docker.away"
+reap 50000
+not_called "$old_prune"
+grep -qxF -- "$old_prune" "$tmp/system-calls" || fail "did not use the system's docker"
+mv "$tmp/docker.away" "$tmp/bin/docker"
+rm "$tmp/sys/docker"
+
 step="no work folder yet"
 rm -rf "$tmp/work"
 reap 500
 called "$low_prune"
 called "$capped"
+
+step="planted programs"
+[ ! -e "$tmp/planted" ] || fail "ran $(sort -u "$tmp/planted")"
 
 if [ "$fails" -ne 0 ]; then
     echo "$fails failed"

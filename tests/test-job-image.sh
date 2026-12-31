@@ -23,7 +23,7 @@ cat >"$tmp/probe-shell" <<STUB
 echo 'Operation not permitted' >&2
 exit 1
 STUB
-# The script puts $HOME/bin first on PATH, so this wins over a real docker. A
+# The script takes docker from $HOME/bin first, so this wins over a real one. A
 # pull that works replaces the image, so the label is gone afterwards.
 cat >"$tmp/bin/docker" <<'STUB'
 #!/bin/bash

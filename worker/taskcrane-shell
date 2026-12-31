@@ -82,7 +82,10 @@
 # first (see the note above the guard).
 set -euo pipefail
 
-export PATH="$HOME/bin:/usr/local/bin:/usr/bin:/bin"
+# The system's programs first. Docker itself is the rootless one in $HOME/bin if it is there.
+export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/bin"
+DOCKER=$HOME/bin/docker
+[[ -f $DOCKER && -x $DOCKER ]] || DOCKER=docker
 DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
 export DOCKER_HOST
 # buildx otherwise runs git in the build context, here on the worker: a .git/config
@@ -101,7 +104,7 @@ STATUS_VERSION=8
 EGRESS_FILE=/etc/taskcrane/egress
 # taskcrane-egress always drops what is sent here while its rules are loaded.
 PROBE_ADDR=/dev/udp/127.255.255.254/9
-# By path: what answers the probe is not left to PATH, which starts in $HOME.
+# By path: what answers the probe is not left to PATH.
 PROBE_SHELL=/bin/bash
 DEFAULT_SECONDS=600
 MAX_SECONDS=7200
@@ -145,7 +148,7 @@ FRONTEND=(--build-arg "BUILDKIT_SYNTAX=$FRONTEND_IMAGE")
 # that another session only pulled is pulled again next time.
 IMAGE_LIST=/etc/taskcrane/images
 # A docker command that must not keep the session's lock when Docker hangs.
-brief_docker() { timeout -s KILL "$DOCKER_SECONDS" docker "$@"; }
+brief_docker() { timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" "$@"; }
 snapshot_images() {
     local list
     [ ! -f "$ROOT/$id.images" ] || return 0
@@ -161,7 +164,7 @@ remove_session_images() {
     if [ -r "$IMAGE_LIST" ]; then
         while read -r img; do
             [ -n "$img" ] || continue
-            keep+=$'\n'$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)
+            keep+=$'\n'$("$DOCKER" image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)
         done <"$IMAGE_LIST"
     fi
     # In this order, so that another session's build is never in the first list
@@ -174,7 +177,7 @@ remove_session_images() {
         [ -n "$iid" ] || continue
         grep -qxF "$iid" <<<"$keep" && continue
         [ "$ref" != "<none>:<none>" ] || ref=$iid
-        docker rmi "$ref" >/dev/null 2>&1 || true
+        "$DOCKER" rmi "$ref" >/dev/null 2>&1 || true
     done <<<"$all"
     rm -f "$ROOT/$id.images"
 }
@@ -340,8 +343,8 @@ use_cache() { # KEY SECONDS
 # What does not fit in CACHE_SECONDS is left to the reaper.
 trim_cache() { # KEY CONTAINER
     local left deadline=$((SECONDS + CACHE_SECONDS))
-    bounded docker rm -f -v "$2" >/dev/null 2>&1 || true
-    left=$(bounded docker ps -aq --filter "name=$2" 2>/dev/null) || return 0
+    bounded "$DOCKER" rm -f -v "$2" >/dev/null 2>&1 || true
+    left=$(bounded "$DOCKER" ps -aq --filter "name=$2" 2>/dev/null) || return 0
     [ -z "$left" ] || return 0
     exec {cache_fd}>&-
     empty_cache "$1" "$(cache_max)" || true
@@ -427,7 +430,7 @@ refresh_image() { # IMAGE SECONDS
     [[ $last != *:* || $last == *:latest ]] || return 0
     image_session "$1" || true
     [[ -z $owner || ! -d $ROOT/$owner ]] || return 0
-    timeout -s KILL "$2" docker pull --quiet "$1" </dev/null >/dev/null ||
+    timeout -s KILL "$2" "$DOCKER" pull --quiet "$1" </dev/null >/dev/null ||
         echo "taskcrane-shell: could not pull $1, using the cached copy if there is one, unless an ended session built it" >&2
 }
 
@@ -499,7 +502,7 @@ resolve_image() { # IMAGE POLICY SECONDS [PLATFORM [--quiet]]
     if [ "$rc" -ne 0 ]; then
         rc=0
         # stdin is the job's tar or script, and stdout is the job's output.
-        timeout -s KILL "$3" docker pull "${platform[@]}" ${5:+"$5"} "$1" </dev/null >&2 || rc=$?
+        timeout -s KILL "$3" "$DOCKER" pull "${platform[@]}" ${5:+"$5"} "$1" </dev/null >&2 || rc=$?
         if timed_out "$rc" "$start" "$3"; then
             echo "taskcrane-shell: pulling $1 took longer than the ${3}s left" >&2
             exit 124
@@ -1024,7 +1027,7 @@ set_contexts() { # LIMIT CALLED
     start=$SECONDS
     left=$(seconds_left "$1" "$2")
     # Docker's messages go to the file that is later for the image's ID.
-    list=$(timeout -s KILL "$left" docker build "${list_args[@]}" "${fixed_args[@]}" \
+    list=$(timeout -s KILL "$left" "$DOCKER" build "${list_args[@]}" "${fixed_args[@]}" \
         --call=targets,format=json -- "$build_context" 2>"$ROOT/$id.iid") || rc=$?
     if timed_out "$rc" "$start" "$left"; then
         echo "taskcrane-shell: docker exceeded ${1}s and was killed" >&2
@@ -1160,7 +1163,7 @@ session_network() { # LIMIT CALLED
     [ "$left" -ge "$limit" ] || limit=$left
     start=$SECONDS
     # stdin is the job's script.
-    message=$(timeout -s KILL "$limit" docker network create \
+    message=$(timeout -s KILL "$limit" "$DOCKER" network create \
         --label "taskcrane-session=$id" "tc-$id" 2>&1 >/dev/null </dev/null) || rc=$?
     [ "$rc" -ne 0 ] || return 0
     if timed_out "$rc" "$start" "$limit"; then
@@ -1175,7 +1178,7 @@ session_network() { # LIMIT CALLED
 # One that a container still uses stays, for the call that has the container or the reaper.
 remove_network() {
     brief_docker network ls -q --filter "label=taskcrane-session=$id" |
-        xargs -r timeout -s KILL "$DOCKER_SECONDS" docker network rm >/dev/null 2>&1 || true
+        xargs -r timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" network rm >/dev/null 2>&1 || true
 }
 
 # For a call that exits: `end` does not wait, so it can have come before this call made
@@ -1196,7 +1199,7 @@ container_name() {
 # the session's lock alone.
 remove_containers() {
     brief_docker ps -aq --filter "label=taskcrane-session=$id" |
-        xargs -r timeout -s KILL "$DOCKER_SECONDS" docker rm -f -v >/dev/null 2>&1 || true
+        xargs -r timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" rm -f -v >/dev/null 2>&1 || true
 }
 
 # Prints what is left of a call's limit after waiting, at least 1. The client
@@ -1218,7 +1221,7 @@ timed_out() { # STATUS START LIMIT
 # container is there, so jobs run without --rm. Without an answer nothing is said.
 say_oom() { # CONTAINER LIMIT
     local oom
-    oom=$(timeout -s KILL "$OOM_SECONDS" docker inspect -f '{{.State.OOMKilled}}' "$1" 2>/dev/null) || return 0
+    oom=$(timeout -s KILL "$OOM_SECONDS" "$DOCKER" inspect -f '{{.State.OOMKilled}}' "$1" 2>/dev/null) || return 0
     [ "$oom" != true ] || echo "taskcrane-shell: the job ran out of memory (limit $2)" >&2
 }
 
@@ -1254,7 +1257,7 @@ put)
     start=$SECONDS
     # Extract inside a container that sees only the workdir, so a symlink in
     # the archive resolves in the container's filesystem, never on this host.
-    timeout -s KILL "$secs" docker run --rm -i \
+    timeout -s KILL "$secs" "$DOCKER" run --rm -i \
         --name "$name" --label "taskcrane-session=$id" \
         --network none --cap-drop ALL "${limits[@]}" \
         -v "$ROOT/$id:/work" -w /work \
@@ -1302,7 +1305,7 @@ exec)
     rc=0
     start=$SECONDS
     left=$(seconds_left "$secs" "$called")
-    timeout -s KILL "$left" docker run -i --sig-proxy=false \
+    timeout -s KILL "$left" "$DOCKER" run -i --sig-proxy=false \
         --name "$name" --label "taskcrane-session=$id" \
         --network "tc-$id" --cap-drop ALL "${limits[@]}" \
         -v "$ROOT/$id:/work" -w /work "${cache_opts[@]}" \
@@ -1405,7 +1408,7 @@ docker)
     rc=0
     start=$SECONDS
     left=$(seconds_left "$secs" "$called")
-    timeout -s KILL "$left" docker "$sub" "${extra[@]}" "${dargs[@]:1}" || rc=$?
+    timeout -s KILL "$left" "$DOCKER" "$sub" "${extra[@]}" "${dargs[@]:1}" || rc=$?
     if timed_out "$rc" "$start" "$left"; then
         echo "taskcrane-shell: docker exceeded ${secs}s and was killed" >&2
         rc=124
@@ -1433,9 +1436,9 @@ end)
         mv -T -- "$ROOT/$id" "$ROOT/$id.ending"
     fi
     rm -f -- "${ROOT:?}/${id:?}.lock"
-    docker ps -aq --filter "label=taskcrane-session=$id" | xargs -r docker rm -f -v >/dev/null
+    "$DOCKER" ps -aq --filter "label=taskcrane-session=$id" | xargs -r "$DOCKER" rm -f -v >/dev/null
     remove_network
-    docker images -a -q --filter "label=taskcrane-session=$id" | xargs -r docker rmi -f >/dev/null
+    "$DOCKER" images -a -q --filter "label=taskcrane-session=$id" | xargs -r "$DOCKER" rmi -f >/dev/null
     remove_session_images
     # The old name too: docker makes it when a container starts at this moment.
     for dir in "${ROOT:?}/${id:?}" "${ROOT:?}/${id:?}.ending"; do
@@ -1486,7 +1489,7 @@ status)
     fi
     # Without a daemon `docker info -f` can succeed, with empty values. If docker does
     # not have one of the fields, it fails after it printed those before that.
-    info=$(timeout 2 docker info -f \
+    info=$(timeout 2 "$DOCKER" info -f \
         '{{.ServerVersion}}|{{.CgroupDriver}}|{{.MemoryLimit}}|{{.CPUCfsQuota}}|{{.PidsLimit}}' 2>/dev/null) || true
     if [ -n "${info%%|*}" ]; then
         echo "docker=ok"
