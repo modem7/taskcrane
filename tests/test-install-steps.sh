@@ -367,8 +367,7 @@ done
 
 daemon=$R/home/worker/.config/docker/daemon.json
 pool='{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
-# Docker's installer starts Docker itself. Its unit allows 3 starts in 60 seconds, so a
-# restart on top of that made an upgrade soon after an install fail.
+# Docker's installer starts Docker itself, so no restart belongs on top of that.
 restarts() { grep -c 'as_worker systemctl --user restart docker.service' "$tmp/calls" || true; }
 pool_run() { # MODE: over a worker whose other settings are up to date
     : >"$tmp/calls"
@@ -441,6 +440,8 @@ for unit in no yes; do
         "enable --now docker.service"
     [ "$(restarts)" -eq 0 ] || fail "Docker, unit: $unit: restarted the Docker that its installer had just started"
     [ "$unit" = no ] || in_order "Docker, no dockerd" "stop docker.service" "get.docker.com"
+    grep -qzP '\[Unit\]\nStartLimitIntervalSec=0\n' "$R/home/worker/.config/systemd/user/docker.service.d/taskcrane.conf" ||
+        fail "Docker, unit: $unit: systemd may still give up on restarting Docker"
 done
 
 # --- Uninstall ----------------------------------------------------------------

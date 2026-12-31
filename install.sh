@@ -499,6 +499,9 @@ install_docker() {
     want=$'[Service]\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns'
     want+=$'\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true'
     want+=$'\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false'
+    # The unit gives up after 3 starts in 60 seconds, and builds that run out of memory
+    # can stop dockerd more often than that. It would then stay down until the owner acted.
+    want+=$'\n[Unit]\nStartLimitIntervalSec=0'
     if [ "$(as_worker cat "$conf" 2>/dev/null || true)" != "$want" ]; then
         as_worker mkdir -p "${conf%/*}"
         as_worker tee "$conf" >/dev/null <<<"$want"
@@ -529,7 +532,7 @@ install_docker() {
         if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service </dev/null; fi
         as_worker rm -f "$WORKER_HOME/bin/dockerd"
         # It starts Docker, and with the settings above: it reloads only for a unit that it
-        # wrote. No restart after that: the unit allows 3 starts in 60 seconds.
+        # wrote. No restart after that: it has just started.
         as_worker systemctl --user daemon-reload </dev/null
         as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh' </dev/null
         changed=0

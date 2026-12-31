@@ -1098,6 +1098,10 @@ cap_build 'echo small'
 app_has memory.max 536870912 "build_memory=512m"
 app_has memory.swap.max 0 "build_memory=512m"
 app_has cpu.max "100000 100000" "build_cpus=1"
+# Such builds can stop dockerd many times in a row: systemd must never give up on it.
+interval=$(as_worker env XDG_RUNTIME_DIR="/run/user/$(id -u worker)" \
+    systemctl --user show docker.service -p StartLimitIntervalUSec --value)
+[ "$interval" = 0 ] || die "docker.service limits how often it is started: every $interval"
 # In a session, so that nothing comes between the build and the next docker command. The
 # kernel can kill dockerd with the build; the call returns when docker is back.
 printf 'FROM ubuntu:24.04\nRUN %s\n' "$big" >"$tmp/cap/Dockerfile"
