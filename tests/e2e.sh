@@ -228,6 +228,8 @@ for name in "${planted[@]}"; do
     as_worker chmod 755 "/home/worker/bin/$name"
 done
 planted_ran() { as_worker cat /home/worker/tc-e2e-planted 2>/dev/null; }
+# The old release's reaper timer looks in ~/bin first; the upgrade enables it again.
+as_worker env XDG_RUNTIME_DIR="/run/user/$(id -u worker)" systemctl --user stop taskcrane-reap.timer || true
 # So that the check below can fail.
 as_worker /home/worker/bin/df / >/dev/null
 [ "$(planted_ran)" = df ] || die "a planted program does not note its use"

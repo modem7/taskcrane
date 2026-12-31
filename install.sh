@@ -487,17 +487,17 @@ install_docker() {
     # one stops. It writes the unit last, so without a unit an earlier run stopped half
     # way: start over.
     if [ "$mode" = upgrade ] || [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
-        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service; fi
+        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service </dev/null; fi
         as_worker rm -f "$WORKER_HOME/bin/dockerd"
         # It starts Docker, and with the settings above: it reloads only for a unit that it
         # wrote. No restart after that: the unit allows 3 starts in 60 seconds.
-        as_worker systemctl --user daemon-reload
-        as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh'
+        as_worker systemctl --user daemon-reload </dev/null
+        as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh' </dev/null
         changed=0
     fi
-    as_worker systemctl --user daemon-reload
-    if [ "$changed" -eq 1 ]; then as_worker systemctl --user restart docker.service; fi
-    as_worker systemctl --user enable --now docker.service
+    as_worker systemctl --user daemon-reload </dev/null
+    if [ "$changed" -eq 1 ]; then as_worker systemctl --user restart docker.service </dev/null; fi
+    as_worker systemctl --user enable --now docker.service </dev/null
     wait_for_socket "/run/user/$uid/docker.sock"
     pgrep -u worker -f -- 'rootlesskit .*--net=slirp4netns' >/dev/null ||
         die "rootless Docker does not use the slirp4netns network driver"
@@ -765,7 +765,7 @@ configure_sshd
 prepare_kernel
 install_docker
 install_buildx
-as_worker systemctl --user enable --now taskcrane-reap.timer
+as_worker systemctl --user enable --now taskcrane-reap.timer </dev/null
 pull_images
 
 echo "$RELEASE" >"$STATE/release"
