@@ -17,8 +17,10 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tarfile
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -3393,10 +3395,23 @@ def request(ident, method, **params):
     return {"jsonrpc": "2.0", "id": ident, "method": method, "params": params}
 
 
-def serve(monkeypatch, capfd, *messages, argv=("mcp",)) -> list[dict]:
-    data = b"".join(m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n"
-                    for m in messages)
-    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+class Stdin:
+    """The client's end stays open until every call is answered."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    @property
+    def buffer(self):
+        idle = set(threading.enumerate())
+        yield from self.lines
+        while set(threading.enumerate()) - idle:
+            time.sleep(0.01)
+
+
+def serve(monkeypatch, capfd, *messages, argv=("mcp",)) -> list:
+    monkeypatch.setattr(sys, "stdin", Stdin([
+        m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n" for m in messages]))
     capfd.readouterr()
     assert lr.main(list(argv)) == 0
     return [json.loads(line) for line in capfd.readouterr().out.splitlines()]
@@ -3484,6 +3499,7 @@ def test_mcp_bad_messages_keep_the_server_up(monkeypatch, capfd):
         (request(1, "resources/list"), -32601),
         (request(1, "tools/call", name="install-skill"), -32602),
         (request(1, "tools/call", name=["run"]), -32602),
+        (request(1, "tools/list", _meta={META + "protocolVersion": ["x"]}), -32602),
         (request(1, "tools/call"), -32602),
         (request(1, "tools/call", name="end", arguments=[]), -32602),
         (request(1, "server/discover"), -32602),
@@ -3501,8 +3517,55 @@ def test_mcp_bad_messages_keep_the_server_up(monkeypatch, capfd):
     replies = serve(monkeypatch, capfd, *[m for m, _ in bad], *silent, request("ok", "ping"))
     assert [r["error"]["code"] for r in replies[:-1]] == [code for _, code in bad]
     assert replies[-1] == {"jsonrpc": "2.0", "id": "ok", "result": {}}
+    # An id that cannot be read is left out, not null.
+    assert all("id" not in r for r in replies[:5]) and all(
+        r.get("id", 1) == 1 for r in replies[:-1])
     unsupported = next(r["error"] for r in replies if r.get("error", {}).get("code") == -32022)
     assert unsupported["data"] == {"supported": ["2026-07-28"], "requested": "1900-01-01"}
+
+
+@pytest.mark.parametrize("depth", [500, 5000, 50000])
+def test_mcp_nested_json_does_not_stop_the_server(monkeypatch, capfd, depth):
+    """Python 3.14 parses what it cannot format again."""
+    deep = "[" * depth + "]" * depth
+    lines = ['{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%s}}',
+             '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"end","arguments":'
+             '{"id":%s}}}',
+             '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":'
+             '{"' + META + 'protocolVersion":%s}}}',
+             '{"jsonrpc":"2.0","id":%s,"method":"ping"}',
+             '{"jsonrpc":"2.0","id":1,"method":%s}',
+             '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":%s}}',
+             '%s']
+    replies = serve(monkeypatch, capfd, *[(x % deep).encode() + b"\n" for x in lines],
+                    request("ok", "ping"))
+    assert replies[-1] == {"jsonrpc": "2.0", "id": "ok", "result": {}}
+    assert all(r["error"]["code"] in (-32700, -32600, -32602) for r in replies[:-1]
+               if "error" in r)
+
+
+def test_mcp_batches_only_for_the_version_that_has_them(monkeypatch, capfd):
+    child(monkeypatch, "print(sys.argv[-1])")
+    batch = [request(1, "ping"), {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             request(2, "tools/call", name="doctor", _meta={"progressToken": 1}), 5,
+             request(3, "initialize", protocolVersion="2025-06-18"), [request(4, "ping")]]
+    replies = serve(monkeypatch, capfd,
+                    request(0, "initialize", protocolVersion="2025-03-26"), batch, [],
+                    [{"jsonrpc": "2.0", "method": "notifications/initialized"}])
+    arrays = [r for r in replies if isinstance(r, list)]
+    assert len(arrays) == 1 and len(replies) == 3
+    got = {r.get("id"): r for r in arrays[0] if r.get("id")}
+    assert got[1]["result"] == {} and texts(got[2]["result"]) == ["doctor\nexit code: 0"]
+    assert got[3]["error"]["code"] == -32600 and 4 not in got
+    assert all(r["jsonrpc"] == "2.0" for r in arrays[0])
+    assert [r["error"]["code"] for r in arrays[0] if "id" not in r] == [-32600, -32600]
+    empty = next(r for r in replies[1:] if isinstance(r, dict))
+    assert empty["error"]["code"] == -32600 and "id" not in empty
+
+    for version in ("2024-11-05", "2025-06-18"):
+        replies = serve(monkeypatch, capfd, request(0, "initialize", protocolVersion=version),
+                        [request(1, "ping")])
+        assert replies[1]["error"]["code"] == -32600
 
 
 def test_mcp_broken_config_does_not_stop_the_server(monkeypatch, capfd):
@@ -3554,9 +3617,9 @@ def test_mcp_script_goes_on_stdin_and_a_failure_is_an_error(worker, shim, monkey
     ({"command": "a"}, "command must be"),
     ({"command": [1]}, "command must be"),
     ({"script": 5}, "script must be"),
-    ({"timeout": "5"}, "timeout must be"),
+    ({"timeout": "5"}, "timeout must be an integer"),
     ({"timeout": True}, "timeout must be"),
-    ({"changed": "yes"}, "changed must be"),
+    ({"changed": "yes"}, "changed must be a boolean"),
     ({"src": None}, "src must be"),
     ({"nope": 1}, "no argument 'nope'"),
     ({"backend": "static-vm"}, "no argument 'backend'"),
@@ -3651,6 +3714,70 @@ def test_mcp_output_is_cleaned_and_capped(monkeypatch):
     note, rest = texts(lr.run_tool("doctor", {}, server_args()))[0].split("\n", 1)
     assert note == "[30000 earlier bytes not shown]"
     assert rest == "€" * 30000 + "\nexit code: 0"
+
+
+def test_mcp_output_is_bounded_and_not_on_disk(monkeypatch):
+    def no_file(*args, **kwargs):
+        raise AssertionError("a temporary file")
+
+    monkeypatch.setattr(lr.tempfile, "TemporaryFile", no_file)
+    child(monkeypatch, "for _ in range(400): os.write(1, b'x' * 100000)")
+    tracemalloc.start()
+    try:
+        text = texts(lr.run_tool("doctor", {}, server_args()))[0]
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert text.startswith(f"[{40000000 - 30000} earlier bytes not shown]\n")
+    assert peak < 3_000_000
+
+
+def test_mcp_two_full_pipes_do_not_block(monkeypatch):
+    child(monkeypatch, "for _ in range(30):\n"
+                       "    os.write(2, b'e' * 100000)\n"
+                       "    os.write(1, b'r' * 100000)\n"
+                       "sys.exit(4)")
+    result = lr.run_tool("run", {"command": ["x"]}, server_args())
+    output, report = texts(result)
+    assert output == f"[{3000000 - 30000} earlier bytes not shown]\n" + "e" * 30000
+    assert report == "r" * 3000000 and result["isError"] is True
+
+
+def test_mcp_a_process_that_keeps_the_pipe_does_not_block(monkeypatch):
+    monkeypatch.setattr(lr, "MCP_DRAIN_SECONDS", 0.2)
+    child(monkeypatch, "import subprocess\n"
+                       "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])\n"
+                       "print('done')")
+    began = time.monotonic()
+    assert texts(lr.run_tool("doctor", {}, server_args())) == ["done\nexit code: 0"]
+    assert time.monotonic() - began < 4
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_mcp_client_that_goes_away_during_a_call(shim, tmp_path, both):
+    """The reply has nowhere to go: no message about it, and exit 0."""
+    slow = tmp_path / "slow.py"
+    slow.write_text("import time\ntime.sleep(1)\n")
+    shim.write_text(shim.read_text().replace("__file__", repr(str(slow))))
+    proc = subprocess.Popen([sys.executable, str(shim), "mcp"], cwd=tmp_path,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    try:
+        for ident in (1, 2):
+            proc.stdin.write(json.dumps(request(ident, "tools/call", name="doctor")).encode()
+                             + b"\n")
+        proc.stdin.flush()
+        time.sleep(0.3)
+        proc.stdout.close()
+        if not both:  # one reply is written while the server still reads
+            time.sleep(2)
+        proc.stdin.close()
+        assert proc.wait(60) == 0
+        assert proc.stderr.read() == b""
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stderr.close()
 
 
 def test_mcp_progress_while_a_call_runs(monkeypatch, capfd):
