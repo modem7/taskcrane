@@ -21,7 +21,7 @@ umask 022
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
 
 # This release; the same as in pyproject.toml.
-RELEASE=0.8.0
+RELEASE=0.9.0
 # The job image is modem7/tooling's linux-worker, at tag linux-worker-v0.4.0.
 JOB_IMAGE=ghcr.io/modem7/tooling-linux-worker:0.4.0
 # The job image of the releases that did not record theirs in job-image.
