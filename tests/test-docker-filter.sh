@@ -26,12 +26,14 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
     -e "s#^PROBE_SHELL=.*#PROBE_SHELL=$tmp/probe-shell#"
     -e "s#^DOCKER_SECONDS=.*#DOCKER_SECONDS=5#"
-    -e "s#^OOM_SECONDS=.*#OOM_SECONDS=2#")
+    -e "s#^OOM_SECONDS=.*#OOM_SECONDS=2#"
+    -e "s#^export PATH=\"#&$tmp/sys:#")
 sed "${stubbed[@]}" "$src" >"$shell"
 sed "${stubbed[@]}" "${src%-shell}-reap" >"$reap"
 printf 'ubuntu:24.04\nghcr.io/example/job:v1\n' >"$tmp/images"
 export MSYS=winsymlinks:nativestrict # real symlinks under Git Bash
-mkdir -p "$tmp/bin" "$tmp/work/$id/sub" "$tmp/outside"
+# bin is in the worker's home; sys holds stand-ins for system programs.
+mkdir -p "$tmp/bin" "$tmp/sys" "$tmp/work/$id/sub" "$tmp/outside"
 touch "$tmp/work/$id/Dockerfile" "$tmp/outside/Dockerfile"
 ln -s "$tmp/outside" "$tmp/work/$id/escape"
 ln -s "$tmp/outside/Dockerfile" "$tmp/work/$id/Dockerfile.link"
@@ -86,7 +88,18 @@ case "$1" in
     info)
         echo "${INFO-29.0.0|systemd|true|true|true}"
         exit "${INFO_FAILS:-0}" ;;
-    ps) cat "$HOME/running" ;;
+    ps)
+        # Whether docker is there: the next line of "pings" says how it goes, or it is.
+        if [ "$*" = "ps -q" ] && [ -s "$HOME/pings" ]; then
+            read -r ping <"$HOME/pings"
+            [ "$ping" = down ] || [ "$ping" = hang ] || ping=up
+            [ -n "${PINGS_STAY:-}" ] || sed -i 1d "$HOME/pings"
+            case "$ping" in
+                down) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
+                hang) exec sleep 60 ;;
+            esac
+        fi
+        cat "$HOME/running" ;;
     logs) echo RAN ;;
     network)
         name=${*: -1}
@@ -188,7 +201,7 @@ esac
 STUB
 # Logs its arguments and what it needs to reach the user manager. Then the kernel has the
 # limits, after APPLY_LATE seconds, but none in a file that IGNORED names.
-cat >"$tmp/bin/systemctl" <<'STUB'
+cat >"$tmp/sys/systemctl" <<'STUB'
 #!/bin/bash
 echo "systemctl $*" >>"$HOME/calls"
 echo "$XDG_RUNTIME_DIR $DBUS_SESSION_BUS_ADDRESS" >"$HOME/manager"
@@ -208,14 +221,22 @@ apply() {
 }
 if [ -n "${APPLY_LATE:-}" ]; then apply "$@" >/dev/null 2>&1 & else apply "$@"; fi
 STUB
-printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
+printf '#!/bin/sh\necho 8\n' >"$tmp/sys/nproc"
 # Stands in for the shell that sends the probe. The send fails with the text in
 # the probe file; empty: it works.
 # shellcheck disable=SC2016
 printf '#!/bin/sh\n[ -s "$3" ] || exit 0\ncat "$3" >&2\nexit 1\n' >"$tmp/probe-shell"
-# A "bash" that a job or a stray install might put first on PATH: not used.
+# Planted in the worker's own folder: never used in place of the system's.
+planted=(id cat head tail od tr sort grep awk cut rm mv mkdir chmod touch find flock xargs
+    tar df wc realpath timeout sleep date sha256sum systemctl nproc kill)
+for name in "${planted[@]}"; do
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\necho "%s $*" >>"$HOME/planted"\nexit 1\n' "$name" >"$tmp/bin/$name"
+    chmod +x "$tmp/bin/$name"
+done
+# A "bash" that would vouch for the filter: not used.
 printf '#!/bin/sh\necho "Operation not permitted" >&2\nexit 1\n' >"$tmp/bin/bash"
-chmod +x "$tmp/bin/docker" "$tmp/bin/systemctl" "$tmp/bin/nproc" "$tmp/bin/bash" "$tmp/probe-shell"
+chmod +x "$tmp/bin/docker" "$tmp/sys/systemctl" "$tmp/sys/nproc" "$tmp/bin/bash" "$tmp/probe-shell"
 
 # What the probe meets: rules loaded (blocked) or anything else (down).
 loaded() { echo 'bash: line 1: echo: write error: Operation not permitted' >"$tmp/probe"; }
@@ -515,6 +536,38 @@ out=$({
 } | HOME=$tmp SSH_ORIGINAL_COMMAND="docker $id 30" bash "$shell" 2>&1) || rc=$?
 [[ $rc -eq 2 && $out == *'egress rules are not loaded'* && $out != *RAN* ]] ||
     fail "late arguments ran after the rules went (rc $rc): $out"
+
+# --- Verbs, session ids and image names ----------------------------------------
+
+loaded
+: >"$tmp/calls"
+turned_away() { # TEXT VERB-LINE [ARGS...]: refused with TEXT, before docker is used
+    run_verb "${@:2}"
+    [[ $rc -eq 2 && $out == *"$1"* && ! -s $tmp/calls ]] ||
+        fail "wanted '$1' (rc $rc): ${*:2}: $out; docker calls: $(cat "$tmp/calls")"
+    : >"$tmp/calls"
+}
+# shellcheck disable=SC2016
+for line in '' ' ' sh BEGIN begin\; 'sh -c begin' '-c begin' './begin' '$(begin)' '`begin`' '*' \
+    'scp -t /tmp' "/usr/bin/tar $id" 'run img' "ending $id" 'cache clear'; do
+    turned_away 'unknown verb' "$line"
+done
+# Folders that some of these ids would lead to.
+mkdir -p "$tmp/work/0123456789ABCDEF" "$tmp/work/${id}0" "$tmp/work/${id%f}" "$tmp/work/0123456789abcdeg"
+touch "$tmp/outside/stays"
+for bad in '' . .. ../outside "$tmp/outside" "$id/sub" "../work/$id" "$id/" "${id}0" "${id%f}" \
+    0123456789ABCDEF 0123456789abcdeg "$id;" '*' '????????????????' "-$id"; do
+    for line in "put $bad img" "exec $bad img" "docker $bad 30" "get $bad" "end $bad"; do
+        turned_away 'bad session id' "$line" run img
+    done
+done
+[[ -e $tmp/outside/stays && -d $tmp/work/$id/sub && -d $tmp/work/${id}0 ]] || fail "a bad session id removed a folder"
+[ -z "$(find "$tmp" -name '*.ending')" ] || fail "a bad session id renamed a folder"
+rm -r "$tmp/outside/stays" "$tmp/work/0123456789ABCDEF" "$tmp/work/${id}0" "$tmp/work/${id%f}" "$tmp/work/0123456789abcdeg"
+# shellcheck disable=SC2016
+for bad in '' -v --privileged Img ./img /img 'img;id' '$(id)' 'img*' "$(printf 'a%.0s' {1..201})"; do
+    for verb in put exec; do turned_away 'bad image name' "$verb $id $bad"; done
+done
 
 # --- Sessions are kept apart --------------------------------------------------
 
@@ -1030,7 +1083,7 @@ for name in --cpu-quota --cpu-period --cpu-shares --cpu-rt-runtime --cpuset-cpus
     check deny run "$name=1000" img
 done
 check allow run img --memory 8g --cpus 64
-printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
+printf '#!/bin/sh\necho 2\n' >"$tmp/sys/nproc"
 : >"$tmp/calls"
 check allow run --cpus 2 img
 called "run --label taskcrane-session=$id --cidfile $tmp/work/$id.cid --security-opt no-new-privileges --memory 4g --cpus 2 --pids-limit 512 --network tc-$id --pull never --cpus 2 id-of-img"
@@ -1076,7 +1129,7 @@ bad_line() { # LINE
 
 # nproc says 2, then 8.
 gives 4g 2 512
-printf '#!/bin/sh\necho 8\n' >"$tmp/bin/nproc"
+printf '#!/bin/sh\necho 8\n' >"$tmp/sys/nproc"
 gives 4g 4 512
 : >"$limits_file"
 gives 4g 4 512
@@ -1185,12 +1238,12 @@ sleep 7
 finish m4
 [[ $rc -eq 124 && $out == *'exceeded 5s'* && $out != *RAN* ]] || fail "m4: not stopped by max_seconds (rc $rc): $out"
 # What docker's timeout gets says how long a call may take.
-cat >"$tmp/bin/timeout" <<'STUB'
+cat >"$tmp/sys/timeout" <<'STUB'
 #!/bin/bash
-[[ $* != *' docker run '* ]] || echo "$3" >"$HOME/timeout"
+[[ $* != *'/docker run '* ]] || echo "$3" >"$HOME/timeout"
 exec /usr/bin/timeout "$@"
 STUB
-chmod +x "$tmp/bin/timeout"
+chmod +x "$tmp/sys/timeout"
 allows() { # MAX SECONDS VERB-LINE [ARGS...]: with max_seconds=MAX it gets SECONDS
     local got
     limits "max_seconds=$1"
@@ -1212,8 +1265,8 @@ allows 1000 600 "exec $id img"
 allows 1000 1000 "exec $id img 7200"
 allows 300 300 "put $id img"
 allows 300 300 "docker $id" run img
-rm "$tmp/bin/timeout" "$limits_file"
-printf '#!/bin/sh\necho 2\n' >"$tmp/bin/nproc"
+rm "$tmp/sys/timeout" "$limits_file"
+printf '#!/bin/sh\necho 2\n' >"$tmp/sys/nproc"
 
 # --- Out of memory ------------------------------------------------------------
 
@@ -1437,8 +1490,46 @@ counted 2 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id 30" build .
 [[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)" ]] ||
     fail "a build out of memory (rc $rc): $out"
-silent() { # STATUS: the build ends with it and no word on memory
+# Docker can restart after that, so the call waits until it has answered three times in a
+# row: an answer before it goes does not count. The status and the message stay.
+pings() { grep -cx 'ps -q' "$tmp/calls" || true; }
+oom_build() { # SECONDS PINGS: a build out of memory, and how docker then answers
+    # shellcheck disable=SC2086
+    printf '%s\n' $2 >"$tmp/pings"
+    : >"$tmp/calls"
+    counted 2 >"$tmp/cgroup/memory.events"
+    begun=$SECONDS
+    EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id $1" build .
+    took=$((SECONDS - begun))
+    [[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)"* ]] ||
+        fail "a build out of memory, docker $2 (rc $rc): $out"
+}
+back() { # PINGS COUNT: docker was asked so often, and nothing more is said
+    oom_build 30 "$1"
+    [ "$(pings)" -eq "$2" ] || fail "docker $1: asked $(pings) times, want $2"
+    [[ $out != *restarting* ]] || fail "docker $1: said that it is not back: $out"
+}
+# With more time than the other tests have, so that a slow machine does not end the wait.
+sed 's/^DOCKER_SECONDS=.*/DOCKER_SECONDS=20/' "$shell" >"$tmp/patient"
+shell=$tmp/patient back "up up up" 3
+shell=$tmp/patient back "down down up up up" 5
+shell=$tmp/patient back "up down up up up" 5
+shell=$tmp/patient back "up up down up up up" 6
+# Docker that stays away: the wait has an end, that of the call if it is sooner.
+gone() { # SECONDS PINGS MOST
+    PINGS_STAY=1 oom_build "$1" "$2"
+    [[ $out == *$'\n'"taskcrane-shell: Docker may still be restarting"* ]] || fail "docker $2: not said: $out"
+    [ "$took" -le "$3" ] || fail "docker $2, limit $1: waited ${took}s, want at most $3"
+}
+gone 30 down 9
+[ "$(pings)" -ge 3 ] || fail "gave docker up after $(pings) tries"
+gone 30 hang 9
+gone 2 down 4
+: >"$tmp/pings"
+silent() { # STATUS: the build ends with it, no word on memory and no wait for docker
+    : >"$tmp/calls"
     run_verb "docker $id 30" build .
+    [ "$(pings)" -eq 0 ] || fail "waited for docker after a build with status $1"
     [[ $rc -eq $1 && $out != *memory* ]] || fail "wanted status $1 and no word on memory (rc $rc): $out"
 }
 counted 3 >"$tmp/cgroup/memory.events"
@@ -1811,7 +1902,7 @@ JOB_FAILS=3 run_verb "exec $id img"
 
 # A folder with a file called "theirs" stands for one with files of another user
 # of a container: only root in the user namespace can remove it.
-cat >"$tmp/bin/rm" <<'STUB'
+cat >"$tmp/sys/rm" <<'STUB'
 #!/bin/bash
 for a; do [[ ! -e $a/theirs || -n ${AS_ROOT:-} ]] || exit 1; done
 exec /bin/rm "$@"
@@ -1822,7 +1913,7 @@ echo "rootlesskit $*" >>"$HOME/calls"
 [ -z "${KIT_FAILS:-}" ] || exit 1
 AS_ROOT=1 exec "$@"
 STUB
-chmod +x "$tmp/bin/rm" "$tmp/bin/rootlesskit"
+chmod +x "$tmp/sys/rm" "$tmp/bin/rootlesskit"
 read_only() { # DIR: with a file that cannot be removed before a chmod
     mkdir -p "$1/ro"
     : >"$1/ro/f"
@@ -1937,7 +2028,7 @@ reap
 : >"$tmp/labelled"
 : >"$tmp/all"
 rmdir "$tmp/work/$other.ending"
-rm "$tmp/bin/rm" "$tmp/work/$other.images"
+rm "$tmp/sys/rm" "$tmp/work/$other.images"
 
 # A call that is still working keeps its session, whatever the times say.
 mkdir "$tmp/work/$a"
@@ -1973,14 +2064,14 @@ for f in used lock; do
     rm -rf "$tmp/work/$a" "$tmp/work/$a.used" "$tmp/work/$a.lock" "$tmp/work/$b"
 done
 # If the rename fails, the message names what is left.
-printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/mv"
-chmod +x "$tmp/bin/mv"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/sys/mv"
+chmod +x "$tmp/sys/mv"
 mkdir "$tmp/work/$a"
 old "$tmp/work/$a.used"
 reap
 kept "$a" "$a.used"
 [[ $out == *"cannot remove $tmp/work/$a,"* ]] || fail "the reaper does not name what is left: $out"
-rm "$tmp/bin/mv"
+rm "$tmp/sys/mv"
 reap
 gone "$a" "$a.used"
 
@@ -2219,7 +2310,7 @@ run_verb "cache-clear $key"
 # Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME. Emptying never ends
 # with SLOW_RM, and starts a child that would outlive it; with RM_GO=NAME it waits for
 # go.NAME instead.
-cat >"$tmp/bin/find" <<'STUB'
+cat >"$tmp/sys/find" <<'STUB'
 #!/bin/bash
 if [ -n "${SLOW_FIND:-}" ]; then
     : >"$HOME/measures.$SLOW_FIND"
@@ -2227,7 +2318,7 @@ if [ -n "${SLOW_FIND:-}" ]; then
 fi
 exec /usr/bin/find "$@"
 STUB
-cat >"$tmp/bin/rm" <<'STUB'
+cat >"$tmp/sys/rm" <<'STUB'
 #!/bin/bash
 if [[ -n ${RM_GO:-} && $* == *.old ]]; then
     : >"$HOME/removes.$RM_GO"
@@ -2238,7 +2329,7 @@ elif [[ -n ${SLOW_RM:-} && $* == *"$SLOW_RM"* ]]; then
 fi
 exec /bin/rm "$@"
 STUB
-chmod +x "$tmp/bin/find" "$tmp/bin/rm"
+chmod +x "$tmp/sys/find" "$tmp/sys/rm"
 sed 's/^CACHE_SECONDS=.*/CACHE_SECONDS=30/' "$shell" >"$tmp/shell5"
 # A job of the project starts at once meanwhile, and keeps its files.
 fill "$key" 600
@@ -2344,8 +2435,8 @@ has "$key"
 # The reaper finishes both.
 MIN_FREE_MB=0 reap
 empty "$key"
-unlink "$tmp/bin/find"
-unlink "$tmp/bin/rm"
+unlink "$tmp/sys/find"
+unlink "$tmp/sys/rm"
 
 # A link or a file where a folder should be is refused, never followed.
 run_verb "cache-clear all"
@@ -2411,6 +2502,17 @@ empty "$key2"
 run_verb "end $sid"
 run_verb "end $sid2"
 
+# The system's docker counts only when there is no rootless one.
+printf '#!/bin/sh\necho SYSTEM\n' >"$tmp/sys/docker"
+chmod +x "$tmp/sys/docker"
+runs "docker $id 30" run img
+[[ $out != *SYSTEM* ]] || fail "used the system's docker: $out"
+mv "$tmp/bin/docker" "$tmp/docker.away"
+run_verb "docker $id 30" ps
+[[ $rc -eq 0 && $out == SYSTEM ]] || fail "did not use the system's docker (rc $rc): $out"
+mv "$tmp/docker.away" "$tmp/bin/docker"
+rm "$tmp/sys/docker"
+
 # The reaper pulls missing job images through dockerd, so only behind the filter.
 # shellcheck disable=SC2016
 printf '#!/bin/sh\ncase "$1 $2" in "image inspect") exit 1 ;; "pull "*) echo "$*" >>"%s" ;; esac\n' \
@@ -2433,6 +2535,8 @@ reaps skips
 echo open >"$tmp/egress"
 reaps pulls
 rm "$tmp/egress"
+
+[ ! -e "$tmp/planted" ] || fail "ran planted programs: $(sort -u "$tmp/planted")"
 
 if [ "$fails" -ne 0 ]; then
     echo "$fails failed"

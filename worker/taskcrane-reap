@@ -12,7 +12,10 @@
 # low, unless a job uses it.
 set -euo pipefail
 
-export PATH="$HOME/bin:/usr/local/bin:/usr/bin:/bin"
+# As in taskcrane-shell.
+export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/bin"
+DOCKER=$HOME/bin/docker
+[[ -f $DOCKER && -x $DOCKER ]] || DOCKER=docker
 DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
 export DOCKER_HOST
 ROOT="$HOME/work"
@@ -155,10 +158,10 @@ cache_keys() {
 }
 
 # Not "container prune": it skips running containers, which are the hung ones.
-docker ps -aq --filter "label=taskcrane-session" | while read -r c; do
-    created=$(docker inspect -f '{{.Created}}' "$c" 2>/dev/null) || continue
+"$DOCKER" ps -aq --filter "label=taskcrane-session" | while read -r c; do
+    created=$("$DOCKER" inspect -f '{{.Created}}' "$c" 2>/dev/null) || continue
     if [ "$(date -d "$created" +%s)" -lt "$cutoff" ]; then
-        docker rm -f -v "$c" >/dev/null || true
+        "$DOCKER" rm -f -v "$c" >/dev/null || true
     fi
 done
 # True when a session's last call began more than MAX_HOURS ago. The time is that
@@ -187,8 +190,8 @@ reap_session() { # SESSION
             fi
         fi
         rm -f -- "$session.lock"
-        docker ps -aq --filter "label=taskcrane-session=${session##*/}" |
-            xargs -r docker rm -f -v >/dev/null || true
+        "$DOCKER" ps -aq --filter "label=taskcrane-session=${session##*/}" |
+            xargs -r "$DOCKER" rm -f -v >/dev/null || true
         # ID.used stays with what cannot be removed, so the next run tries again.
         [ ! -d "$session" ] || left+=("$session")
         [ ! -e "$session.ending" ] || remove_tree "$session.ending" || left+=("$session.ending")
@@ -211,10 +214,10 @@ for file in "$ROOT"/*.lock "$ROOT"/*.images "$ROOT"/*.iid "$ROOT"/*.cid "$ROOT"/
 done
 
 # Networks too. One that a container still uses stays for the next run.
-docker network ls --filter "label=taskcrane-session" --format '{{.ID}} {{.Label "taskcrane-session"}}' |
+"$DOCKER" network ls --filter "label=taskcrane-session" --format '{{.ID}} {{.Label "taskcrane-session"}}' |
     while read -r network owner; do
         if [[ ! ($owner =~ ^[0-9a-f]{16}$ && -d $ROOT/$owner) ]]; then
-            docker network rm "$network" >/dev/null 2>&1 || true
+            "$DOCKER" network rm "$network" >/dev/null 2>&1 || true
         fi
     done || echo "taskcrane-reap: could not list the sessions' networks" >&2
 
@@ -222,18 +225,18 @@ docker network ls --filter "label=taskcrane-session" --format '{{.ID}} {{.Label 
 # that carries our label with a made-up value, which the prunes below would
 # otherwise spare for good. With -f, as in `end`: one can have several names.
 # Docker keeps one that a running container uses.
-docker images -a -q --no-trunc --filter "label=taskcrane-session" | sort -u | while read -r image; do
-    owner=$(docker image inspect -f '{{index .Config.Labels "taskcrane-session"}}' "$image" 2>/dev/null) || continue
+"$DOCKER" images -a -q --no-trunc --filter "label=taskcrane-session" | sort -u | while read -r image; do
+    owner=$("$DOCKER" image inspect -f '{{index .Config.Labels "taskcrane-session"}}' "$image" 2>/dev/null) || continue
     if [[ ! ($owner =~ ^[0-9a-f]{16}$ && -d $ROOT/$owner) ]]; then
-        docker rmi -f "$image" >/dev/null 2>&1 || true
+        "$DOCKER" rmi -f "$image" >/dev/null 2>&1 || true
     fi
 done || echo "taskcrane-reap: could not list the sessions' images" >&2
 
 # The label filter spares what a live session has built, however old the layers
 # in it are.
-docker image prune -af --filter "until=168h" --filter "label!=taskcrane-session" >/dev/null || true
+"$DOCKER" image prune -af --filter "until=168h" --filter "label!=taskcrane-session" >/dev/null || true
 # buildx has this option, plain docker does not.
-docker builder prune -af --max-used-space "$CACHE_MAX" >/dev/null ||
+"$DOCKER" builder prune -af --max-used-space "$CACHE_MAX" >/dev/null ||
     echo "taskcrane-reap: could not cap the build cache at $CACHE_MAX" >&2
 
 # With GB only those over it. One in use is left for the next run.
@@ -249,8 +252,8 @@ empty_caches "$(cache_max)"
 free_mb=$(df -Pm "$HOME" | awk 'NR==2 {print $4}')
 if [ "$free_mb" -lt "$MIN_FREE_MB" ]; then
     echo "taskcrane-reap: ${free_mb} MB free, removing every unused image, the build cache and the unused dependency caches" >&2
-    docker image prune -af --filter "label!=taskcrane-session" >/dev/null || true
-    docker builder prune -af >/dev/null || true
+    "$DOCKER" image prune -af --filter "label!=taskcrane-session" >/dev/null || true
+    "$DOCKER" builder prune -af >/dev/null || true
     empty_caches
 fi
 
@@ -262,7 +265,7 @@ pull_back() { # IMAGE
     local try err rc
     for try in 1 2 3; do
         rc=0
-        err=$(timeout 600 docker pull --quiet "$1" 2>&1 >/dev/null </dev/null) || rc=$?
+        err=$(timeout 600 "$DOCKER" pull --quiet "$1" 2>&1 >/dev/null </dev/null) || rc=$?
         [ "$rc" -ne 0 ] || return 0
         echo "taskcrane-reap: could not pull $1 (try $try of 3, exit $rc): $err" >&2
         # A pull that ran out of time is not tried again: the timer comes back.
@@ -274,7 +277,7 @@ if [ -f "$IMAGE_LIST" ]; then
     if egress_ok; then
         while read -r img; do
             [ -n "$img" ] || continue
-            docker image inspect "$img" >/dev/null 2>&1 || pull_back "$img"
+            "$DOCKER" image inspect "$img" >/dev/null 2>&1 || pull_back "$img"
         done <"$IMAGE_LIST"
     else
         echo "taskcrane-reap: the network filter is not loaded, not pulling images" >&2

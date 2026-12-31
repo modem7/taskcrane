@@ -419,17 +419,57 @@ prepare_kernel() {
 # that a job managed to leave there must not lead root elsewhere. Nothing of the
 # caller's environment is passed on but the proxy settings: some of it points into
 # the caller's own home. Nor is fd 9: a child that stays would hold the run lock.
+# Each command gets a session of its own, and the system's programs before ~/bin.
+# It is waited for in the background, because bash runs a trap only between commands:
+# Ctrl-C, a hangup or a TERM stops the command and then this script.
 as_worker() {
-    runuser -u worker -- env -i \
+    local rc=0
+    trap 'stop_step INT' INT
+    trap 'stop_step TERM' TERM
+    trap 'stop_step HUP' HUP
+    runuser -u worker -- setsid --wait env -i \
         HOME="$WORKER_HOME" USER=worker LOGNAME=worker \
         XDG_RUNTIME_DIR="/run/user/$uid" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
         DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
-        PATH="$WORKER_HOME/bin:/usr/local/bin:/usr/bin:/bin" \
+        PATH="/usr/local/bin:/usr/bin:/bin:$WORKER_HOME/bin" \
         ${http_proxy:+"http_proxy=$http_proxy"} \
         ${https_proxy:+"https_proxy=$https_proxy"} \
         ${no_proxy:+"no_proxy=$no_proxy"} \
-        "$@" 9>&-
+        "$@" <&0 9>&- &
+    wait "$!" || rc=$?
+    trap - INT TERM HUP
+    return "$rc"
+}
+
+# Stops the running command of as_worker with all of its session, then this shell.
+stop_step() { # SIGNAL
+    local pid pids found sids='' _
+    trap '' INT TERM HUP
+    # A command that has only just started may have no session of its own yet.
+    for _ in $(seq 1 20); do
+        # Empty when no command runs.
+        pid=$(jobs -pr)
+        [ -n "$pid" ] || break
+        pids=$pid found=$pid
+        while found=$(pgrep -d, -P "$found"); do pids+=,$found; done
+        # Only a session that one of these processes leads: never the caller's own.
+        sids=$(ps -o pid=,sid= -p "$pids" | awk '$1 == $2 { print $1 }' | paste -sd, -) || true
+        [ -z "$sids" ] || break
+        sleep 0.1
+    done
+    if [ -n "$sids" ]; then
+        pkill -TERM -s "$sids" || true
+        for _ in $(seq 1 20); do
+            pgrep -s "$sids" >/dev/null || break
+            sleep 0.1
+        done
+        pkill -KILL -s "$sids" || true
+    elif [ -n "$pid" ]; then
+        kill "$pid" || true
+    fi
+    trap - "$1"
+    kill -s "$1" "$BASHPID"
 }
 
 wait_for_socket() { # PATH
@@ -459,6 +499,9 @@ install_docker() {
     want=$'[Service]\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns'
     want+=$'\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true'
     want+=$'\nEnvironment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false'
+    # The unit gives up after 3 starts in 60 seconds, and builds that run out of memory
+    # can stop dockerd more often than that. It would then stay down until the owner acted.
+    want+=$'\n[Unit]\nStartLimitIntervalSec=0'
     if [ "$(as_worker cat "$conf" 2>/dev/null || true)" != "$want" ]; then
         as_worker mkdir -p "${conf%/*}"
         as_worker tee "$conf" >/dev/null <<<"$want"
@@ -486,17 +529,17 @@ install_docker() {
     # one stops. It writes the unit last, so without a unit an earlier run stopped half
     # way: start over.
     if [ "$mode" = upgrade ] || [ ! -f "$units/docker.service" ] || [ ! -x "$WORKER_HOME/bin/dockerd" ]; then
-        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service; fi
+        if [ -f "$units/docker.service" ]; then as_worker systemctl --user stop docker.service </dev/null; fi
         as_worker rm -f "$WORKER_HOME/bin/dockerd"
         # It starts Docker, and with the settings above: it reloads only for a unit that it
-        # wrote. No restart after that: the unit allows 3 starts in 60 seconds.
-        as_worker systemctl --user daemon-reload
-        as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh'
+        # wrote. No restart after that: it has just started.
+        as_worker systemctl --user daemon-reload </dev/null
+        as_worker bash -c 'set -o pipefail; curl -fsSL https://get.docker.com/rootless | sh' </dev/null
         changed=0
     fi
-    as_worker systemctl --user daemon-reload
-    if [ "$changed" -eq 1 ]; then as_worker systemctl --user restart docker.service; fi
-    as_worker systemctl --user enable --now docker.service
+    as_worker systemctl --user daemon-reload </dev/null
+    if [ "$changed" -eq 1 ]; then as_worker systemctl --user restart docker.service </dev/null; fi
+    as_worker systemctl --user enable --now docker.service </dev/null
     wait_for_socket "/run/user/$uid/docker.sock"
     pgrep -u worker -f -- 'rootlesskit .*--net=slirp4netns' >/dev/null ||
         die "rootless Docker does not use the slirp4netns network driver"
@@ -531,11 +574,13 @@ install_buildx() {
 
 # A registry outage must not make the worker unusable, so this only warns.
 pull_images() {
-    local img
+    local img docker=$WORKER_HOME/bin/docker
+    # As in taskcrane-shell.
+    as_worker test -x "$docker" || docker=docker
     while read -r img; do
         [ -n "$img" ] || continue
         say "pulling $img"
-        as_worker timeout 600 docker pull --quiet "$img" >/dev/null </dev/null ||
+        as_worker timeout 600 "$docker" pull --quiet "$img" >/dev/null </dev/null ||
             warn "could not pull $img"
     done <"$IMAGE_LIST"
 }
@@ -762,7 +807,7 @@ configure_sshd
 prepare_kernel
 install_docker
 install_buildx
-as_worker systemctl --user enable --now taskcrane-reap.timer
+as_worker systemctl --user enable --now taskcrane-reap.timer </dev/null
 pull_images
 
 echo "$RELEASE" >"$STATE/release"

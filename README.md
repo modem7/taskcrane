@@ -227,7 +227,7 @@ sudo ./taskcrane-vX.Y.Z/install.sh --upgrade
 
 [Behind a proxy](#behind-a-proxy), use `sudo --preserve-env=http_proxy,https_proxy,no_proxy`.
 
-It needs a finished install, and no `--key`. Your keys, the filter setting, the cache limit, the limits file, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
+It needs a finished install, and no `--key`. Your keys, the filter setting, the setting for its log, the cache limit, the limits file, the allow list, the dependency caches and the images you added stay. The old release's job image in the list is replaced by the new one: if `LINUX_RUN_IMAGE` or `image` in a [config file](#config-file) names the old tag, change it. Rootless Docker is reinstalled at its latest version. Docker restarts, so running jobs stop. If it fails, run it again. Then upgrade the client, as in step 5 of the [quick start](#quick-start-windows): `linux-run doctor` warns when the two releases differ. A worker at v0.3.1 or older reports no release, so there is no warning for it. A [Proxmox](#proxmox) VM made without `--admin-key` has no login to do this with: make a new one.
 
 **Uninstall the worker.** On the worker, from a release that has the option:
 
@@ -235,7 +235,7 @@ It needs a finished install, and no `--key`. Your keys, the filter setting, the 
 sudo ./install.sh --uninstall
 ```
 
-It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists and your limits file. The apt packages stay; it lists them. If it fails, run it again.
+It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists, your limits file and the setting for the filter's log. The apt packages stay; it lists them. If it fails, run it again.
 
 **Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`. For the plugin, run `claude plugin marketplace remove taskcrane`.
 
@@ -380,6 +380,23 @@ sudo systemctl restart taskcrane-egress
 sudo ./install.sh --key <public-key-file> --allow-lan
 ```
 
+**Log blocked connections.** Off by default, and not in v0.8.0 or earlier. To turn it on, make a file on the worker, as root, and load the rules again:
+
+```sh
+sudo touch /etc/taskcrane/egress-log
+sudo systemctl restart taskcrane-egress
+```
+
+Then read the kernel log:
+
+```sh
+sudo journalctl -k -g taskcrane-blocked
+```
+
+`DST=` and `DPT=` are the address and port that a job tried. `SRC=` is the worker's own address: a line does not say which job or session it was. At most 30 packets a minute are logged after the first 30, for all jobs together, and one connection makes several, so busy jobs can hide others.
+
+With the log on, the addresses that jobs try are in the worker's kernel log, for whoever can read that log and for as long as the system keeps it. To turn it off, remove the file and restart the service again; what is in the log stays. The file counts, not what is in it. One that root does not own, a link or a folder leaves the log off, with a message in the journal. `--upgrade` keeps the file and `--uninstall` removes it. If the kernel cannot log, the filter is loaded without the log, with a message in the journal of `taskcrane-egress`.
+
 `sudo taskcrane-egress show` prints the rules.
 
 ## Behind a proxy
@@ -441,6 +458,7 @@ Write one `key=value` on each line, without spaces around `=` and without a comm
 - The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again.
 - After you remove a build key, the next build sets "no limit" on `app.slice`. That hides a limit of your own on `app.slice` until the user manager restarts, for example at a reboot.
 - A failed build says `the build ran out of memory (limit 8g, shared by all builds)` when a process under the cap was killed for want of memory while it ran, which another build can have caused. This message is best effort too.
+- When a build runs out of memory, the kernel can also kill the Docker daemon. systemd then starts it again, which takes a few seconds, however often that happens: the installer turns off the start limit of Docker's unit. Running jobs of other sessions are expected to stop (expected, not measured), and their Docker calls fail meanwhile. The call of the build that says it ran out of memory returns only when Docker answers steadily again, usually about 2 seconds later. It waits at most 30 seconds and not past its own time limit, says so on stderr if Docker is not back by then, and keeps the build's exit code.
 
 `linux-run doctor` warns if the worker's Docker cannot limit memory, CPU or processes: jobs may then run without these limits or be refused.
 
@@ -465,7 +483,7 @@ Environment=CACHE_MAX=20GB MIN_FREE_MB=20480
 
 **What a session sees.** `docker ps` and `docker images` list only the session's own containers and the images it built, and `docker logs` reads only its own containers. A session cannot run an image that another live session built.
 
-**A network for each session.** `exec` and `docker run` jobs are on a network of their session's own (or on none, with `--network none`): they reach each other, not another session's. `docker build` is not. The installer gives Docker the range `10.201.0.0/16` for these networks, in `~worker/.config/docker/daemon.json`; a file that is there already is kept, as is a pool set with `--default-address-pool` in `docker.service`. The installer's range is enough for about 255 open sessions, Docker's own for about 30. After that, jobs of new sessions are refused until a session ends. The first run of the installer over an older worker, with `--key` too, restarts Docker once when it adds the file, so running jobs stop.
+**A network for each session.** `exec` and `docker run` jobs are on a network of their session's own (or on none, with `--network none`): they reach each other, not another session's. `docker build` is not. The installer gives Docker the range `10.201.0.0/16` for these networks, in `~worker/.config/docker/daemon.json`; a file that is there already is kept, as is a pool set with `--default-address-pool` in `docker.service`. The installer's range is enough for about 255 open sessions, Docker's own for about 30. After that, jobs of new sessions are refused until a session ends. The first run of the installer over an older worker, with `--key` too, restarts Docker once to apply its new settings, so running jobs stop.
 
 **Image names.** A name that a build gives with `-t` is the session's own, so two sessions can use the same one. `run`, `exec`, `put` and a build's `FROM` and `COPY --from` find the session's image by that name, before any other. `docker images` shows it as `tc.invalid/...`: go on using the name you gave (`run`, `exec`, `put` and `-t` refuse a `tc.invalid/` name). A build cannot take the name of a job image, or of an image on the worker that no session built (unless the session gave that name before), and a `-t` value that is not a valid name is refused before the build. The name of another session's image gets you the registry's image of that name, or an error if there is none.
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 Alex Lane (modem7)
 
-# Checks the rules that taskcrane-egress writes. A stub stands in for ip and
+# Checks the rules that taskcrane-egress writes. Stubs stand in for ip and nft and
 # nothing is loaded, so this needs no root and no nftables.
 # Run: bash tests/test-egress-rules.sh
 set -euo pipefail
@@ -14,6 +14,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 script=$tmp/egress
 sed -e "s#^CONF=.*#CONF=$tmp/conf#" \
     -e "s#^SUBUID=.*#SUBUID=$tmp/subuid#" \
+    -e "s#^LOCK=.*#LOCK=$tmp/lock#" \
     -e "s#^RESOLV=.*#RESOLV=($tmp/upstream $tmp/resolv)#" \
     -e "s#^export PATH=.*#export PATH=$tmp/bin:\$PATH#" "$src" >"$script"
 mkdir "$tmp/bin" "$tmp/conf"
@@ -32,7 +33,26 @@ default dev ppp0
 ROUTES
 STUB
 printf '#!/bin/sh\n[ "$*" = "-u worker" ] && echo 1500\n' >"$tmp/bin/id"
-chmod +x "$tmp/bin/ip" "$tmp/bin/id"
+# The owner of the log setting's file: root, unless a test says otherwise.
+cat >"$tmp/bin/stat" <<'STUB'
+#!/bin/sh
+[ "$1 $2 $3" = "-c %u --" ] || { echo "unexpected: stat $*" >&2; exit 1; }
+echo "${STUB_OWNER-0}"
+STUB
+# Notes each ruleset that it takes, "check" first when it is only a check, and
+# refuses one with the text in STUB_NFT_REFUSES.
+cat >"$tmp/bin/nft" <<'STUB'
+#!/bin/bash
+rules=$(cat)
+if [ -n "${STUB_NFT_REFUSES:-}" ] && [[ $rules == *"$STUB_NFT_REFUSES"* ]]; then exit 1; fi
+case "$*" in
+"-c -f -") echo check >>"$STUB_NFT" ;;
+"-f -") echo "$rules" >"$STUB_NFT.loaded" ;;
+*) echo "unexpected: nft $*" >&2; exit 1 ;;
+esac
+STUB
+export STUB_NFT=$tmp/nft
+chmod +x "$tmp/bin/"*
 
 printf 'other:100000:65536\nworker:165536:65536\n1500:300000:1000\n15001:400000:1000\n' >"$tmp/subuid"
 printf 'nameserver 10.1.2.3\nnameserver 2001:db8::53\nnameserver fe80::1%%eth0\nsearch lan\n' >"$tmp/upstream"
@@ -120,6 +140,75 @@ for bad in '192.168.0.1 bogus' 300.1.1.1 010.0.0.1 10.0.0.0/33 1:2 ::1::2 host.e
     [[ $err == *"ignoring bad allow entry: $bad"* ]] || fail "no message about: $bad"
     ! grep -F -e "daddr ${bad%% *} " <<<"$out" >/dev/null || fail "bad entry used: $bad"
 done
+
+# --- The log of blocked packets: only with a file of root's -------------------
+
+without=$out
+lacks 'blocked|log|goto'
+switch=$tmp/conf/egress-log
+prefix='log prefix "taskcrane-blocked: " level info'
+# Whatever is in it.
+for content in '' off; do
+    printf '%s' "$content" >"$switch"
+    show
+    in_order 'chain blocked \{' "^limit rate 30/minute burst 30 packets $prefix$" '^drop$' '^\}$' 'chain worker \{'
+    [ "$(grep -c 'log prefix' <<<"$out")" -eq 1 ] || fail "want one log rule"
+    # The same rules in the same order, and each address that was dropped is still.
+    [ "$(awk '/^chain blocked/, /^}/ { next } { sub(/ goto blocked$/, " drop"); print }' <<<"$out")" = "$without" ] ||
+        fail "the log changes more than the drop rules: $out"
+    # Of the drops only the probe's, which every call sends, is not logged.
+    [ "$(grep ' drop$' <<<"$out")" = 'ip daddr 127.255.255.254 udp dport 9 drop' ] || fail "blocked, but not logged"
+done
+# A bad file means no log, and a message.
+unlogged() { # WHAT
+    show
+    [ "$out" = "$without" ] || fail "$1 turns the log on, or changes the rules"
+    [[ $err == *"ignoring $switch"* ]] || fail "$1: no message: $err"
+}
+for STUB_OWNER in 1500 ''; do
+    export STUB_OWNER
+    unlogged "a file of the owner '$STUB_OWNER'"
+done
+unset STUB_OWNER
+rm "$switch"
+mkdir "$switch"
+unlogged "a folder"
+rmdir "$switch"
+touch "$tmp/elsewhere"
+for target in "$tmp/elsewhere" "$tmp/absent"; do
+    ln -s "$target" "$switch"
+    unlogged "a link to $target"
+    rm "$switch"
+done
+
+apply() { # what nft was given to load is in $out, or nothing
+    rm -f "$STUB_NFT" "$STUB_NFT.loaded"
+    err=$(bash "$script" apply 2>&1) || fail "apply: exit $?: $err"
+    out=$(cat "$STUB_NFT.loaded" 2>/dev/null) || true
+}
+apply
+[ "$out" = "$without" ] || fail "apply without the log loaded: $out"
+[ -s "$STUB_NFT" ] || fail "apply without the log: no check first"
+touch "$switch"
+apply
+has ".*$prefix"
+[[ $err != *refused* ]] || fail "apply with the log: $err"
+# A kernel that cannot log still gets every other rule, the allow list included.
+export STUB_NFT_REFUSES='log prefix'
+apply
+[ "$out" = "$without" ] || fail "apply without a log in the kernel loaded: $out"
+[[ $err == *'loading them without the log'* ]] || fail "apply without a log in the kernel: no message: $err"
+# Nor does a refused allow list leave the filter off then.
+export STUB_NFT_REFUSES='192.168.7.7 accept'
+apply
+has 'ip daddr 10\.0\.0\.0/8 drop'
+lacks '192\.168\.7\.7|log prefix'
+unset STUB_NFT_REFUSES
+# With the filter off there is nothing to log.
+echo open >"$tmp/conf/egress"
+show
+[ "$out" = $'table inet taskcrane\ndelete table inet taskcrane' ] || fail "open, with the log: got $out"
+rm "$switch" "$tmp/conf/egress"
 
 # Only the word "open" turns the filter off.
 echo open >"$tmp/conf/egress"

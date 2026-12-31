@@ -760,9 +760,21 @@ def print_line(args: argparse.Namespace, text: str) -> None:
     print(hook_json(text) if args.json else text)
 
 
+def shorten_project_path(args: argparse.Namespace, text: str) -> str:
+    """For `doctor --line`, with or without `--json`: the project file's path as seen from the current folder,
+    without the names of the folders above it. Before `clean`, which can change it."""
+    if args.cwd and args.line:
+        folder = args.cwd.resolve()
+        for up, parent in enumerate((folder, *folder.parents)):
+            path = show_path(parent / PROJECT_FILE)
+            if path in text:
+                return text.replace(path, "../" * up + PROJECT_FILE)
+    return text
+
+
 def doctor_without_config(args: argparse.Namespace, why: str) -> int:
     """`doctor` when the settings cannot be read, so nothing else can be checked."""
-    why = clean(why, 1000)
+    why = clean(shorten_project_path(args, why), 1000)
     if args.line:
         print_line(args, f"linux-run config: {why}")
     else:
@@ -771,6 +783,7 @@ def doctor_without_config(args: argparse.Namespace, why: str) -> int:
 
 
 def doctor(args: argparse.Namespace) -> int:
+    args.warnings = [shorten_project_path(args, w) for w in args.warnings]
     rows = run_doctor(args, LINE_BUDGET if args.line else None)
     # Failures first, so that a warning cannot hide one from `--line`.
     bad = sorted((r for r in rows if r[0] != "ok"), key=lambda r: r[0] != "FAIL")
@@ -1616,6 +1629,7 @@ def dispatch(args: argparse.Namespace) -> int:
             cwd = Path.cwd()
         except FileNotFoundError:  # a removed folder has no project file; `end` must work
             cwd = None
+        args.cwd = cwd
         try:
             args.settings, args.warnings = resolve_settings(args, cwd)
             args.host, args.image, args.timeout, args.cache = (

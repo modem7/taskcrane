@@ -120,6 +120,19 @@ wants "an older image list" 0 "warning: $tmp/images"
 
 [ "$(cat "$tmp/job-image")" = example.com/recorded:1 ] || fail "recorded an image that the list does not hold"
 
+# --- The key ------------------------------------------------------------------
+
+# Each key gets its restrictions, also one that the file has without them. Another
+# key in the file stays as it is.
+printf '%s\n' 'ssh-ed25519 AAAAowner owner' 'ssh-ed25519 AAAAfirst plain' >"$tmp/key-file"
+step 'install() { :; }; KEY_FILE=$tmp/key-file
+keys=("ssh-ed25519 AAAAfirst" "ssh-rsa AAAAsecond"); install_key; install_key; cat "$KEY_FILE"'
+wants "the key file" 0 "AAAAfirst"
+restricted=no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding
+[ "$out" = "ssh-ed25519 AAAAowner owner
+$restricted ssh-ed25519 AAAAfirst
+$restricted ssh-rsa AAAAsecond" ] || fail "the key file: $out"
+
 # --- The limit of a dependency cache -------------------------------------------
 
 # limit ARGS...: parses them, then writes the files as install and --upgrade do.
@@ -231,7 +244,8 @@ our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane
     /usr/local/bin/taskcrane-shell /usr/local/bin/taskcrane-reap
     /etc/systemd/user/taskcrane-reap.service /etc/systemd/user/taskcrane-reap.timer
     /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
-    /etc/taskcrane/images /etc/taskcrane/egress /etc/taskcrane/limits /run/taskcrane-install.running
+    /etc/taskcrane/images /etc/taskcrane/egress /etc/taskcrane/egress-log /etc/taskcrane/limits
+    /run/taskcrane-install.running
     /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker
     /var/lib/systemd/linger/worker)
 installed() {
@@ -304,6 +318,14 @@ wants "upgrade, open" 0 "egress=open"
 rm "$R/etc/taskcrane/egress"
 box "$upgrade"
 wants "upgrade, no filter setting" 0 "egress=blocked"
+# The installer does not turn the log of blocked connections on or off.
+mkdir -p "$R/usr/local/sbin"
+box "src='$root/worker' uid=1001; install_egress"
+wants "the filter, with the log on" 0 "blocked"
+[ -f "$R/etc/taskcrane/egress-log" ] || fail "installing the filter removed the log's setting"
+rm -f "$R/etc/taskcrane/egress-log"
+box "src='$root/worker' uid=1001; install_egress"
+if [ -e "$R/etc/taskcrane/egress-log" ]; then fail "installing the filter turned the log on"; fi
 for file in /etc/taskcrane/images /etc/ssh/authorized_keys.d/worker; do
     installed
     rm "$R$file"
@@ -345,8 +367,7 @@ done
 
 daemon=$R/home/worker/.config/docker/daemon.json
 pool='{"default-address-pools":[{"base":"10.201.0.0/16","size":24}]}'
-# Docker's installer starts Docker itself. Its unit allows 3 starts in 60 seconds, so a
-# restart on top of that made an upgrade soon after an install fail.
+# Docker's installer starts Docker itself, so no restart belongs on top of that.
 restarts() { grep -c 'as_worker systemctl --user restart docker.service' "$tmp/calls" || true; }
 pool_run() { # MODE: over a worker whose other settings are up to date
     : >"$tmp/calls"
@@ -419,6 +440,8 @@ for unit in no yes; do
         "enable --now docker.service"
     [ "$(restarts)" -eq 0 ] || fail "Docker, unit: $unit: restarted the Docker that its installer had just started"
     [ "$unit" = no ] || in_order "Docker, no dockerd" "stop docker.service" "get.docker.com"
+    grep -qzP '\[Unit\]\nStartLimitIntervalSec=0\n' "$R/home/worker/.config/systemd/user/docker.service.d/taskcrane.conf" ||
+        fail "Docker, unit: $unit: systemd may still give up on restarting Docker"
 done
 
 # --- Uninstall ----------------------------------------------------------------
@@ -652,6 +675,137 @@ step 'runuser() { shift 3; "$@"; }
 LOCK_FILE=$tmp/lock uid=1001; take_run_lock
 as_worker bash -c "if [ -e /dev/fd/9 ]; then echo inherited; else echo closed; fi"'
 wants "the lock in as_worker" 0 "closed"
+# A session of its own, with the exit status and stdin as without one. The second
+# runuser starts it as the leader of a process group, where setsid has to fork.
+for runuser in 'shift 3; "$@"' 'shift 3; setsid "$@"'; do
+    step "runuser() { $runuser; }"'
+uid=1001; read -r _ _ _ _ _ mine _ </proc/$$/stat
+echo sent | as_worker bash -c "read -r line; read -r _ _ _ _ _ sid _ </proc/\$\$/stat
+    [ \$sid = $mine ] || echo \"own session, \$line\"; exit 7"'
+    wants "as_worker's session ($runuser)" 7 "own session, sent"
+done
+# Stdin that is not a pipe.
+echo file >"$tmp/stdin"
+step 'runuser() { shift 3; "$@"; }
+uid=1001; as_worker cat <<<string; as_worker cat <"$tmp/stdin"'
+wants "as_worker's stdin" 0 $'string\nfile'
+# Ctrl-C on a terminal, and a TERM to install.sh alone, stop the command with all of
+# its session, and then install.sh: also where a failed command only warns.
+cat >"$tmp/on-terminal.py" <<'EOF'
+import os, pty, select, signal, sys, time
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("bash", ["bash", "-c", sys.argv[2]])
+out = b""
+while b"up" not in out:
+    out += os.read(fd, 1024)
+if sys.argv[1] == "INT":
+    os.write(fd, b"\x03")
+else:
+    os.kill(pid, signal.SIGTERM)
+for _ in range(100):
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    time.sleep(0.1)
+else:
+    sys.exit("still running after 10 seconds")
+try:
+    # Something that is left keeps the terminal open.
+    while select.select([fd], [], [], 0.5)[0]:
+        out += os.read(fd, 1024)
+except OSError:
+    pass
+print(out.decode(), "status", os.waitstatus_to_exitcode(status))
+EOF
+for signal in INT TERM; do
+    for command in \
+        'as_worker bash -c "sleep 61.$mark & echo up; timeout 60 sleep 62.$mark" </dev/null || echo went on' \
+        'as_worker bash -c "echo up; sleep 61.$mark | sh" </dev/null; echo went on' \
+        'if as_worker bash -c "echo up >&2; sleep 61.$mark" | grep x; then :; fi; echo went on'; do
+        # A TERM to install.sh alone does not reach a command in a pipe.
+        [[ $signal != TERM || $command != if* ]] || continue
+        rc=0
+        out=$(LIB=$lib mark=$$ python3 "$tmp/on-terminal.py" "$signal" '. "$LIB"
+runuser() { shift 3; "$@"; }
+trap "echo cleaned up" EXIT
+uid=1001; '"$command" 2>&1 </dev/null) || rc=$?
+        want=-2
+        [ "$signal" = INT ] || want=-15
+        if [ "$rc" -ne 0 ] || [[ $out != *"cleaned up"*"status $want" ]] || [[ $out == *"went on"* ]]; then
+            fail "$signal during $command: exit $rc, got: $out"
+        fi
+        if pkill -KILL -f "^sleep 6[12]\.$$\$"; then fail "$signal during $command left a process"; fi
+    done
+done
+# The same for a signal to all of install.sh's process group, where the step runs in
+# a subshell that can outlive install.sh. The rest of the caller's session stays. All
+# of it is in a session made for the test, and only the group in it is signalled.
+cat >"$tmp/login.py" <<'EOF'
+import os, signal, subprocess, sys, time
+
+name, code, up, mark = sys.argv[1:]
+os.setsid()
+other = subprocess.Popen(["sleep", "63." + mark], process_group=0)
+install = subprocess.Popen(["bash", "-c", code], process_group=0)
+def wait_until(what, check):
+    for _ in range(100):
+        if check():
+            return
+        time.sleep(0.1)
+    print("after 10 seconds, not", what, flush=True)
+wait_until("started", lambda: os.path.exists(up))
+os.killpg(install.pid, getattr(signal, "SIG" + name))
+# At once, as a login shell does; the alarm ends a wait that takes too long.
+signal.alarm(20)
+install.wait()
+signal.alarm(0)
+step = ["pgrep", "-f", rf"^sleep 6[12]\.{mark}$"]
+wait_until("stopped", lambda: subprocess.run(step, stdout=subprocess.DEVNULL).returncode)
+print("status", install.returncode, "other", other.poll(), flush=True)
+other.kill()
+EOF
+for signal in INT TERM HUP; do
+    for command in \
+        'x=$(as_worker bash -c ": >\"$up\"; sleep 61.$mark | sh" || true)' \
+        'if grep -q x <<<"$(as_worker bash -c ": >\"$up\"; sleep 61.$mark" || true)"; then :; fi' \
+        'if as_worker bash -c ": >\"$up\"; sleep 61.$mark" | grep x; then :; fi' \
+        'as_worker bash -c ": >\"$up\"; sleep 61.$mark & sleep 62.$mark" </dev/null || true'; do
+        rm -f "$tmp/up"
+        rc=0
+        # As runuser does, the stub outlives the signal; the command gets it as usual.
+        out=$(LIB=$lib up=$tmp/up mark=$$ python3 "$tmp/login.py" "$signal" '. "$LIB"
+runuser() { trap : INT TERM HUP; shift 3; "$@"; }
+uid=1001; '"$command; echo went on" "$tmp/up" "$$" 2>/dev/null </dev/null) || rc=$?
+        want=-$(kill -l "$signal")
+        [ "$rc" -eq 0 ] && [ "$out" = "status $want other None" ] ||
+            fail "$signal to the group during $command: exit $rc, got: $out"
+        if pkill -KILL -f "^sleep 6[123]\.$$\$"; then fail "$signal to the group during $command left a process"; fi
+    done
+done
+# The system's programs come before those in worker's home, which are still found.
+mkdir -p "$tmp/planted/bin"
+for name in cat tc-only-here; do printf '#!/bin/sh\necho planted\n' >"$tmp/planted/bin/$name"; done
+chmod +x "$tmp/planted/bin/cat" "$tmp/planted/bin/tc-only-here"
+step 'runuser() { shift 3; "$@"; }
+WORKER_HOME=$tmp/planted uid=1001; echo system | as_worker cat; as_worker tc-only-here'
+wants "as_worker with a planted program" 0 "system"
+[ "$out" = $'system\nplanted' ] || fail "as_worker with a planted program: $out"
+
+# The images are pulled with the rootless Docker if it is there.
+pull='as_worker() { case "$1" in test) "$@" ;; *) echo "$*" >>"$tmp/pulled" ;; esac; }
+WORKER_HOME=$tmp/planted IMAGE_LIST=$tmp/pull-images; pull_images'
+echo example.com/a:1 >"$tmp/pull-images"
+for docker in docker "$tmp/planted/bin/docker"; do
+    : >"$tmp/pulled"
+    step "$pull"
+    wants "pull with $docker" 0 "pulling example.com/a:1"
+    [ "$(cat "$tmp/pulled")" = "timeout 600 $docker pull --quiet example.com/a:1" ] ||
+        fail "pull with $docker: $(cat "$tmp/pulled")"
+    # For the second round.
+    cp "$tmp/planted/bin/cat" "$tmp/planted/bin/docker"
+done
 
 if [ "$fails" -ne 0 ]; then
     echo "$fails install step check(s) failed"

@@ -42,12 +42,12 @@ The worker's administrator, its root user and its hypervisor are trusted. So is 
 
 | Protection | Enforced by | Tested by |
 |---|---|---|
-| The key runs only `taskcrane-shell`, with no terminal and no forwarding. It lives in a root-owned file | `worker/99-taskcrane.conf`, `install_key` and `KEY_OPTIONS` in `install.sh` | `tests/e2e.sh` reaches the forced command; the restrictions are not tested |
-| Only the listed verbs run. Session ids are 16 random hex digits, and ids, image names and time limits are checked | `check_id`, `check_image`, `job_seconds` in `worker/taskcrane-shell` | Not tested on the worker. The client's own checks are, in `tests/py/test_linux_run.py` |
+| The key runs only `taskcrane-shell`, with no terminal and no forwarding. It lives in a root-owned file | `worker/99-taskcrane.conf`, `install_key` and `KEY_OPTIONS` in `install.sh` | `tests/e2e.sh`, "What the key can do"; the key file, `tests/test-install-steps.sh` |
+| Only the listed verbs run. Session ids are 16 random hex digits, and ids, image names and time limits are checked | `check_id`, `check_image`, `job_seconds` in `worker/taskcrane-shell` | `tests/test-docker-filter.sh`, "Verbs, session ids and image names"; the client's own checks, `tests/py/test_linux_run.py` |
 | `docker run` and `docker build` take only listed options: no mounts, devices, added capabilities, privileged mode or host network | `check_run_args`, `check_build_args` | `tests/test-docker-filter.sh` |
 | A build stays inside the sent project, links followed. Build policies are refused, and buildx runs no git there | `inside_workdir`, `check_beside`, `BUILDX_GIT_INFO` | `tests/test-docker-filter.sh` |
 | Every build uses one Dockerfile frontend, pinned by digest | `FRONTEND` | `tests/e2e.sh`, "Build frontends" |
-| `put` unpacks inside a container with no network, so a link in the archive cannot lead to the worker's files | the `put` verb | Not tested |
+| `put` unpacks inside a container with no network, so a link in the archive cannot lead to the worker's files | the `put` verb | `tests/e2e.sh`, "A container's files and its root" |
 | No call changes the owner's limits for jobs, in `/etc/taskcrane/limits`, and `docker run` may ask only for less memory or CPU than they give. While the file cannot be read, or a line in it is not valid, `put`, `exec`, `docker run` and `docker build` are refused | `read_limits`, `check_memory`, `check_cpus`; `install.sh` makes the file as root | `tests/test-docker-filter.sh`, `tests/e2e.sh`, "The owner's limits"; the file's mode, `tests/test-install-steps.sh` |
 
 ### The worker and your network, from job code
@@ -55,7 +55,7 @@ The worker's administrator, its root user and its hypervisor are trusted. So is 
 | Protection | Enforced by | Tested by |
 |---|---|---|
 | `exec` runs with no capabilities and no new privileges. Each `exec`, `docker run` and `put` container gets limits on memory, CPUs and processes: by default 4 GB (plus swap, if the worker has any), 4 CPUs and 512, or what the owner's file says. `docker run` has no new privileges too, but keeps Docker's default capabilities | `read_limits`, `set_limits`, the `put` and `exec` verbs | `tests/test-docker-filter.sh`; `tests/e2e.sh`, for `exec` and `docker run`. `no-new-privileges` and capabilities of `exec` are not tested on real Docker |
-| Containers run on rootless Docker, so root in a container is the user `worker` outside it, not root | `install_docker` in `install.sh` | Not tested directly |
+| Containers run on rootless Docker, so root in a container is the user `worker` outside it, not root | `install_docker` in `install.sh` | `tests/e2e.sh`, "A container's files and its root" |
 | While the filter is on, traffic that leaves the worker's Docker cannot reach private and link-local ranges (cloud metadata included), the worker's own addresses and subnets, or anything over IPv6. Exceptions: the name servers on port 53, and `egress-allow` | `worker/taskcrane-egress` | `tests/test-egress-rules.sh`, `tests/e2e.sh`, "The network filter" |
 | With the filter wanted but not loaded, the worker refuses `put`, `exec` and `docker` | `egress_state`, `require_egress` | `tests/test-docker-filter.sh` |
 | Builds cannot reach the worker's loopback. While the filter is on, `docker run -p` publishes only on loopback | `install_docker`, `check_run_args` | `tests/e2e.sh` |
@@ -99,6 +99,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Jobs can use the worker's name servers on port 53, local ones included, so they can look up internal names and tunnel data over DNS.
 - Public addresses of your own that are not on the worker's subnets are not blocked, nor is a router answering on its public address.
 - Only the main routing table is read for local subnets.
+- Blocked connections are logged only if the owner turns that on (`/etc/taskcrane/egress-log`; `tests/test-egress-rules.sh`, `tests/e2e.sh`). The log is for finding out, not proof: it has a rate limit that all jobs share, so a job can hide its attempts behind others, and it does not name the job. It does not have what the filter lets through or does not see. The addresses that jobs try are then in the worker's kernel log, and `end` does not remove them.
 - The filter is checked when a call starts. A running job stays up if something else removes the rules, and the rules are reloaded by the next address or route change, not by that removal.
 - `--allow-lan` turns the filter off for every job, and lets jobs publish ports to your network. `egress-allow` opens the addresses it lists, to every job. A session's network can hide a host of yours in `10.201.0.0/16` that either would open.
 
@@ -114,7 +115,7 @@ Anyone with the key has the whole worker. Use one worker for each person.
 
 **If a job escapes its container**
 
-It is then the user `worker`. It can read and change every session and every dependency cache, and stay: `worker` owns its home, with Docker, the shell's start-up files and a folder that is first on the `PATH` of `taskcrane-shell` and `taskcrane-reap`. `end` removes nothing of that. It can also send traffic through sockets the kernel makes for itself (AF_SMC, extra MPTCP subflows), which the filter does not see. The filter otherwise still applies, and the SSH key file stays root's. Make a new worker.
+It is then the user `worker`. It can read and change every session and every dependency cache, and stay: `worker` owns its home, with Docker and the shell's start-up files. `end` removes nothing of that. It can also send traffic through sockets the kernel makes for itself (AF_SMC, extra MPTCP subflows), which the filter does not see. The filter otherwise still applies, and the SSH key file stays root's. Make a new worker.
 
 Do not upgrade a compromised worker; make a new one.
 
@@ -123,7 +124,7 @@ Do not upgrade a compromised worker; make a new one.
 - No limit on disk or on calls at once. The clean-up runs hourly.
 - Each session with a job takes a network. The installer's address range is enough for about 255, Docker's own, which a kept `daemon.json` may leave, for about 30. After that, jobs of new sessions are refused.
 - The memory, CPU and process limits are for each container, so jobs together can take the whole machine. A CPU limit only slows a job, and a process limit makes forks fail; neither stops it.
-- `docker build` has no memory or CPU limit unless the owner sets `build_memory` or `build_cpus`, and its steps have no process limit. That cap (`cap_builds`; `tests/test-docker-filter.sh`, `tests/e2e.sh`) is shared by all builds and the Docker daemons: one session's build can make another's fail, and running out under it can affect running jobs. `worker` sets it on its own systemd manager, so it holds nothing against a job that escapes its container.
+- `docker build` has no memory or CPU limit unless the owner sets `build_memory` or `build_cpus`, and its steps have no process limit. That cap (`cap_builds`; `tests/test-docker-filter.sh`, `tests/e2e.sh`) is shared by all builds and the Docker daemons: one session's build can make another's fail, and running out under it can restart the Docker daemon. Other sessions' running jobs are then expected to stop (expected, not measured). The call of the build that ran out waits for Docker to be back; other sessions' calls can fail until then. `worker` sets it on its own systemd manager, so it holds nothing against a job that escapes its container.
 - The dependency cache's size limit is applied after a job and hourly, so a job can go far over it while it runs.
 - `put` and `get` have no size limit. A job or worker can fill the disk that `--dest` or your temporary folder is on.
 
@@ -132,7 +133,6 @@ Do not upgrade a compromised worker; make a new one.
 - A job's output is passed through unchanged. It can hold terminal escape codes, and text written to mislead your agent.
 - `get` checks names and file types, not contents. A result can hold scripts, and files that editors, build tools or coding agents act on by themselves. Keep `--dest` outside your project and read results before using them.
 - A hostile worker decides what a job "did": exit code, output and files. It can send less than the job made, without an error.
-- `doctor --line` can put the path of a project's config file into an agent's context.
 
 **Suppliers**
 
@@ -157,10 +157,8 @@ Do not upgrade a compromised worker; make a new one.
 |---|---|
 | No limit on disk or on all jobs together; builds unlimited unless the owner caps them | Accept |
 | Shared layer cache, shared network for build steps, published ports with the filter off, another session's images to whoever knows its id | Accept |
-| Protections with no test (see the tables above) | M9: add tests |
-| No record of blocked network attempts | M9: optional log |
-| `worker`'s folder first on `PATH`, at upgrade too | M9: use system paths for system programs. This does not contain an escape |
-| `doctor --line` shows a project file's path | M9: shorten it |
+| `no-new-privileges` and the capabilities of `exec` are not tested on real Docker | Add tests |
+| Blocked connections are not logged by default, and the log can miss some | Accept |
 | Job output can mislead an agent | M12 and the skill: say it is data, never instructions |
 | Rootless Docker installer and job images not pinned | M14: consider digests for job images, signed tags |
 | Internet access, DNS, secrets outside `.env*` and `.ssh`, contents of results | Accept |
