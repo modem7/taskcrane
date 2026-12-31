@@ -420,7 +420,13 @@ prepare_kernel() {
 # caller's environment is passed on but the proxy settings: some of it points into
 # the caller's own home. Nor is fd 9: a child that stays would hold the run lock.
 # Each command gets a session of its own, and the system's programs before ~/bin.
+# It is waited for in the background, because bash runs a trap only between commands:
+# Ctrl-C, a hangup or a TERM stops the command and then this script.
 as_worker() {
+    local rc=0
+    trap 'stop_step INT' INT
+    trap 'stop_step TERM' TERM
+    trap 'stop_step HUP' HUP
     runuser -u worker -- setsid --wait env -i \
         HOME="$WORKER_HOME" USER=worker LOGNAME=worker \
         XDG_RUNTIME_DIR="/run/user/$uid" \
@@ -430,7 +436,40 @@ as_worker() {
         ${http_proxy:+"http_proxy=$http_proxy"} \
         ${https_proxy:+"https_proxy=$https_proxy"} \
         ${no_proxy:+"no_proxy=$no_proxy"} \
-        "$@" 9>&-
+        "$@" <&0 9>&- &
+    wait "$!" || rc=$?
+    trap - INT TERM HUP
+    return "$rc"
+}
+
+# Stops the running command of as_worker with all of its session, then this shell.
+stop_step() { # SIGNAL
+    local pid pids found own sids='' _
+    trap '' INT TERM HUP
+    own=$(ps -o sid= -p "$$" | tr -d ' ')
+    # A command that has only just started may have no session of its own yet.
+    for _ in $(seq 1 20); do
+        # Empty when no command runs.
+        pid=$(jobs -pr)
+        [ -n "$pid" ] || break
+        pids=$pid found=$pid
+        while found=$(pgrep -d, -P "$found"); do pids+=,$found; done
+        sids=$(ps -o sid= -p "$pids" | tr -d ' ' | grep -vxF "$own" | sort -u | paste -sd, -) || true
+        [ -z "$sids" ] || break
+        sleep 0.1
+    done
+    if [ -n "$sids" ]; then
+        pkill -TERM -s "$sids" || true
+        for _ in $(seq 1 20); do
+            pgrep -s "$sids" >/dev/null || break
+            sleep 0.1
+        done
+        pkill -KILL -s "$sids" || true
+    elif [ -n "$pid" ]; then
+        kill "$pid" || true
+    fi
+    trap - "$1"
+    kill -s "$1" "$BASHPID"
 }
 
 wait_for_socket() { # PATH

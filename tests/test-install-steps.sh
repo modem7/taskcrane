@@ -683,6 +683,61 @@ echo sent | as_worker bash -c "read -r line; read -r _ _ _ _ _ sid _ </proc/\$\$
     [ \$sid = $mine ] || echo \"own session, \$line\"; exit 7"'
     wants "as_worker's session ($runuser)" 7 "own session, sent"
 done
+# Stdin that is not a pipe.
+echo file >"$tmp/stdin"
+step 'runuser() { shift 3; "$@"; }
+uid=1001; as_worker cat <<<string; as_worker cat <"$tmp/stdin"'
+wants "as_worker's stdin" 0 $'string\nfile'
+# Ctrl-C on a terminal, and a TERM to install.sh alone, stop the command with all of
+# its session, and then install.sh: also where a failed command only warns.
+cat >"$tmp/on-terminal.py" <<'EOF'
+import os, pty, select, signal, sys, time
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("bash", ["bash", "-c", sys.argv[2]])
+out = b""
+while b"up" not in out:
+    out += os.read(fd, 1024)
+if sys.argv[1] == "INT":
+    os.write(fd, b"\x03")
+else:
+    os.kill(pid, signal.SIGTERM)
+for _ in range(100):
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    time.sleep(0.1)
+else:
+    sys.exit("still running after 10 seconds")
+try:
+    # Something that is left keeps the terminal open.
+    while select.select([fd], [], [], 0.5)[0]:
+        out += os.read(fd, 1024)
+except OSError:
+    pass
+print(out.decode(), "status", os.waitstatus_to_exitcode(status))
+EOF
+for signal in INT TERM; do
+    for command in \
+        'as_worker bash -c "sleep 61.$mark & echo up; timeout 60 sleep 62.$mark" </dev/null || echo went on' \
+        'as_worker bash -c "echo up; sleep 61.$mark | sh" </dev/null; echo went on' \
+        'if as_worker bash -c "echo up >&2; sleep 61.$mark" | grep x; then :; fi; echo went on'; do
+        # A TERM to install.sh alone does not reach a command in a pipe.
+        [[ $signal != TERM || $command != if* ]] || continue
+        rc=0
+        out=$(LIB=$lib mark=$$ python3 "$tmp/on-terminal.py" "$signal" '. "$LIB"
+runuser() { shift 3; "$@"; }
+trap "echo cleaned up" EXIT
+uid=1001; '"$command" 2>&1 </dev/null) || rc=$?
+        want=-2
+        [ "$signal" = INT ] || want=-15
+        if [ "$rc" -ne 0 ] || [[ $out != *"cleaned up"*"status $want" ]] || [[ $out == *"went on"* ]]; then
+            fail "$signal during $command: exit $rc, got: $out"
+        fi
+        if pkill -KILL -f "^sleep 6[12]\.$$\$"; then fail "$signal during $command left a process"; fi
+    done
+done
 # The system's programs come before those in worker's home, which are still found.
 mkdir -p "$tmp/planted/bin"
 for name in cat tc-only-here; do printf '#!/bin/sh\necho planted\n' >"$tmp/planted/bin/$name"; done
