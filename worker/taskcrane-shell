@@ -51,7 +51,8 @@
 #                      by the name that was given, before any other image
 #                      With the owner's limits for builds, all builds of the
 #                      machine share one cap, and stderr says so of a failed
-#                      build when memory ran out under it.
+#                      build when memory ran out under it. That can restart Docker
+#                      too, so such a call waits a while for Docker to be back.
 #                      Killed after SECONDS (as for exec), exit status 124
 #   get ID             write the workdir as a tar stream to stdout
 #   end ID             remove the session's containers, network, images (built or
@@ -116,7 +117,8 @@ PUT_WAIT_SECONDS=120
 PUT_SECONDS=$MAX_SECONDS
 # For docker calls that only ask or clean up.
 DOCKER_SECONDS=30
-# For asking why a job failed. Short, as the job's result waits for it (see CACHE_SECONDS).
+# For asking why a job failed, and whether Docker is back after a build that ran out of
+# memory. Short, as the job's result waits for it (see CACHE_SECONDS).
 OOM_SECONDS=5
 # The owner's limits for jobs. Without the file, or a setting in it, the default holds.
 LIMITS_FILE=/etc/taskcrane/limits
@@ -642,6 +644,28 @@ cap_builds() {
 # Prints how many processes of the builds, or of docker itself, were killed for want of
 # memory so far. Nothing if that is not known.
 build_kills() { awk '$1 == "oom_kill" && $2 ~ /^[0-9]+$/ { print $2 }' "$BUILD_CGROUP/memory.events" 2>/dev/null || true; }
+
+# After a build ran out of memory. The kernel can kill dockerd too, a moment after the
+# build step, and systemd starts it again about 2 s later. So one answer is not enough:
+# it can come just before that. Three in a row, 1 s apart, do not fit around a restart.
+# Waits no longer than what is left of the call's limit, and DOCKER_SECONDS at most.
+wait_for_docker() { # SECONDS
+    local left=$1 answers=0 end limit
+    [ "$left" -le "$DOCKER_SECONDS" ] || left=$DOCKER_SECONDS
+    end=$((SECONDS + left))
+    while left=$((end - SECONDS)) && [ "$left" -gt 0 ]; do
+        limit=$OOM_SECONDS
+        [ "$limit" -le "$left" ] || limit=$left
+        if timeout -s KILL "$limit" "$DOCKER" ps -q >/dev/null 2>&1; then
+            answers=$((answers + 1))
+        else
+            answers=0
+        fi
+        [ "$answers" -lt 3 ] || return 0
+        sleep 1
+    done
+    echo "taskcrane-shell: Docker may still be restarting after that: wait a little before the next call" >&2
+}
 
 # Sets $limits from what read_limits found, for every container of a job.
 set_limits() {
@@ -1418,6 +1442,7 @@ docker)
         [[ ! $cid =~ ^[0-9a-f]{64}$ ]] || say_oom "$cid" "$run_memory"
     elif [[ $sub == build && $rc -ne 0 && -n $build_memory && -n $kills && $(build_kills) -gt $kills ]]; then
         echo "taskcrane-shell: the build ran out of memory (limit $build_memory, shared by all builds)" >&2
+        wait_for_docker "$(seconds_left "$secs" "$called")"
     fi
     [[ $sub != build || $rc -ne 0 ]] || tag_build
     exit "$rc"

@@ -88,7 +88,18 @@ case "$1" in
     info)
         echo "${INFO-29.0.0|systemd|true|true|true}"
         exit "${INFO_FAILS:-0}" ;;
-    ps) cat "$HOME/running" ;;
+    ps)
+        # Whether docker is there: the next line of "pings" says how it goes, or it is.
+        if [ "$*" = "ps -q" ] && [ -s "$HOME/pings" ]; then
+            read -r ping <"$HOME/pings"
+            [ "$ping" = down ] || [ "$ping" = hang ] || ping=up
+            [ -n "${PINGS_STAY:-}" ] || sed -i 1d "$HOME/pings"
+            case "$ping" in
+                down) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
+                hang) exec sleep 60 ;;
+            esac
+        fi
+        cat "$HOME/running" ;;
     logs) echo RAN ;;
     network)
         name=${*: -1}
@@ -1479,8 +1490,46 @@ counted 2 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id 30" build .
 [[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)" ]] ||
     fail "a build out of memory (rc $rc): $out"
-silent() { # STATUS: the build ends with it and no word on memory
+# Docker can restart after that, so the call waits until it has answered three times in a
+# row: an answer before it goes does not count. The status and the message stay.
+pings() { grep -cx 'ps -q' "$tmp/calls" || true; }
+oom_build() { # SECONDS PINGS: a build out of memory, and how docker then answers
+    # shellcheck disable=SC2086
+    printf '%s\n' $2 >"$tmp/pings"
+    : >"$tmp/calls"
+    counted 2 >"$tmp/cgroup/memory.events"
+    begun=$SECONDS
+    EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id $1" build .
+    took=$((SECONDS - begun))
+    [[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)"* ]] ||
+        fail "a build out of memory, docker $2 (rc $rc): $out"
+}
+back() { # PINGS COUNT: docker was asked so often, and nothing more is said
+    oom_build 30 "$1"
+    [ "$(pings)" -eq "$2" ] || fail "docker $1: asked $(pings) times, want $2"
+    [[ $out != *restarting* ]] || fail "docker $1: said that it is not back: $out"
+}
+# With more time than the other tests have, so that a slow machine does not end the wait.
+sed 's/^DOCKER_SECONDS=.*/DOCKER_SECONDS=20/' "$shell" >"$tmp/patient"
+shell=$tmp/patient back "up up up" 3
+shell=$tmp/patient back "down down up up up" 5
+shell=$tmp/patient back "up down up up up" 5
+shell=$tmp/patient back "up up down up up up" 6
+# Docker that stays away: the wait has an end, that of the call if it is sooner.
+gone() { # SECONDS PINGS MOST
+    PINGS_STAY=1 oom_build "$1" "$2"
+    [[ $out == *$'\n'"taskcrane-shell: Docker may still be restarting"* ]] || fail "docker $2: not said: $out"
+    [ "$took" -le "$3" ] || fail "docker $2, limit $1: waited ${took}s, want at most $3"
+}
+gone 30 down 9
+[ "$(pings)" -ge 3 ] || fail "gave docker up after $(pings) tries"
+gone 30 hang 9
+gone 2 down 4
+: >"$tmp/pings"
+silent() { # STATUS: the build ends with it, no word on memory and no wait for docker
+    : >"$tmp/calls"
     run_verb "docker $id 30" build .
+    [ "$(pings)" -eq 0 ] || fail "waited for docker after a build with status $1"
     [[ $rc -eq $1 && $out != *memory* ]] || fail "wanted status $1 and no word on memory (rc $rc): $out"
 }
 counted 3 >"$tmp/cgroup/memory.events"

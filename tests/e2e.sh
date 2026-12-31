@@ -1098,7 +1098,18 @@ cap_build 'echo small'
 app_has memory.max 536870912 "build_memory=512m"
 app_has memory.swap.max 0 "build_memory=512m"
 app_has cpu.max "100000 100000" "build_cpus=1"
-cap_build "$big"
+# In a session, so that nothing comes between the build and the next docker command. The
+# kernel can kill dockerd with the build; the call returns when docker is back.
+printf 'FROM ubuntu:24.04\nRUN %s\n' "$big" >"$tmp/cap/Dockerfile"
+b=$(client begin)
+client put "$b" --src "$tmp/cap"
+rc=0
+client docker --id "$b" -- build --no-cache . >"$tmp/err" 2>&1 || rc=$?
+next=0
+client docker --id "$b" -- ps || next=$?
+cat "$tmp/err" >&2
+[ "$next" -eq 0 ] || die "docker ps right after a build that ran out of memory failed ($next)"
+client end "$b"
 [ "$rc" -ne 0 ] || die "a build over build_memory passed"
 grep -F 'the build ran out of memory (limit 512m, shared by all builds)' "$tmp/err" >/dev/null ||
     die "a build over build_memory: no out-of-memory message"

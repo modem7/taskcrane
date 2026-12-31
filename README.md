@@ -458,6 +458,7 @@ Write one `key=value` on each line, without spaces around `=` and without a comm
 - The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again.
 - After you remove a build key, the next build sets "no limit" on `app.slice`. That hides a limit of your own on `app.slice` until the user manager restarts, for example at a reboot.
 - A failed build says `the build ran out of memory (limit 8g, shared by all builds)` when a process under the cap was killed for want of memory while it ran, which another build can have caused. This message is best effort too.
+- When a build runs out of memory, the kernel can also kill the Docker daemon. systemd then starts it again, which takes a few seconds. Running jobs of other sessions are expected to stop (expected, not measured), and their Docker calls fail meanwhile. The call of the build that says it ran out of memory returns only when Docker answers steadily again, usually about 2 seconds later. It waits at most 30 seconds and not past its own time limit, says so on stderr if Docker is not back by then, and keeps the build's exit code.
 
 `linux-run doctor` warns if the worker's Docker cannot limit memory, CPU or processes: jobs may then run without these limits or be refused.
 

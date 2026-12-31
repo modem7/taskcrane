@@ -18,6 +18,7 @@ The worker changes need a worker upgraded with `install.sh --upgrade`.
 - The first run of the installer over an older worker restarts Docker when it adds that range, with `--key` too, so running jobs stop.
 - A name given with `docker build -t` is the session's own. `docker images` shows it as `tc.invalid/...`; `run`, `exec`, `put`, `FROM` and `COPY --from` find it by the name given. A name that another session uses is no longer refused.
 - A new `tc.invalid/` name is refused, and so is a `-t` value that is not a valid name, before the build.
+- After a build runs out of memory under `build_memory`, the call returns only when Docker answers again, since Docker can restart then. The wait is at most 30 seconds and ends with the call's time limit. The exit code stays the build's.
 - `RUN --mount=type=cache` folders are the session's own: they start empty, and a step with a mount that has no `id` is built again in each new session.
 
 ### Security
