@@ -29,8 +29,10 @@ the worker keeps no state, except the dependency caches that you ask for:
   install-skill [--dest D]   copy this client and SKILL.md into a skill folder;
                              --force replaces files that differ
 
-The worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's config
-file) whose key is bound to a forced command that accepts only these verbs: `begin [KEY]`,
+A worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's config
+file). The user's config file can also name several, in `[worker:NAME]` sections:
+`--worker NAME` or `--arch amd64|arm64` (LINUX_RUN_WORKER, LINUX_RUN_ARCH) picks one,
+and its session ids end in `@NAME`. The worker's key is bound to a forced command that accepts only these verbs: `begin [KEY]`,
 `put ID IMAGE`,
 `exec ID IMAGE [SECONDS]`, `docker ID SECONDS`, `get ID`, `end ID`, `cache-clear KEY|all`
 and the read-only `status`. Only the `static-vm` backend exists.
@@ -1664,7 +1666,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="linux-run", description=__doc__.split("\n\n")[0],
         epilog="Config files: ~/.config/linux-run/config.ini (%APPDATA%\\linux-run\\config.ini "
                "on Windows) for you, .linux-run.ini for a project (image and timeout, and cache "
-               "only to turn it off).")
+               "only to turn it off). Several workers: [worker:NAME] sections (host, arch) "
+               "in your own file.")
     # No defaults here: resolve_settings fills what is not given.
     p.add_argument("--host",
                    help="worker ssh alias (default: $LINUX_RUN_HOST, else the user config file)")
