@@ -195,12 +195,12 @@ arch = arm64
 ```
 
 - A name is up to 32 letters, digits, `.`, `_` or `-`, starting with a letter or digit. `host` is required; `arch` is `amd64` or `arm64` and optional. `worker` must name a section, and `[linux-run]` cannot have both `host` and `worker`.
-- The first of the options, the environment and the user file that names a worker decides; two of `--host`, `--worker` and `--arch` (or their variables, or keys) in the same place are refused. `host` alone, also beside worker sections, is the default worker.
+- The first of the options, the environment and the user file that names a worker decides; two of `--host`, `--worker` and `--arch` (or their variables, or the `host` and `worker` keys) in the same place are refused. `host` alone, also beside worker sections, is the default worker.
 - With no default, a single named worker is used; with several, the call is refused and names them.
 - `--arch` takes the default worker if it declares that architecture, else the first in the file that does. A worker with no `arch` never matches, and an unreachable match is an error, not a reason to try another.
 - On a named worker, `begin`, `run`, `docker` and `--json` give the session id as `<16 hex>@NAME`. Use it whole: the call goes to that worker whatever the environment says, and an option that disagrees is refused. If the name has left the config, `--host ALIAS end <16 hex>` ends the session.
 - `doctor` checks the selected worker, lists all the named ones without contacting them, and fails when a worker's declared `arch` is not what it reports (a worker needs `install.sh --upgrade` to report one). `cache clear`, with or without `--all`, acts on the selected worker only.
-- A client of v0.10.0 or earlier ignores worker sections with a warning and so finds no worker in a file that has only those.
+- A client of v0.10.0 or earlier ignores worker sections with a warning and so finds no worker in a file that has only those. It refuses a file with no `[linux-run]` header, so keep the header in a file that you share with one.
 
 ## Dependency cache
 
@@ -209,7 +209,7 @@ Off unless asked for. With it, the `exec` calls of a session (and `run`) get a f
 ```bash
 python3 "$S" run --cache --src . -- make test
 python3 "$S" cache clear                       # this project's; --src DIR for another folder
-python3 "$S" cache clear --all                 # every project's
+python3 "$S" cache clear --all                 # every project's, on the selected worker
 ```
 
 - Turn it on with `--cache`, `LINUX_RUN_CACHE` or `cache = yes` in the user file. A project file can only turn it off.

@@ -168,7 +168,7 @@ def user_config_name() -> str:
 
 def check_host(value: str | None, file: str | None = None) -> str:
     if not value:
-        raise Failure("no worker: pass --host, set LINUX_RUN_HOST or set host in "
+        raise Failure("no worker: pass --host, set LINUX_RUN_HOST, or set host or a [worker:NAME] section in "
                       + user_config_name())
     if not HOST_RE.match(value):
         raise Failure(bad_in_file("host", file) if file else f"bad host {value!r}")

@@ -267,6 +267,8 @@ nano ~/.config/linux-run/config.ini
 
 A project can have its own `.linux-run.ini`, with `image`, `timeout` and `cache = no` only, found from the current folder up to the Git root. Its image is used only if `project_images` in your own file names it, for example `project_images = python:3.12 ghcr.io/your-name/*`. A `*` matches any ending, so end such a pattern in `/*`.
 
+An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command that reads it, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
+
 ### Several workers
 
 This is not in v0.10.0 or earlier.
@@ -286,9 +288,7 @@ host = taskcrane-pi
 arch = arm64
 ```
 
-`worker` is the default. Pick another for a call with `--worker pi` or `--arch arm64` before the verb, or with `LINUX_RUN_WORKER` or `LINUX_RUN_ARCH`; `LINUX_RUN_HOST`, if set, still wins over the file. A session on a named worker has an id that ends in `@NAME`, so later calls go to the same one. `linux-run doctor` lists the workers and fails when the selected one is not the `arch` you declared (upgrade the worker so that it reports one). [`client/SKILL.md`](client/SKILL.md#several-workers) has all the rules.
-
-An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command that reads it, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
+`worker` is the default. Pick another for a call with `--worker pi` or `--arch arm64` before the verb, or with `LINUX_RUN_WORKER` or `LINUX_RUN_ARCH`; `LINUX_RUN_HOST`, if set, still wins over the file: unset it to use `LINUX_RUN_WORKER` or `LINUX_RUN_ARCH`, which are refused beside it. A session on a named worker has an id that ends in `@NAME`, so later calls go to the same one. `linux-run doctor` lists the workers and fails when the selected one is not the `arch` you declared (upgrade the worker so that it reports one). [`client/SKILL.md`](client/SKILL.md#several-workers) has all the rules.
 
 ## Dependency cache
 
@@ -301,7 +301,7 @@ With it, a project's `exec` and `run` jobs share a folder on the worker, mounted
 ```sh
 linux-run run --cache --src . -- sh -c 'python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -r requirements.txt'
 linux-run cache clear          # this project's cache
-linux-run cache clear --all    # every project's
+linux-run cache clear --all    # every project's, on the selected worker
 ```
 
 **Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
