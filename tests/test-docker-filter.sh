@@ -526,6 +526,38 @@ out=$({
 [[ $rc -eq 2 && $out == *'egress rules are not loaded'* && $out != *RAN* ]] ||
     fail "late arguments ran after the rules went (rc $rc): $out"
 
+# --- Verbs, session ids and image names ----------------------------------------
+
+loaded
+: >"$tmp/calls"
+turned_away() { # TEXT VERB-LINE [ARGS...]: refused with TEXT, before docker is used
+    run_verb "${@:2}"
+    [[ $rc -eq 2 && $out == *"$1"* && ! -s $tmp/calls ]] ||
+        fail "wanted '$1' (rc $rc): ${*:2}: $out; docker calls: $(cat "$tmp/calls")"
+    : >"$tmp/calls"
+}
+# shellcheck disable=SC2016
+for line in '' ' ' sh BEGIN begin\; 'sh -c begin' '-c begin' './begin' '$(begin)' '`begin`' '*' \
+    'scp -t /tmp' "/usr/bin/tar $id" 'run img' "ending $id" 'cache clear'; do
+    turned_away 'unknown verb' "$line"
+done
+# Folders that some of these ids would lead to.
+mkdir -p "$tmp/work/0123456789ABCDEF" "$tmp/work/${id}0" "$tmp/work/${id%f}" "$tmp/work/0123456789abcdeg"
+touch "$tmp/outside/stays"
+for bad in '' . .. ../outside "$tmp/outside" "$id/sub" "../work/$id" "$id/" "${id}0" "${id%f}" \
+    0123456789ABCDEF 0123456789abcdeg "$id;" '*' '????????????????' "-$id"; do
+    for line in "put $bad img" "exec $bad img" "docker $bad 30" "get $bad" "end $bad"; do
+        turned_away 'bad session id' "$line" run img
+    done
+done
+[[ -e $tmp/outside/stays && -d $tmp/work/$id/sub && -d $tmp/work/${id}0 ]] || fail "a bad session id removed a folder"
+[ -z "$(find "$tmp" -name '*.ending')" ] || fail "a bad session id renamed a folder"
+rm -r "$tmp/outside/stays" "$tmp/work/0123456789ABCDEF" "$tmp/work/${id}0" "$tmp/work/${id%f}" "$tmp/work/0123456789abcdeg"
+# shellcheck disable=SC2016
+for bad in '' -v --privileged Img ./img /img 'img;id' '$(id)' 'img*' "$(printf 'a%.0s' {1..201})"; do
+    for verb in put exec; do turned_away 'bad image name' "$verb $id $bad"; done
+done
+
 # --- Sessions are kept apart --------------------------------------------------
 
 loaded
