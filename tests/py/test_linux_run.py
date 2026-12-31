@@ -3604,9 +3604,6 @@ def test_mcp_global_options_are_defaults_for_each_call():
 @pytest.mark.parametrize("name,arguments", [
     ("end", {}), ("end", {"id": "--help"}), ("end", {"id": SID + "\n"}),
     ("put", {"id": "../etc"}),
-    ("run", {"src": "--"}), ("run", {"dest": "--"}), ("run", {"host": "--"}),
-    ("run", {"image": "--"}), ("run", {"dest": "d", "only": ["--"]}),
-    ("docker", {"id": "--", "args": ["ps"]}),
 ])
 def test_mcp_bad_values_are_refused(name, arguments):
     with pytest.raises(lr.Failure):
@@ -3624,6 +3621,15 @@ def test_mcp_values_cannot_become_options(worker, shim, tmp_path):
     assert result["isError"] is False
     assert (worker / "last-script").read_text() == "set -e\n-- --include-secrets\n"
     assert "not sent" in texts(result)[0]
+
+
+def test_mcp_a_double_dash_value_stays_a_value():
+    argv, _ = lr.tool_argv("run", {"src": "--", "dest": "--", "host": "--", "image": "--",
+                                   "only": ["--"], "command": ["true"]}, server_args())
+    assert "--" not in argv[:argv.index("--")]
+    parsed = lr.build_parser().parse_args(argv[:argv.index("--")])
+    assert (parsed.src, parsed.dest, parsed.host, parsed.image, parsed.only) == (
+        "--", "--", "--", "--", ["--"])
 
 
 def child(monkeypatch, code: str):

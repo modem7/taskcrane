@@ -1568,16 +1568,11 @@ def tool_argv(name: str, arguments: dict,
             raise Failure(f"{name} has no argument {key!r}")
         _check_type(key, value, properties[key])
 
-    def flag(key: str, value) -> str:
-        if value == "--":  # argparse drops the value of `--src=--`
-            raise Failure(f"{key} cannot be `--`")
-        return f"--{key}={value}"
-
     argv = []
     for key in ("host", "image", "timeout", "backend"):
         value = arguments.get(key, getattr(server, key))
         if value is not None:
-            argv.append(flag(key, value))
+            argv.append(f"--{key}={value}")
     argv += ["cache", "clear"] if name == "cache_clear" else [name]
     if name in ("put", "exec", "get", "end"):
         sid = arguments.get("id")
@@ -1587,9 +1582,9 @@ def tool_argv(name: str, arguments: dict,
             raise Failure(f"bad session id {sid!r}: expected 16 hex digits")
         argv.append(sid)
     elif "id" in arguments:
-        argv.append(flag("id", arguments["id"]))
-    argv += [flag(key, arguments[key]) for key in ("src", "dest") if key in arguments]
-    argv += [flag("only", pattern) for pattern in arguments.get("only", [])]
+        argv.append(f"--id={arguments['id']}")
+    argv += [f"--{key}={arguments[key]}" for key in ("src", "dest") if key in arguments]
+    argv += [f"--only={pattern}" for pattern in arguments.get("only", [])]
     if arguments.get("changed"):
         argv.append("--changed")
     if arguments.get("include_secrets"):
