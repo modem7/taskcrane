@@ -8,11 +8,13 @@ The worker changes need a worker upgraded with `install.sh --upgrade`.
 
 ### Added
 
+- arm64 workers: the installer takes an arm64 machine as well as an amd64 one. It is tested in CI on GitHub's arm64 runners, not on a board or a cloud VM.
 - An optional log of the connections that the network filter blocks, off by default. A file of root's, `/etc/taskcrane/egress-log`, turns it on, and `journalctl -k` shows it. The addresses that jobs try are then in the worker's kernel log. See [Network access](README.md#network-access).
 - Tests for the key's restrictions, the worker's checks of verbs, session ids and image names, links in an archive that `put` unpacks, and a container's root being `worker` outside it.
 
 ### Changed
 
+- The job image is `ghcr.io/modem7/tooling-linux-worker:0.4.0`, which is built for amd64 and arm64. `install.sh --upgrade` replaces the old one in the worker's image list: if `LINUX_RUN_IMAGE` or `image` in a config file names `0.3.0`, change it.
 - `doctor --line` names a project's config file by its path from the current folder, not its full path. `doctor --line --json` does the same; `doctor` still gives the full path.
 - `exec` and `docker run` jobs are on a network of their session's own instead of Docker's default one. The installer gives Docker the address range `10.201.0.0/16` for these, enough for about 255 open sessions, unless a `daemon.json` or a `--default-address-pool` flag is there already (Docker's own ranges are enough for about 30). Jobs of new sessions are refused when the range is used up.
 - The first run of the installer over an older worker restarts Docker to apply its new settings, with `--key` too, so running jobs stop.

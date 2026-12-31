@@ -156,7 +156,7 @@ Optional INI files, so that the variables need not be set. Each value comes from
 # user file
 [linux-run]
 host = taskcrane
-image = ghcr.io/modem7/tooling-linux-worker:0.3.0
+image = ghcr.io/modem7/tooling-linux-worker:0.4.0
 project_images = python:3.12 ghcr.io/your-name/*
 ```
 
