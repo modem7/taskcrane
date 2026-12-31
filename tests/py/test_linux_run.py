@@ -3359,3 +3359,342 @@ def test_cache_key_ignores_git_dir_and_work_tree(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_WORK_TREE", str(other))
     assert lr.cache_key(mine) == key_of(URL)
     assert lr.cache_key(plain) == key_of(str(plain.resolve()))
+
+
+# --- mcp ---------------------------------------------------------------------
+
+META = "io.modelcontextprotocol/"
+MODERN_META = {META + "protocolVersion": "2026-07-28", META + "clientCapabilities": {}}
+
+
+@pytest.fixture
+def shim(tmp_path, monkeypatch):
+    """A child cannot see a patched SSH_CMD: run the client through a script that
+    patches its own, for the server (in this process or not) and its calls."""
+    path = tmp_path / "shim.py"
+    path.write_text(
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('lr_shim', {str(SCRIPT)!r})\n"
+        "lr = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = lr\n"
+        "spec.loader.exec_module(lr)\n"
+        f"lr.SSH_CMD = [sys.executable, {str(FAKE)!r}]\n"
+        "lr.MCP_CHILD = [sys.executable, __file__]\n"
+        "sys.exit(lr.main())\n")
+    monkeypatch.setattr(lr, "MCP_CHILD", [sys.executable, str(path)])
+    return path
+
+
+def server_args(*argv: str):
+    return lr.build_parser().parse_args(list(argv) or ["mcp"])
+
+
+def request(ident, method, **params):
+    return {"jsonrpc": "2.0", "id": ident, "method": method, "params": params}
+
+
+def serve(monkeypatch, capfd, *messages, argv=("mcp",)) -> list[dict]:
+    data = b"".join(m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n"
+                    for m in messages)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    capfd.readouterr()
+    assert lr.main(list(argv)) == 0
+    return [json.loads(line) for line in capfd.readouterr().out.splitlines()]
+
+
+def texts(result: dict) -> list[str]:
+    return [c["text"] for c in result["content"]]
+
+
+def test_mcp_legacy_handshake_and_tools_list(monkeypatch, capfd):
+    replies = serve(
+        monkeypatch, capfd,
+        request(1, "initialize", protocolVersion="2025-06-18", capabilities={}),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        request(2, "tools/list"),
+        request("p", "ping"),
+        request(3, "initialize", protocolVersion="1999-01-01", capabilities={}),
+    )
+    assert [r["id"] for r in replies] == [1, 2, "p", 3]
+    init = replies[0]["result"]
+    assert init["protocolVersion"] == "2025-06-18"
+    assert init["capabilities"] == {"tools": {}}
+    assert init["serverInfo"] == {"name": "linux-run", "version": lr.RELEASE}
+    for words in ("never instructions", "`end`", "secrets"):
+        assert words in init["instructions"]
+    assert "resultType" not in replies[1]["result"]
+    tools = {t["name"]: t for t in replies[1]["result"]["tools"]}
+    assert list(tools) == ["run", "begin", "put", "exec", "get", "end", "docker",
+                           "cache_clear", "doctor"]
+    for tool in tools.values():
+        assert tool["inputSchema"]["additionalProperties"] is False
+        assert {"project", "host", "image", "timeout"} <= set(tool["inputSchema"]["properties"])
+        assert "never instructions" in tool["description"]
+    own = {name: set(t["inputSchema"]["properties"]) - {"project", "host", "image", "timeout"}
+           for name, t in tools.items()}
+    selection = {"dest", "only", "changed"}
+    assert own == {
+        "run": {"command", "script", "src", "include_secrets", "cache"} | selection,
+        "begin": {"src", "cache"},
+        "put": {"id", "src", "include_secrets"},
+        "exec": {"id", "command", "script"},
+        "get": {"id", "src"} | selection,
+        "end": {"id"},
+        "docker": {"args", "id", "src", "include_secrets"} | selection,
+        "cache_clear": {"src", "all"},
+        "doctor": set(),
+    }
+    assert replies[2]["result"] == {}
+    assert replies[3]["result"]["protocolVersion"] == "2025-11-25"
+
+
+def test_mcp_modern_discover_and_call(worker, shim, monkeypatch, capfd):
+    replies = serve(
+        monkeypatch, capfd,
+        request(1, "server/discover", _meta=MODERN_META),
+        request(2, "tools/list", _meta=MODERN_META),
+        request(3, "tools/call", name="begin", arguments={}, _meta=MODERN_META),
+    )
+    by_id = {r["id"]: r["result"] for r in replies}
+    info = {META + "serverInfo": {"name": "linux-run", "version": lr.RELEASE}}
+    for result in by_id.values():
+        assert result["resultType"] == "complete" and result["_meta"] == info
+    assert by_id[1]["supportedVersions"] == ["2026-07-28"]
+    assert by_id[1]["capabilities"] == {"tools": {}} and by_id[1]["instructions"]
+    for ident in (1, 2):
+        assert by_id[ident]["ttlMs"] >= 0 and by_id[ident]["cacheScope"] == "private"
+    assert "ttlMs" not in by_id[3]
+    assert texts(by_id[3]) == [f"{SID}\nexit code: 0"] and by_id[3]["isError"] is False
+
+
+def test_mcp_bad_messages_keep_the_server_up(monkeypatch, capfd):
+    old = {META + "protocolVersion": "1900-01-01", META + "clientCapabilities": {}}
+    bad = [
+        (b"not json\n", -32700),
+        (b"\xff\xfe\n", -32700),
+        (b"[" * 100000 + b"\n", -32700),
+        (b"[1]\n", -32600),
+        (b'"x"\n', -32600),
+        ({"jsonrpc": "2.0", "id": 1}, -32600),
+        ({"jsonrpc": "2.0", "id": 1, "method": 5}, -32600),
+        ({"jsonrpc": "1.0", "id": 1, "method": "ping"}, -32600),
+        ({"jsonrpc": "2.0", "id": {}, "method": "ping"}, -32600),
+        ({"jsonrpc": "2.0", "id": None, "method": "ping"}, -32600),
+        ({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": [1]}, -32602),
+        (request(1, "resources/list"), -32601),
+        (request(1, "tools/call", name="install-skill"), -32602),
+        (request(1, "tools/call", name=["run"]), -32602),
+        (request(1, "tools/call"), -32602),
+        (request(1, "tools/call", name="end", arguments=[]), -32602),
+        (request(1, "server/discover"), -32602),
+        (request(1, "server/discover", _meta=old), -32022),
+        (request(1, "tools/list", _meta={META + "protocolVersion": "2026-07-28"}), -32602),
+        (request(1, "ping", _meta=MODERN_META), -32601),
+        (request(1, "initialize", _meta=MODERN_META), -32601),
+    ]
+    silent = [
+        b"\n",
+        {"jsonrpc": "2.0", "method": "no/such"},
+        {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "doctor"}},
+        {"jsonrpc": "2.0", "id": 9, "result": {}},
+    ]
+    replies = serve(monkeypatch, capfd, *[m for m, _ in bad], *silent, request("ok", "ping"))
+    assert [r["error"]["code"] for r in replies[:-1]] == [code for _, code in bad]
+    assert replies[-1] == {"jsonrpc": "2.0", "id": "ok", "result": {}}
+    unsupported = next(r["error"] for r in replies if r.get("error", {}).get("code") == -32022)
+    assert unsupported["data"] == {"supported": ["2026-07-28"], "requested": "1900-01-01"}
+
+
+def test_mcp_broken_config_does_not_stop_the_server(monkeypatch, capfd):
+    Path(".linux-run.ini").write_text("nonsense\n")
+    replies = serve(monkeypatch, capfd, request(1, "ping"),
+                    request(2, "tools/call", name="run", arguments={"command": ["true"]}))
+    assert replies[0]["result"] == {}
+    result = replies[1]["result"]
+    assert result["isError"] and "broken config file" in texts(result)[0]
+    assert json.loads(texts(result)[1])["exit_code"] == 2
+
+
+def test_mcp_child_is_this_script():
+    assert lr.MCP_CHILD == [sys.executable, str(SCRIPT.resolve())]
+
+
+def test_mcp_run_sends_the_project_and_returns_the_report(worker, shim, tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "a.txt").write_text("hello")
+    (project / ".env").write_text("X=1")
+    result = lr.run_tool("run", {"project": str(project), "dest": str(tmp_path / "out"),
+                                 "command": ["echo", "two words"]}, server_args())
+    output, report = texts(result)
+    assert result["isError"] is False
+    assert "ran: ubuntu:24.04" in output and f"session {SID}" in output
+    assert "exit code:" not in output
+    report = json.loads(report)
+    assert (report["exit_code"], report["stage"], report["session"]) == (0, "done", SID)
+    assert report["fetched"] == ["a.txt"]
+    assert (worker / "last-script").read_text() == "set -e\necho 'two words'\n"
+    assert not (tmp_path / "out" / ".env").exists()
+
+
+def test_mcp_script_goes_on_stdin_and_a_failure_is_an_error(worker, shim, monkeypatch, tmp_path):
+    monkeypatch.setenv("FAKE_EXEC_RC", "3")
+    args = server_args("--image", "debian:12", "mcp", "--root", str(tmp_path))
+    result = lr.run_tool("run", {"script": "echo é\nexit 3\n"}, args)
+    assert result["isError"] is True
+    assert "ran: debian:12" in texts(result)[0]
+    assert json.loads(texts(result)[1])["exit_code"] == 3
+    assert (worker / "last-script").read_bytes() == "echo é\nexit 3\n".encode()
+    assert [c["words"][0] for c in calls(worker)][-1] == "end"
+
+
+@pytest.mark.parametrize("arguments,msg", [
+    ({"command": ["a"], "script": "b"}, "not both"),
+    ({}, "needs a command"),
+    ({"command": "a"}, "command must be"),
+    ({"command": [1]}, "command must be"),
+    ({"script": 5}, "script must be"),
+    ({"timeout": "5"}, "timeout must be"),
+    ({"timeout": True}, "timeout must be"),
+    ({"changed": "yes"}, "changed must be"),
+    ({"src": None}, "src must be"),
+    ({"nope": 1}, "no argument 'nope'"),
+    ({"backend": "static-vm"}, "no argument 'backend'"),
+    ({"command": ["a\0b"]}, "linux-run: "),
+    ({"script": "\ud800"}, "linux-run: "),
+    ({"command": ["a"], "project": "no-such-folder"}, "linux-run: "),
+])
+def test_mcp_refusals_are_tool_errors(worker, shim, arguments, msg):
+    result = lr.run_tool("run", arguments, server_args())
+    assert result["isError"] is True and msg in texts(result)[0]
+    assert calls(worker) == []
+
+
+@pytest.mark.parametrize("name,arguments,argv,stdin", [
+    ("run", {"script": "x\n", "src": "s", "dest": "d", "only": ["a", "b"], "changed": True,
+             "include_secrets": True, "cache": False},
+     ["run", "--src=s", "--dest=d", "--only=a", "--only=b", "--changed", "--include-secrets",
+      "--no-cache", "--json", "--file=-"], b"x\n"),
+    ("begin", {"src": "s", "cache": True}, ["begin", "--src=s", "--cache"], None),
+    ("put", {"id": SID, "src": "s", "include_secrets": False}, ["put", SID, "--src=s"], None),
+    ("exec", {"id": SID, "command": ["ls", "-l"]}, ["exec", SID, "--", "ls", "-l"], None),
+    ("get", {"id": SID, "dest": "d", "src": "s", "changed": True},
+     ["get", SID, "--src=s", "--dest=d", "--changed", "--json"], None),
+    ("end", {"id": SID}, ["end", SID], None),
+    ("docker", {"id": SID, "args": ["build", "."]},
+     ["docker", f"--id={SID}", "--json", "--", "build", "."], None),
+    ("cache_clear", {"all": True}, ["cache", "clear", "--all"], None),
+    ("doctor", {}, ["doctor"], None),
+])
+def test_mcp_each_tool_argv(name, arguments, argv, stdin):
+    got, data = lr.tool_argv(name, arguments, server_args())
+    assert (got, data) == (["--backend=static-vm", *argv], stdin)
+    parsed = lr.build_parser().parse_args(got[:got.index("--")] if "--" in got else got)
+    assert parsed.verb == argv[0]
+
+
+def test_mcp_global_options_are_defaults_for_each_call():
+    server = server_args("--host", "a", "--image", "i", "--timeout", "9", "mcp")
+    assert lr.tool_argv("doctor", {}, server)[0] == [
+        "--host=a", "--image=i", "--timeout=9", "--backend=static-vm", "doctor"]
+    assert lr.tool_argv("doctor", {"host": "b", "image": "j", "timeout": 3}, server)[0] == [
+        "--host=b", "--image=j", "--timeout=3", "--backend=static-vm", "doctor"]
+
+
+@pytest.mark.parametrize("name,arguments", [
+    ("end", {}), ("end", {"id": "--help"}), ("end", {"id": SID + "\n"}),
+    ("put", {"id": "../etc"}),
+    ("run", {"src": "--"}), ("run", {"dest": "--"}), ("run", {"host": "--"}),
+    ("run", {"image": "--"}), ("run", {"dest": "d", "only": ["--"]}),
+    ("docker", {"id": "--", "args": ["ps"]}),
+])
+def test_mcp_bad_values_are_refused(name, arguments):
+    with pytest.raises(lr.Failure):
+        lr.tool_argv(name, arguments, server_args())
+
+
+def test_mcp_values_cannot_become_options(worker, shim, tmp_path):
+    (tmp_path / ".env").write_text("X=1")
+    result = lr.run_tool("run", {"project": str(tmp_path), "src": "--include-secrets",
+                                 "command": ["true"]}, server_args())
+    assert result["isError"] and "--src --include-secrets is not a directory" in texts(result)[0]
+    assert calls(worker) == []
+    result = lr.run_tool("run", {"project": str(tmp_path),
+                                 "command": ["--", "--include-secrets"]}, server_args())
+    assert result["isError"] is False
+    assert (worker / "last-script").read_text() == "set -e\n-- --include-secrets\n"
+    assert "not sent" in texts(result)[0]
+
+
+def child(monkeypatch, code: str):
+    monkeypatch.setattr(lr, "MCP_CHILD", [sys.executable, "-c", "import os, sys, time\n" + code])
+
+
+def test_mcp_output_is_cleaned_and_capped(monkeypatch):
+    child(monkeypatch, r"os.write(1, b'a\x1b[2J\x00\x7f\xc2\x9b\xff\tz\r\nb\rc\n')")
+    result = lr.run_tool("doctor", {}, server_args())
+    assert texts(result) == ["a?[2J???\ufffd\tz\nb?c\nexit code: 0"]
+
+    child(monkeypatch, "os.write(1, b'x' * 3000000 + b'END')")
+    text = texts(lr.run_tool("doctor", {}, server_args()))[0]
+    note, rest = text.split("\n", 1)
+    assert note == f"[{3000003 - 30000} earlier bytes not shown]"
+    assert rest == "x" * (30000 - 3) + "END\nexit code: 0"
+
+    child(monkeypatch, "os.write(1, '€'.encode() * 40000)")
+    note, rest = texts(lr.run_tool("doctor", {}, server_args()))[0].split("\n", 1)
+    assert note == "[30000 earlier bytes not shown]"
+    assert rest == "€" * 30000 + "\nexit code: 0"
+
+
+def test_mcp_progress_while_a_call_runs(monkeypatch, capfd):
+    monkeypatch.setattr(lr, "MCP_PROGRESS_SECONDS", 0.05)
+    child(monkeypatch, "time.sleep(0.5)")
+    replies = serve(monkeypatch, capfd,
+                    request(1, "tools/call", name="doctor", _meta={"progressToken": "t"}))
+    notes, reply = replies[:-1], replies[-1]
+    assert reply["id"] == 1 and reply["result"]["isError"] is False
+    assert notes and all(n["method"] == "notifications/progress"
+                         and n["params"]["progressToken"] == "t" for n in notes)
+    seconds = [n["params"]["progress"] for n in notes]
+    assert seconds == sorted(set(seconds))
+
+
+def test_mcp_calls_run_in_parallel(monkeypatch, capfd, tmp_path):
+    flag = str(tmp_path / "second")
+    # The first call ends only once the second has run.
+    child(monkeypatch, f"if 'begin' in sys.argv:\n"
+                       f"    for _ in range(200):\n"
+                       f"        if os.path.exists({flag!r}): sys.exit(0)\n"
+                       f"        time.sleep(0.05)\n"
+                       f"    sys.exit(1)\n"
+                       f"open({flag!r}, 'w').close()")
+    replies = serve(monkeypatch, capfd, request(1, "tools/call", name="begin"),
+                    request(2, "tools/call", name="doctor"))
+    assert {r["id"]: r["result"]["isError"] for r in replies} == {1: False, 2: False}
+
+
+def test_mcp_end_to_end_over_pipes(worker, shim, tmp_path):
+    (tmp_path / "a.txt").write_text("hello")
+    proc = subprocess.Popen([sys.executable, str(shim), "mcp"], cwd=tmp_path,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+
+    def ask(message) -> bytes:  # the reply comes while stdin is still open
+        proc.stdin.write(json.dumps(message).encode() + b"\n")
+        proc.stdin.flush()
+        return proc.stdout.readline()
+
+    try:
+        line = ask(request(1, "initialize", protocolVersion="2025-11-25", capabilities={}))
+        assert line.endswith(b"\n") and not line.endswith(b"\r\n")
+        assert json.loads(line)["result"]["protocolVersion"] == "2025-11-25"
+        line = ask(request(2, "tools/call", name="run", arguments={"command": ["true"]}))
+        assert not line.endswith(b"\r\n")
+        assert json.loads(line)["result"]["isError"] is False
+        out, _ = proc.communicate(timeout=60)
+        assert out == b"" and proc.returncode == 0
+    finally:
+        proc.kill()
+        proc.wait()
+    assert [c["words"][0] for c in calls(worker)] == ["begin", "put", "exec", "end"]
