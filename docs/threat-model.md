@@ -215,10 +215,10 @@ The cache must not promise more than the sessions section above allows.
 - The project's config file is still searched for up to the Git root, which can be above the `--root`.
 - A call chooses its worker (`host`, `worker`, `arch`) and its `image` as the options on the command line do. No root or list of the server's limits them.
 - On a server started with `--allow-secrets`, nothing checks that the user asked for `include_secrets`.
-- A session can be left to the clean-up: when `end` fails or is cancelled, when a call is cancelled during `begin`, or when the server is killed or its terminal closed. A cancelled call gets no reply, so nobody is told.
+- A session can be left to the clean-up: when `end` fails or is cancelled, when a call is cancelled during `begin`, when a cancelled call does not stop in 150 seconds and is killed, or when the server is killed or its terminal closed. A cancelled call gets no reply, so nobody is told.
 - On Windows a server without a console cannot interrupt a call: the call runs to its end or time limit.
 - The agent reads job output. The server tells it that this is data, and cannot make it act so.
 
 ## Reporting
 
-Report a vulnerability privately, as [SECURITY.md](../SECURITY.md) describes. A way round anything under "Protected" counts.
+Report a vulnerability privately, as [SECURITY.md](../SECURITY.md) describes. A way round anything under "Protected", or in the MCP server's table, counts.

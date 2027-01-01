@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Alex Lane (modem7)
 """linux-run: send Linux-only work to a stateless worker over ssh.
 
-Five work verbs, one per call, plus `run`, `docker`, `cache`, `doctor` and `install-skill`;
+Five work verbs, one per call, plus `run`, `docker`, `cache`, `doctor`, `install-skill` and `mcp`;
 the worker keeps no state, except the dependency caches that you ask for:
 
   begin [--cache] [--src D]  allocate a session, print its id
