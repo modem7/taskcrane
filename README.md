@@ -339,7 +339,8 @@ the id it printed when it started.
 For Docker, use `linux-run docker --src . -- build .`, not `exec`.
 
 Never send secrets. `put` holds back only `.env*` files and `.ssh` folders: it sends other
-untracked files that git does not ignore, and outside a git repository everything but `.git`.
+untracked files that git does not ignore, and outside a git repository everything else in the
+project folder but `.git`.
 Check the folder before `put`.
 
 Jobs have internet access but no local network access unless the worker's owner allows it.

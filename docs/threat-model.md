@@ -88,7 +88,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 **What a job can do with what you send**
 
 - Jobs have internet access. Job code, a bad dependency included, can send your whole project anywhere.
-- Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else but `.git` is sent.
+- Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else in the project folder but `.git` is sent.
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
 - A stopped container that an abnormal end of a call left keeps what the job wrote in it until the session's next `docker run` or `build`, `end` or the clean-up.

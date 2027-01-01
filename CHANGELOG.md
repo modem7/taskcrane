@@ -11,6 +11,10 @@ The architecture check needs a worker upgraded with `install.sh --upgrade`.
 - Several workers: name them in `[worker:NAME]` sections of your config file and pick one with `--worker NAME` or `--arch amd64|arm64` (or `LINUX_RUN_WORKER`, `LINUX_RUN_ARCH`). A session on a named worker has an id ending in `@NAME`, so later calls go to it. A setup with one `host` works as before.
 - The worker's `status` reports its architecture, and `doctor` fails when it is not the one your config declares.
 
+### Changed
+
+- `put`, `run` and `docker` send only files that are inside the project folder: one reached through a linked folder or junction to elsewhere is left out and named.
+
 ## [0.10.0] - 2026-12-31
 
 The worker changes need a worker upgraded with `install.sh --upgrade`.
