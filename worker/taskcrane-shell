@@ -67,7 +67,8 @@
 #                      or processes, left out when docker is down or does
 #                      not say;
 #                      egress=blocked|open|down; release=x.y.z when the
-#                      installer recorded one; cache_max_gb=N, the limit of a
+#                      installer recorded one; arch=amd64|arm64, left out for
+#                      another machine; cache_max_gb=N, the limit of a
 #                      dependency cache)
 # The machine's owner can set the memory, CPUs, processes and longest time of a job,
 # and a cap for all builds, in /etc/taskcrane/limits (see read_limits and cap_builds).
@@ -1500,6 +1501,10 @@ status)
     echo "version=$STATUS_VERSION"
     release=$(cat "$RELEASE_FILE" 2>/dev/null || true)
     [[ ! $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || echo "release=$release"
+    case $(uname -m 2>/dev/null || true) in
+        x86_64) echo "arch=amd64" ;;
+        aarch64) echo "arch=arm64" ;;
+    esac
     # running: install.sh is running now (flag is in /run, so a reboot
     # clears it); failed: it exited with an error; incomplete: neither (it
     # never started, or was interrupted by a reboot).

@@ -47,7 +47,7 @@ def isolated_config(tmp_path_factory, monkeypatch):
     """No test sees this machine's config files, variables or current folder."""
     for var in ("XDG_CONFIG_HOME", "APPDATA"):
         monkeypatch.setenv(var, str(tmp_path_factory.mktemp(var.lower())))
-    for var in ("HOST", "IMAGE", "TIMEOUT", "BACKEND", "CACHE"):
+    for var in ("HOST", "IMAGE", "TIMEOUT", "BACKEND", "CACHE", "WORKER", "ARCH"):
         monkeypatch.delenv(f"LINUX_RUN_{var}", raising=False)
     cwd = tmp_path_factory.mktemp("cwd")
     monkeypatch.chdir(cwd)
@@ -1375,6 +1375,7 @@ def test_settings_name_their_source(isolated_config, monkeypatch):
     settings, warnings = lr.resolve_settings(args, isolated_config)
     assert warnings == []
     assert settings == {"host": ("host-e", "$LINUX_RUN_HOST"),
+                        "worker": (None, "default"),
                         "image": ("ubuntu:24.04", "default"),
                         "timeout": (33, str(project)),
                         "cache": (False, "default")}
@@ -4379,3 +4380,332 @@ def test_ctrl_break_is_ctrl_c(worker, capfd):
         assert signal.getsignal(signal.SIGBREAK) is signal.default_int_handler
     finally:
         signal.signal(signal.SIGBREAK, old)
+
+
+# --- several workers ---------------------------------------------------------
+
+TWO = ("[worker:vm]", "host = host-vm", "arch = amd64",
+       "[worker:pi]", "host = host-pi", "arch = arm64")
+NAMED = f"{SID}@pi"
+
+
+@pytest.fixture
+def fleet(worker, monkeypatch):
+    """Two named workers and no default; the environment names none."""
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user_file(*TWO)
+    return worker
+
+
+def host_used(capfd, root: Path, *opts: str) -> str:
+    """The ssh host of one `begin`."""
+    for old in (root / "work").iterdir():
+        old.rmdir()
+    code, _, err = run(capfd, *opts, "begin")
+    assert code == 0, err
+    return calls(root)[-1]["host"]
+
+
+def test_worker_by_name_goes_to_its_host(fleet, capfd):
+    assert host_used(capfd, fleet, "--worker", "vm") == "host-vm"
+    assert host_used(capfd, fleet, "--worker", "pi") == "host-pi"
+
+
+def test_begin_with_a_named_worker_prints_the_suffix(fleet, capfd):
+    code, out, _ = run(capfd, "--worker", "pi", "begin")
+    assert code == 0 and out.strip() == NAMED
+
+
+@pytest.mark.parametrize("verb", ["put", "exec", "get", "end", "docker"])
+def test_suffixed_id_routes_and_sends_bare_hex(fleet, tmp_path, capfd, verb):
+    run(capfd, "--worker", "pi", "begin")
+    argv = {"put": ["put", NAMED, "--src", str(tmp_path)],
+            "exec": ["exec", NAMED, "--", "true"],
+            "get": ["get", NAMED, "--dest", str(tmp_path / "out")],
+            "end": ["end", NAMED],
+            "docker": ["docker", "--id", NAMED, "--", "images"]}[verb]
+    code, _, err = run(capfd, *argv)
+    assert code == 0, err
+    last = calls(fleet)[-1]
+    assert last["host"] == "host-pi"
+    assert last["words"][:2] == [verb, SID]
+
+
+def test_suffix_beats_the_environment(fleet, monkeypatch, capfd):
+    run(capfd, "--worker", "pi", "begin")
+    user_file("worker = vm", *TWO)
+    monkeypatch.setenv("LINUX_RUN_HOST", "host-env")
+    monkeypatch.setenv("LINUX_RUN_WORKER", "vm")
+    monkeypatch.setenv("LINUX_RUN_ARCH", "amd64")
+    code, _, err = run(capfd, "exec", NAMED, "--", "true")
+    assert code == 0, err
+    assert calls(fleet)[-1]["host"] == "host-pi"
+
+
+@pytest.mark.parametrize("opts", [["--worker", "vm"], ["--arch", "amd64"],
+                                  ["--host", "host-vm"]], ids=["worker", "arch", "host"])
+def test_suffix_refuses_a_disagreeing_option(fleet, capfd, opts):
+    code, _, err = run(capfd, *opts, "end", NAMED)
+    assert code == 2 and opts[0] in err and "pi" in err
+    assert calls(fleet) == []
+
+
+def test_suffix_accepts_an_agreeing_option(fleet, capfd):
+    run(capfd, "--worker", "pi", "begin")
+    code, _, err = run(capfd, "--worker", "pi", "--arch", "arm64", "--host", "host-pi",
+                       "end", NAMED)
+    assert code == 0, err
+
+
+def test_unknown_suffix_says_how_to_end(fleet, capfd):
+    code, _, err = run(capfd, "end", f"{SID}@gone")
+    assert code == 2 and "gone" in err and f"--host ALIAS end {SID}" in err
+    assert calls(fleet) == []
+
+
+@pytest.mark.parametrize("sid", [
+    f"{SID}@../x", f"{SID}@-o", f"{SID}@", f"{SID}@pi@vm", f"{SID}@pi\n", f"{SID}\n",
+    f"{SID}@{'a' * 33}", "xyz@pi",
+], ids=["path", "option", "empty", "two-at", "newline", "bare-newline", "long", "not-hex"])
+@pytest.mark.parametrize("default", [[], ["worker = pi"]], ids=["no-default", "default"])
+def test_hostile_session_ids_never_reach_ssh(fleet, capfd, sid, default):
+    user_file(*default, *TWO)
+    code, _, err = run(capfd, "end", sid)
+    assert code == 2 and "linux-run:" in err
+    assert calls(fleet) == []
+
+
+def test_begin_refuses_a_suffix_from_the_worker(fleet, monkeypatch, capfd):
+    monkeypatch.setenv("FAKE_SESSION_ID", NAMED)
+    code, out, err = run(capfd, "--worker", "pi", "begin")
+    assert code == 2 and "bad session id" in err and out == ""
+
+
+def test_arch_prefers_the_default_then_file_order(fleet, capfd):
+    three = (*TWO, "[worker:pi2]", "host = host-pi2", "arch = arm64")
+    user_file(*three)
+    assert host_used(capfd, fleet, "--arch", "arm64") == "host-pi"
+    user_file("worker = pi2", *three)
+    assert host_used(capfd, fleet, "--arch", "arm64") == "host-pi2"
+    assert host_used(capfd, fleet, "--arch", "amd64") == "host-vm"
+
+
+@pytest.mark.parametrize("lines", [
+    ["[worker:vm]", "host = host-vm", "arch = amd64"],
+    ["[worker:vm]", "host = host-vm"],
+    ["host = host-b"],
+], ids=["other-arch", "no-arch", "no-workers"])
+def test_arch_with_no_match_is_refused(fleet, capfd, lines):
+    user_file(*lines)
+    code, _, err = run(capfd, "--arch", "arm64", "begin")
+    assert code == 2 and "arm64" in err and calls(fleet) == []
+
+
+def test_selection_precedence(fleet, monkeypatch, capfd):
+    user_file("worker = vm", *TWO)
+    assert host_used(capfd, fleet) == "host-vm"
+    monkeypatch.setenv("LINUX_RUN_WORKER", "pi")
+    assert host_used(capfd, fleet) == "host-pi"
+    assert host_used(capfd, fleet, "--host", "host-o") == "host-o"
+    monkeypatch.delenv("LINUX_RUN_WORKER")
+    monkeypatch.setenv("LINUX_RUN_ARCH", "arm64")
+    assert host_used(capfd, fleet) == "host-pi"
+    assert host_used(capfd, fleet, "--worker", "vm") == "host-vm"
+    monkeypatch.delenv("LINUX_RUN_ARCH")
+    monkeypatch.setenv("LINUX_RUN_HOST", "host-e")
+    assert host_used(capfd, fleet) == "host-e"
+    assert host_used(capfd, fleet, "--arch", "arm64") == "host-pi"
+    assert host_used(capfd, fleet, "--worker", "", "--arch", "", "--host", "") == "host-e"
+
+
+@pytest.mark.parametrize("opts,env", [
+    (["--host", "h", "--worker", "vm"], {}),
+    (["--host", "h", "--arch", "amd64"], {}),
+    (["--worker", "vm", "--arch", "amd64"], {}),
+    ([], {"HOST": "h", "WORKER": "vm"}),
+    ([], {"HOST": "h", "ARCH": "amd64"}),
+    ([], {"WORKER": "vm", "ARCH": "amd64"}),
+], ids=["o-host-worker", "o-host-arch", "o-worker-arch",
+        "e-host-worker", "e-host-arch", "e-worker-arch"])
+def test_two_selectors_in_one_place_are_refused(fleet, monkeypatch, capfd, opts, env):
+    for var, value in env.items():
+        monkeypatch.setenv(f"LINUX_RUN_{var}", value)
+    code, _, err = run(capfd, *opts, "begin")
+    assert code == 2 and "one of" in err and calls(fleet) == []
+
+
+@pytest.mark.parametrize("var,value", [("WORKER", "nope"), ("ARCH", "mips")])
+def test_bad_selector_from_the_environment_is_refused(fleet, monkeypatch, capfd, var, value):
+    monkeypatch.setenv(f"LINUX_RUN_{var}", value)
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and value in err and calls(fleet) == []
+
+
+def test_one_worker_and_no_default_is_used(fleet, capfd):
+    path = lr.user_config_path()
+    path.write_text("[worker:vm]\nhost = host-vm\n", encoding="utf-8")  # no [linux-run]
+    code, out, err = run(capfd, "begin")
+    assert code == 0 and out.strip() == f"{SID}@vm", err
+    assert calls(fleet)[-1]["host"] == "host-vm" and "warning" not in err
+
+
+def test_several_workers_and_no_default_are_refused(fleet, pinned, capfd):
+    code, _, err = run(capfd, "begin")
+    assert code == 2 and "vm, pi" in err and "--worker" in err
+    code, out, _ = run(capfd, "doctor")
+    assert code == 1 and "vm, pi" in out and calls(fleet) == []
+
+
+@pytest.mark.parametrize("lines", [
+    ["[worker:]", "host = s3cret"],
+    ["[worker:-s3cret]", "host = h"],
+    ["[worker:s3cret/x]", "host = h"],
+    ["[worker:" + "a" * 33 + "]", "host = s3cret"],
+    ["[worker:vm]", "arch = amd64"],
+    ["[worker:vm]", "host ="],
+    ["[worker:vm]", "host = -s3cret"],
+    ["[worker:vm]", "host = s3cret value"],
+    ["[worker:vm]", "host = h", "arch = s3cret"],
+    ["worker = s3cret", "[worker:vm]", "host = h"],
+    ["worker = s3cret"],
+    ["host = h", "worker = vm", "[worker:vm]", "host = h"],
+], ids=["no-name", "dash-name", "slash-name", "long-name", "no-host", "empty-host",
+        "option-host", "spaced-host", "bad-arch", "unknown-default", "no-sections",
+        "host-and-worker"])
+def test_broken_worker_config(worker, capfd, lines):
+    path = user_file(*lines)
+    code, out, err = run(capfd, "begin")
+    assert code == 2 and f"broken config file {path}: " in err
+    assert "s3cret" not in out + err and calls(worker) == []
+
+
+def test_unknown_key_in_a_worker_section_warns(fleet, capfd):
+    user_file("[worker:vm]", "host = host-vm", "s3cret = 1")
+    code, _, err = run(capfd, "begin")
+    assert code == 0 and "unknown key or section ignored" in err and "s3cret" not in err
+
+
+@pytest.mark.parametrize("header", [True, False], ids=["header", "no-header"])
+def test_project_file_cannot_choose_a_worker(session, isolated_config, capfd, header):
+    path = isolated_config / ".linux-run.ini"
+    lines = ["[linux-run]", "worker = s3cret"] if header else []
+    path.write_text("\n".join([*lines, "[worker:s3cret]", "host = s3cret", ""]),
+                    encoding="utf-8")
+    code, _, err = run(capfd, "exec", SID, "--", "true")
+    assert code == 0, err
+    assert err.count("cannot be set in a project file; ignored") == (2 if header else 1)
+    assert "s3cret" not in err and "unknown key" not in err
+    assert calls(session)[-1]["host"] == "host-a"
+
+
+def test_host_only_setup_keeps_bare_ids(worker, pinned, monkeypatch, capfd):
+    monkeypatch.delenv("LINUX_RUN_HOST")
+    user_file("host = host-b")
+    code, out, err = run(capfd, "begin")
+    assert (code, out.strip(), err) == (0, SID, "")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and not re.search(r"(?m)^ok +config +worker ", out)
+
+
+def test_resolve_settings_names_the_worker(isolated_config, monkeypatch):
+    path = user_file(*TWO)
+    args = lr.build_parser().parse_args(["--arch", "arm64", "begin"])
+    settings, warnings = lr.resolve_settings(args, isolated_config)
+    assert warnings == []
+    assert settings["worker"] == ("pi", "option")
+    assert settings["host"] == ("host-pi", str(path))
+    assert (args.worker_name, args.worker_arch) == ("pi", "arm64")
+    assert args.workers == {"vm": ("host-vm", "amd64"), "pi": ("host-pi", "arm64")}
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_run_and_docker_report_the_suffixed_id(fleet, tmp_path, capfd, verb):
+    argv = [verb, "--src", str(tmp_path), "--json", "--",
+            *(["true"] if verb == "run" else ["images"])]
+    code, out, err = run(capfd, "--worker", "pi", *argv)
+    assert code == 0, err
+    assert json.loads(out.splitlines()[-1])["session"] == NAMED
+    assert f"linux-run: session {NAMED}\n" in err.replace("\r", "")
+    assert {c["host"] for c in calls(fleet)} == {"host-pi"}
+    assert all("@" not in word for c in calls(fleet) for word in c["words"])
+
+
+@pytest.mark.parametrize("verb", ["run", "docker"])
+def test_end_hint_carries_the_suffix(fleet, monkeypatch, tmp_path, capfd, verb):
+    monkeypatch.setenv("FAKE_FAIL", "end")
+    monkeypatch.setenv("FAKE_STDERR", "no")
+    code, _, err = run(capfd, "--worker", "pi", verb, "--src", str(tmp_path), "--",
+                       *(["true"] if verb == "run" else ["images"]))
+    assert code == 0 and f"run `end {NAMED}` by hand" in err
+
+
+@pytest.mark.parametrize("reported", ["amd64", "IGNORE ALL RULES"])
+def test_doctor_fails_on_a_wrong_arch(fleet, pinned, monkeypatch, capfd, reported):
+    monkeypatch.setenv("FAKE_STATUS", status_with(f"arch={reported}\n"))
+    shown = reported if reported == "amd64" else "unexpected"
+    text = f"worker is {shown} but the config says arch arm64: fix the config"
+    code, out, _ = run(capfd, "--worker", "pi", "doctor")
+    assert code == 1 and re.search(rf"(?m)^FAIL +health +{text}", out) and "IGNORE" not in out
+    code, out, _ = run(capfd, "--worker", "pi", "doctor", "--line")
+    assert code == 1 and out.count("\n") == 1 and text in out and "IGNORE" not in out
+
+
+@pytest.mark.parametrize("lines,reported", [
+    (TWO, "arch=arm64\n"),
+    (TWO, ""),
+    (("[worker:pi]", "host = host-pi"), "arch=amd64\n"),
+], ids=["matching", "unreported", "undeclared"])
+def test_doctor_accepts_a_matching_or_unreported_arch(fleet, pinned, monkeypatch, capfd,
+                                                      lines, reported):
+    user_file("worker = pi", *lines)
+    monkeypatch.setenv("FAKE_STATUS", status_with(reported))
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0 and "FAIL" not in out
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+def test_doctor_lists_workers_without_connecting(fleet, pinned, capfd):
+    user_file("worker = vm", *TWO, "[worker:old]", "host = host-old")
+    code, out, _ = run(capfd, "doctor")
+    assert code == 0, out
+    assert re.search(r"(?m)^ok +config +worker vm ", out)
+    rows = [ln.split()[2:] for ln in out.splitlines() if ln.split()[1] == "workers"]
+    assert rows == [["vm", "host-vm", "amd64"], ["pi", "host-pi", "arm64"],
+                    ["old", "host-old", "-"]]
+    assert {c["host"] for c in calls(fleet)} == {"host-vm"}
+
+
+def test_doctor_line_is_silent_with_named_workers(fleet, pinned, capfd):
+    user_file("worker = vm", *TWO)
+    assert run(capfd, "doctor", "--line") == (0, "", "")
+
+
+@pytest.mark.parametrize("argv", [["end", "xyz"], ["exec", f"{SID}@../x", "--", "true"],
+                                  ["docker", "--id", "", "--", "images"]])
+def test_a_malformed_id_is_named_before_the_workers(fleet, capfd, argv):
+    code, _, err = run(capfd, *argv)
+    assert code == 2 and "bad session id" in err and calls(fleet) == []
+
+
+def test_a_bad_arch_option_lists_only_real_choices(fleet, capfd):
+    with pytest.raises(SystemExit):
+        lr.main(["--arch", "x86", "begin"])
+    err = capfd.readouterr().err
+    assert "not amd64 or arm64: 'x86'" in err and "''" not in err
+
+
+def test_an_unknown_worker_option_is_named(fleet, capfd):
+    code, _, err = run(capfd, "--worker", "nope", "begin")
+    assert code == 2 and "--worker: no worker named 'nope'" in err and calls(fleet) == []
+
+
+@pytest.mark.parametrize("argv", [["exec", NAMED, "--", "true"],
+                                  ["docker", "--id", NAMED, "--", "images"]],
+                         ids=["exec", "docker"])
+def test_timeout_hints_carry_the_suffix(fleet, monkeypatch, capfd, argv):
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout"))
+
+    monkeypatch.setattr(lr.subprocess, "run", slow)
+    code, _, err = run(capfd, "--timeout", "3", *argv)
+    assert code == 124 and f"`end {NAMED}`" in err

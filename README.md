@@ -269,6 +269,27 @@ A project can have its own `.linux-run.ini`, with `image`, `timeout` and `cache 
 
 An option beats a variable, a variable beats the project file, and the project file beats your file. Put comments on their own lines. A broken project file stops every command that reads it, `end` included. `linux-run doctor` shows each value and where it came from. [`client/SKILL.md`](client/SKILL.md#config-file) has all the rules.
 
+### Several workers
+
+This is not in v0.10.0 or earlier.
+
+With more than one worker, such as an amd64 VM and an arm64 machine, name each in your own file (a project file cannot choose one):
+
+```ini
+[linux-run]
+worker = vm
+
+[worker:vm]
+host = taskcrane
+arch = amd64
+
+[worker:pi]
+host = taskcrane-pi
+arch = arm64
+```
+
+`worker` is the default. Pick another for a call with `--worker pi` or `--arch arm64` before the verb, or with `LINUX_RUN_WORKER` or `LINUX_RUN_ARCH`; `LINUX_RUN_HOST`, if set, still wins over the file: unset it to use `LINUX_RUN_WORKER` or `LINUX_RUN_ARCH`, which are refused beside it. A session on a named worker has an id that ends in `@NAME`, so later calls go to the same one. `linux-run doctor` lists the workers and fails when the selected one is not the `arch` you declared (upgrade the worker so that it reports one). [`client/SKILL.md`](client/SKILL.md#several-workers) has all the rules.
+
 ## Dependency cache
 
 The cache is not in v0.6.2 or earlier.
@@ -280,7 +301,7 @@ With it, a project's `exec` and `run` jobs share a folder on the worker, mounted
 ```sh
 linux-run run --cache --src . -- sh -c 'python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -r requirements.txt'
 linux-run cache clear          # this project's cache
-linux-run cache clear --all    # every project's
+linux-run cache clear --all    # every project's, on the selected worker
 ```
 
 **Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
