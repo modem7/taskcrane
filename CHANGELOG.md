@@ -4,8 +4,27 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+The worker changes need a worker upgraded with `install.sh --upgrade`.
+
+### Changed
+
+- The clean-up also counts the disk as low with less than 5% of its inodes free, which many small files can use up first.
+- A cache that a running container still has counts as in use: `cache clear` refuses it and no clean-up empties it. This goes by a new container label, `taskcrane-cache`, which `docker run` and `docker build` refuse as an option.
+- `put` sends its time limit to the worker, as `exec` does. The limit covers the wait for another call, the pull and the unpacking, and `put` exits 124 when it runs out.
+- In `/etc/taskcrane/limits`, `memory` above `4095p` and `pids` above `4194304` are refused: Docker or the kernel cannot apply them.
+- A build is refused when the kernel does not have the cap that `build_memory` or `build_cpus` asks for.
+- The message of a build that runs out of memory says that it may have been another build.
+- `proxmox/create-worker.sh` warns when it runs without `--admin-key`: that VM can never be upgraded or uninstalled.
+
 ### Fixed
 
+- After a key of the build cap is removed, your own limit on `app.slice` counts again. On a worker that had the cap under an earlier release, this can take a restart of the user manager, for example a reboot.
+- `cpus` and `build_cpus` with more than 9 decimals work: the rest is cut off.
+- A call's waits for Docker and systemd end with the call's own time limit.
+- A job no longer waits while its project's cache is measured, and a job that removes files meanwhile no longer causes a "cannot measure the dependency cache" message.
+- `end` tries up to 3 times, 1 second apart, when another call is removing the same containers, network or images.
+- `--uninstall` removes the `at` jobs of `worker`. If the account was deleted by hand first, it also finds processes under the ids that the installer noted, and leaves containers of the machine's own Docker alone.
+- A cache limit set after an installer run that broke off no longer gets a wrong file mode.
 - `get`, and `--dest` on `run` and `docker`, fail on an archive from the worker that ends early or is broken, instead of unpacking part of it as a success.
 - When the terminal closes (SIGHUP), `run` and a one-shot `docker` end their session, and the MCP server interrupts its calls. Under `nohup` they carry on as before.
 - A one-shot `docker` that gets SIGTERM ends its session, as `run` does. For both, SIGTERM no longer interrupts that `end`, and a SIGTERM that the caller had set to be ignored stays ignored.
