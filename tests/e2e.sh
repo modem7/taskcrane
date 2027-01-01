@@ -349,6 +349,28 @@ grep -xF job-output "$tmp/err" >/dev/null || die "run --json: the job's output i
 [ "$(ls -A "$tmp/run")" = out.txt ] || die "run --changed: want only out.txt in --dest"
 [ "$(cat "$tmp/run/out.txt")" = sent ] || die "run: out.txt did not come back with the content of in.txt"
 
+# The same through the MCP server: one tool call, one result.
+printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"command":["true"]}}}' |
+    python3 -c 'import subprocess, sys
+# The server stops its calls when its input closes: keep it open for the reply.
+server = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+server.stdin.write(sys.stdin.buffer.read())
+server.stdin.flush()
+for _ in range(2):
+    print(server.stdout.readline().decode(), end="")
+server.stdin.close()
+sys.exit(server.wait())' timeout 300 python3 "$root/client/linux_run.py" mcp --root "$tmp/src" >"$tmp/out" ||
+    die "mcp: the server failed"
+cat "$tmp/out"
+python3 -c 'import json, sys
+result = json.loads(sys.stdin.readlines()[1])["result"]
+report = json.loads(result["content"][1]["text"])
+sys.exit(not (result["isError"] is False and report["exit_code"] == 0))' <"$tmp/out" ||
+    die "mcp: run of true did not give exit code 0"
+
 # A job over its time limit: exit 124 and a message.
 rc=0
 client --timeout 5 exec "$id" -- sleep 60 2>"$tmp/err" || rc=$?
