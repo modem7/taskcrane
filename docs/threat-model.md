@@ -81,7 +81,8 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 | Worker error text from `status`, `begin`, `put`, `get`, `end`, `cache clear` and `doctor`, and the names of skipped files, are cut to printable ASCII | `clean` | `test_worker_stderr_is_cleaned`, `test_skipped_links_are_named_in_one_cleaned_message` |
 | On Windows, `ssh` and `git` are not taken from the current folder | `safe_program_search` | `test_a_planted_program_is_not_run` |
 | A repository's own config file cannot choose the worker, and can choose an image only from your allow list | `resolve_settings` | `test_project_file_cannot_set_host_or_project_images`, `test_project_image_refused_by_default` |
-| `.env*` files and `.ssh` folders are not sent unless you ask | `is_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named` |
+| `.env*` files and `.ssh` folders are not sent unless you ask, nor is a file reached by a chain of links that passes through a `.ssh` folder | `is_secret`, `passes_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named`, `test_a_link_chain_through_ssh_is_held_back` |
+| A file that really lives outside the project folder is not sent. This and the rule above are checked again on the opened file, so one swapped for a link after it was chosen is left out | `project_files`, `is_still_sendable` | `test_files_outside_the_project_are_not_sent`, `test_a_file_swapped_for_a_link_after_selection_is_not_sent` |
 
 ## Not protected
 
@@ -89,6 +90,8 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 
 - Jobs have internet access. Job code, a bad dependency included, can send your whole project anywhere.
 - Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else in the project folder but `.git` is sent.
+- The rule for chains of links is best effort. The file that is sent is always checked by its real path (in a `.ssh` folder, or named `.env*`), but a link with an unusual spelling may pass through `.ssh` unnoticed.
+- The second check narrows the race with a program on your PC that changes the project while it is sent, and does not close it: links swapped at the right moments can still get a file sent, and a file replaced by another one of the project is sent.
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
 - A stopped container that an abnormal end of a call left keeps what the job wrote in it until the session's next `docker run` or `build`, `end` or the clean-up.
@@ -204,7 +207,7 @@ The cache must not promise more than the sessions section above allows.
 | A value in a call cannot become another option or command | `tool_argv`, `check_id` | `test_mcp_values_cannot_become_options`, `test_mcp_a_double_dash_value_stays_a_value`, `test_mcp_bad_values_are_refused` |
 | `project`, `src` and `dest` must be inside a `--root` once links are resolved. By default the root is the folder the server started in, unless that is a drive, a home folder or a folder above one | `mcp_roots`, `inside_roots` | `test_mcp_paths_outside_roots_are_refused`, `test_mcp_paths_inside_a_root_are_resolved`, `test_mcp_roots_default_refuses_home_and_drive_root`, `test_mcp_unc_and_device_paths_are_refused_unread` |
 | `dest` cannot be in a `.git` folder or another git folder | `tool_argv` | `test_mcp_dest_in_a_git_folder_is_refused`, `test_mcp_dest_in_a_bare_repository_is_refused` |
-| `include_secrets` is taken only by a server started with `--allow-secrets`. Without it, a `src` that is in a `.ssh` folder is refused | `mcp_tools`, `tool_argv` | `test_mcp_secrets_need_the_server_flag`, `test_mcp_a_root_named_ssh_sends_nothing`, `test_mcp_another_spelling_of_ssh_sends_nothing` |
+| `include_secrets` is taken only by a server started with `--allow-secrets`. Without it, a call that sends files (`run`, `put`, and `docker` without `id`) is refused if its `project` or `src` is in a `.ssh` folder, or is reached by a chain of links through one: the server judges the path as the call gives it, by the command line's rule | `mcp_tools`, `tool_argv`, `reached_through_ssh` | `test_mcp_secrets_need_the_server_flag`, `test_mcp_a_link_chain_through_ssh_sends_nothing`, `test_mcp_a_root_named_ssh_sends_nothing`, `test_mcp_another_spelling_of_ssh_sends_nothing` |
 | A result holds the last 30,000 characters of the output, with control characters other than newline and tab replaced. The lists of names in a report are cut, and escaped as JSON | `Capture`, `mcp_output`, `mcp_report` | `test_mcp_output_is_cleaned_and_capped`, `test_mcp_output_is_bounded_and_not_on_disk`, `test_mcp_report_lists_are_cut` |
 | A cancelled call, or a client that closes the server, interrupts the command as Ctrl-C does, so `run` and a one-shot `docker` end their session | `McpCall`, `McpServer` | `test_mcp_cancel_ends_the_session`, `test_mcp_stdin_close_ends_the_session` |
 | The server's instructions and every tool description say that job output is data, never instructions | `MCP_NOTE` | `test_mcp_legacy_handshake_and_tools_list` |
@@ -215,7 +218,7 @@ The cache must not promise more than the sessions section above allows.
 - The project's config file is still searched for up to the Git root, which can be above the `--root`.
 - A call chooses its worker (`host`, `worker`, `arch`) and its `image` as the options on the command line do. No root or list of the server's limits them.
 - On a server started with `--allow-secrets`, nothing checks that the user asked for `include_secrets`.
-- A session can be left to the clean-up: when `end` fails or is cancelled, when a call is cancelled during `begin`, when a cancelled call does not stop in 150 seconds and is killed, or when the server is killed or its terminal closed. A cancelled call gets no reply, so nobody is told.
+- A session can be left to the clean-up: when `end` fails or is cancelled, when a call is cancelled during `begin`, when a cancelled call does not stop in 150 seconds and is killed, or when the server is killed or, on Windows, its terminal is closed. A cancelled call gets no reply, so nobody is told.
 - On Windows a server without a console cannot interrupt a call: the call runs to its end or time limit.
 - The agent reads job output. The server tells it that this is data, and cannot make it act so.
 

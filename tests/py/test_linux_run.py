@@ -15,6 +15,7 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -1222,6 +1223,288 @@ def test_put_from_ssh_by_any_route_sends_no_key(worker, tmp_path, capfd, case):
     code, _, err = run(capfd, "put", SID, "--src", str(src))
     assert code == 0 and "id_test" in err
     assert not list((worker / "work" / SID).rglob("id_test"))
+
+
+def packed_names(src: Path, secrets: bool = False) -> list[str]:
+    return sorted(tarfile.open(fileobj=io.BytesIO(lr.pack(src, secrets))).getnames())
+
+
+def held_by_link(path: Path) -> bool:
+    return lr.passes_secret(str(path), os.path.realpath(path))
+
+
+def tracked_link(src: Path, name: str, link) -> None:
+    """Track name/f, then make name a link: git goes on listing name/f."""
+    put_on_disk(src, f"{name}/f")
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+    (src / name / "f").unlink()
+    (src / name).rmdir()
+    link(src / name)
+
+
+@pytest.mark.parametrize("case", ["relative", "absolute", "longer", "text"])
+def test_a_link_chain_through_ssh_is_held_back(tmp_path, capfd, case):
+    """Neither the name as given nor the one it resolves to has `.ssh` in it."""
+    if os.name == "nt" and case != "absolute":
+        pytest.skip("a junction is always absolute")
+    src = tmp_path / "proj"
+    put_on_disk(src, "plain/f")
+    (src / ".ssh").mkdir()
+
+    def link(at):
+        if case == "absolute":
+            folder_link(src / ".ssh" / "link2", src / "plain")
+            folder_link(at, src / ".ssh" / "link2")
+        elif case == "text":
+            at.symlink_to(".ssh/../plain")
+        else:
+            (src / ".ssh" / "link2").symlink_to("../plain")
+            at.symlink_to(".ssh/link2" if case == "relative" else "hop")
+            (src / "hop").symlink_to("./plain/../.ssh/link2")
+
+    tracked_link(src, "link1", link)
+    names = packed_names(src)
+    assert "plain/f" in names and "link1/f" not in names
+    err = capfd.readouterr().err
+    assert "link1/f" in err and "--include-secrets" in err
+    names = packed_names(src, True)
+    assert "plain/f" in names and "link1/f" in names
+
+
+def test_a_link_chain_that_avoids_ssh_is_sent(tmp_path, monkeypatch):
+    """Also from inside a `.ssh` folder, and with `..` in the name of src."""
+    src = tmp_path / "proj"
+    put_on_disk(src, "plain/f")
+    (tmp_path / ".ssh").mkdir()
+    folder_link(src / "hop", src / "plain")
+    tracked_link(src, "link1", lambda at: folder_link(at, src / "hop"))
+    assert {"link1/f", "plain/f"} <= set(packed_names(src))
+    monkeypatch.chdir(tmp_path / ".ssh")
+    assert {"link1/f", "plain/f"} <= set(packed_names(Path("..") / "proj"))
+    assert {"link1/f", "plain/f"} <= set(packed_names(tmp_path / ".ssh" / ".." / "proj"))
+
+
+def test_a_link_loop_does_not_hang(tmp_path):
+    """Nothing can open a loop, or a link that grows for ever: held back."""
+    (tmp_path / "b").mkdir()  # Windows makes no junction to nothing
+    folder_link(tmp_path / "a", tmp_path / "b")
+    (tmp_path / "b").rmdir()
+    folder_link(tmp_path / "b", tmp_path / "a")
+    if os.name != "nt":
+        (tmp_path / "grows").symlink_to("grows/more")
+    for name in ("a", "b") if os.name == "nt" else ("a", "b", "grows"):
+        held_by_link(tmp_path / name / "f")
+        # Off Windows realpath gives a loop back as it is, as if it held no link.
+        assert lr.passes_secret(str(tmp_path / name / "f"), str(tmp_path / "other")) is True
+    put_on_disk(tmp_path / "proj", "f")
+    folder_link(tmp_path / "proj" / "self", tmp_path / "proj")
+    assert "f" in packed_names(tmp_path / "proj")
+    assert held_by_link(tmp_path / "proj" / "self" / "self" / "f") is False
+
+
+@pytest.mark.parametrize("through", [".ssh", "other"])
+def test_the_longest_link_chain_is_followed(tmp_path, through):
+    """Windows opens a path with up to 63 links in it, Linux 40, macOS 32."""
+    hops = {"nt": 62}.get(os.name, 31 if sys.platform == "darwin" else 39)
+    put_on_disk(tmp_path, "plain/f")
+    (tmp_path / through).mkdir()
+    last = tmp_path / through / "link"
+    folder_link(last, Path(os.path.realpath(tmp_path)) / "plain")
+    for i in range(hops - 1):
+        folder_link(tmp_path / f"l{i}", Path(os.path.realpath(tmp_path)) / last.relative_to(tmp_path))
+        last = tmp_path / f"l{i}"
+    assert (last / "f").read_text() == "mine"
+    assert held_by_link(last / "f") is (through == ".ssh")
+
+
+def volume_link(link: Path, target: Path) -> None:
+    """A junction to target by the device name of its volume."""
+    drive, rest = os.path.splitdrive(os.path.abspath(target))
+    volume = subprocess.run(["mountvol", drive + "\\", "/L"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), volume + rest.lstrip("\\")],
+                   capture_output=True, check=True)
+    assert os.readlink(link).startswith("\\\\?\\Volume{")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="volumes have device names only on Windows")
+def test_a_link_by_the_device_name_of_a_volume_is_followed(tmp_path):
+    put_on_disk(tmp_path, "plain/f")
+    (tmp_path / ".ssh").mkdir()
+    folder_link(tmp_path / ".ssh" / "b", tmp_path / "plain")
+    volume_link(tmp_path / "secret", tmp_path / ".ssh" / "b")
+    volume_link(tmp_path / "open", tmp_path / "plain")
+    volume_link(tmp_path / "root", Path(tmp_path.anchor))
+    below = tmp_path / "root" / os.path.relpath(os.path.realpath(tmp_path), tmp_path.anchor)
+    for path, held in ((tmp_path / "secret", True), (tmp_path / "open", False),
+                       (below / "plain", False), (below / "secret", True)):
+        assert (path / "f").read_text() == "mine"
+        assert held_by_link(path / "f") is held
+
+
+def raw_junction(link: str, target: str) -> None:
+    """A junction to exactly target: the usual ways to make one shorten or tidy it."""
+    import ctypes
+    from ctypes import wintypes
+    os.mkdir(link)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, *[wintypes.DWORD] * 2, wintypes.LPVOID,
+                                   *[wintypes.DWORD] * 2, wintypes.HANDLE]
+    kernel.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPCVOID, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.LPDWORD, wintypes.LPVOID]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    name = ("\\??\\" + target).encode("utf-16-le")
+    paths = struct.pack("<4H", 0, len(name), len(name) + 2, 0) + name + b"\0" * 4
+    data = struct.pack("<LHH", 0xA0000003, len(paths), 0) + paths
+    # GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | _OPEN_REPARSE_POINT
+    handle = kernel.CreateFileW(link, 0x40000000, 0, None, 3, 0x02200000, None)
+    assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    try:  # FSCTL_SET_REPARSE_POINT
+        assert kernel.DeviceIoControl(handle, 0x900A4, data, len(data), None, 0,
+                                      wintypes.DWORD(), None), ctypes.get_last_error()
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="names that only Windows reads in two ways")
+@pytest.mark.parametrize("through", [".ssh", "other"])
+@pytest.mark.parametrize("folder", ["\\".join(["d" * 100] * 3), "dot."], ids=["long", "dot"])
+def test_a_link_to_a_name_that_windows_would_change_is_followed(
+        tmp_path, monkeypatch, folder, through):
+    top = os.path.realpath(tmp_path)
+    put_on_disk(tmp_path, "plain/f")
+    (tmp_path / through).mkdir()
+    folder_link(tmp_path / through / "link2", tmp_path / "plain")
+    os.makedirs(f"\\\\?\\{top}\\{folder}")
+    raw_junction(f"\\\\?\\{top}\\{folder}\\j", f"{top}\\{through}\\link2")
+    raw_junction(f"{top}\\link1", f"{top}\\{folder}\\j")
+    assert (tmp_path / "link1" / "f").read_text() == "mine"
+    lstat = os.lstat
+
+    def short_paths_only(path, **kwargs):  # as with long paths off, the default
+        if len(str(path)) >= 260 and not str(path).startswith("\\\\?\\"):
+            raise FileNotFoundError(path)
+        return lstat(path, **kwargs)
+
+    monkeypatch.setattr(lr.os, "lstat", short_paths_only)
+    assert held_by_link(tmp_path / "link1" / "f") is (through == ".ssh")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a file name only off Windows")
+def test_a_link_target_that_looks_like_a_long_path_is_followed(tmp_path):
+    put_on_disk(tmp_path, "plain/f", "\\\\?\\x/g")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "link2").symlink_to("../plain")
+    (tmp_path / "link1").symlink_to("\\\\?\\x/../.ssh/link2")
+    (tmp_path / "open").symlink_to("\\\\?\\x/../plain")
+    assert (tmp_path / "link1" / "f").read_text() == "mine"
+    assert held_by_link(tmp_path / "link1" / "f") is True
+    assert held_by_link(tmp_path / "open" / "f") is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="short names exist only on Windows")
+def test_a_link_chain_through_the_short_name_of_ssh_is_held_back(tmp_path):
+    put_on_disk(tmp_path / "real", "f")
+    (tmp_path / ".ssh").mkdir()
+    if not (tmp_path / "SSH~1").exists():
+        pytest.skip("this volume makes no short names")
+    folder_link(tmp_path / ".ssh" / "b", tmp_path / "real")
+    folder_link(tmp_path / "a", tmp_path / "SSH~1" / "b")
+    assert held_by_link(tmp_path / "a" / "f") is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps a folder that a process is in")
+@pytest.mark.parametrize("git", [True, False])
+def test_a_removed_start_folder_does_not_stop_sending(tmp_path, monkeypatch, git):
+    src, gone = tmp_path / "proj", tmp_path / "gone"
+    put_on_disk(src, "f", ".env")
+    if git:
+        subprocess.run(["git", "init", "-q", str(src)], check=True)
+    server = server_args("mcp", "--root", str(src))
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert packed_names(src) == ["f"]
+    assert lr.tool_argv("run", {"command": ["true"]}, server)[2] == os.path.realpath(src)
+
+
+# --- files swapped while they are packed ------------------------------------
+
+def file_link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this Windows account may not make symlinks")
+
+
+@pytest.mark.parametrize("secrets", [False, True])
+@pytest.mark.parametrize("what", ["file", "folder"])
+def test_a_file_swapped_for_a_link_after_selection_is_not_sent(
+        tmp_path, monkeypatch, capfd, what, secrets):
+    src, outside = tmp_path / "proj", tmp_path / "outside"
+    put_on_disk(src, "a", "sub/f")
+    put_on_disk(outside, "f")
+    (outside / "f").write_text("SECRET")
+    select = lr.project_files
+
+    def swap(*args):
+        files = select(*args)
+        (src / "sub" / "f").unlink()
+        if what == "file":
+            file_link(src / "sub" / "f", outside / "f")
+        else:
+            (src / "sub").rmdir()
+            folder_link(src / "sub", outside)
+        return files
+
+    monkeypatch.setattr(lr, "project_files", swap)
+    hashes: dict[str, bytes] = {}
+    data = lr.pack(src, secrets, hashes)
+    assert tarfile.open(fileobj=io.BytesIO(data)).getnames() == ["a"] == list(hashes)
+    assert b"SECRET" not in data
+    err = capfd.readouterr().err
+    assert "not sent 1 files that changed while being read: sub/f" in err
+
+
+def test_a_folder_swapped_for_a_link_to_ssh_is_not_sent(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "proj"
+    put_on_disk(src, "sub/f", ".ssh/f")
+    select = lr.project_files
+
+    def swap(*args):
+        files = select(*args)
+        if not os.path.lexists(src / "old"):
+            (src / "sub").rename(src / "old")
+            folder_link(src / "sub", src / ".ssh")
+        return files
+
+    monkeypatch.setattr(lr, "project_files", swap)
+    assert packed_names(src) == []
+    assert "changed while being read: sub/f" in capfd.readouterr().err
+    monkeypatch.setattr(lr, "project_files", lambda *args: [src / "sub" / "f"])
+    assert packed_names(src, True) == ["sub/f"]
+
+
+@pytest.mark.parametrize("after", ["put back", "gone"])
+def test_a_file_swapped_only_while_it_is_opened_is_not_sent(tmp_path, monkeypatch, capfd, after):
+    """What was opened must be what the checked path names."""
+    src, outside = tmp_path / "proj", tmp_path / "outside"
+    put_on_disk(src, "a")
+    put_on_disk(outside, "a")
+    real = Path.open
+
+    def swapped(self, *args, **kwargs):
+        handle = real(outside / "a", *args, **kwargs)
+        if after == "gone":
+            self.unlink()
+        return handle
+
+    monkeypatch.setattr(Path, "open", swapped)
+    assert packed_names(src) == []
+    assert "changed while being read: a" in capfd.readouterr().err
 
 
 def test_dot_dot_in_a_name_cannot_make_folders_unseen(tmp_path):
@@ -3029,12 +3312,32 @@ def test_a_header_that_lies_is_a_read_error(tmp_path, data):
 
 def test_a_negative_size_never_gets_past_it(tmp_path):
     data = tar_header("ok", 0) + tar_header("HEAD", -1024) + tar_header("later", 0)
-    try:
-        count = lr.unpack(io.BytesIO(data + bytes(1024)), tmp_path / "out")
-    except tarfile.ReadError:
-        return  # a Python without the CVE-2025-8194 fix hands the member over
-    # With the fix, tarfile itself ends the archive there.
-    assert count == 1 and [p.name for p in (tmp_path / "out").iterdir()] == ["ok"]
+    # With the CVE-2025-8194 fix tarfile stops at the header, which is not an
+    # end block; without it the member is handed over and refused.
+    with pytest.raises(tarfile.ReadError):
+        lr.unpack(io.BytesIO(data + bytes(1024)), tmp_path / "out")
+    assert files_in(tmp_path / "out") == ["ok"]
+
+
+ONE_MEMBER = make_tar(("a", "x")).getvalue()[:1024]  # its header and its data
+
+
+@pytest.mark.parametrize("data", [
+    ONE_MEMBER,
+    b"",
+    ONE_MEMBER + b"x" * 512 + bytes(1024),
+], ids=["cut after the last member", "cut to no bytes", "bad second header"])
+def test_get_refuses_an_archive_without_its_end(worker, monkeypatch, tmp_path, capfd, data):
+    (tmp_path / "sent.tar").write_bytes(data)
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    assert run(capfd, "begin")[0] == 0
+    code, _, err = run(capfd, "get", SID, "--dest", str(tmp_path / "out"))
+    assert code == 1 and "linux-run: ReadError: " in err
+
+
+def test_an_empty_archive_with_its_end_unpacks(tmp_path):
+    assert lr.unpack(make_tar(), tmp_path / "out") == 0
+    assert files_in(tmp_path / "out") == []
 
 
 # --- dependency cache --------------------------------------------------------
@@ -3067,14 +3370,16 @@ def cached(worker, monkeypatch):
     return worker
 
 
-@pytest.mark.parametrize("url", [
-    URL,
-    "https://me@example.com/me/proj.git",
-    "https://me:s3cret@example.com/me/proj.git",
-    "https://me:p@ss@example.com/me/proj.git",
+@pytest.mark.parametrize("url,kept", [
+    (URL, URL),
+    ("https://me@example.com/me/proj.git", URL),
+    ("https://me:s3cret@example.com/me/proj.git", URL),
+    ("https://me:p@ss@example.com/me/proj.git", URL),
+    ("helper::" + URL, "helper::" + URL),
+    ("helper::https://me:s3cret@example.com/me/proj.git", "helper::" + URL),
 ])
-def test_cache_key_is_the_origin_url_without_credentials(tmp_path, url):
-    assert lr.cache_key(repo(tmp_path / "one", url)) == key_of(URL)
+def test_cache_key_is_the_origin_url_without_credentials(tmp_path, url, kept):
+    assert lr.cache_key(repo(tmp_path / "one", url)) == key_of(kept)
 
 
 @pytest.mark.parametrize("url", [
@@ -4179,7 +4484,8 @@ def test_mcp_stdin_close_ends_the_session(worker, shim, tmp_path, monkeypatch, n
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", verb, "end"]
 
 
-@pytest.mark.parametrize("name", ["SIGBREAK"] if os.name == "nt" else ["SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("name", ["SIGBREAK"] if os.name == "nt"
+                         else ["SIGINT", "SIGTERM", "SIGHUP"])
 def test_mcp_a_signal_to_the_server_interrupts_each_call_once(worker, shim, tmp_path, monkeypatch,
                                                               name):
     """Also while the client keeps stdin open. A terminal signals the server's whole
@@ -4215,6 +4521,139 @@ def test_mcp_a_signal_to_the_server_interrupts_each_call_once(worker, shim, tmp_
         assert time.monotonic() - began < 15
         assert client.proc.stderr.read() == b"" == client.proc.stdout.read()
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", "exec", "end"]
+
+
+ONE_SHOTS = [(["run", "--", "true"], "exec", 130),
+             (["docker", "--", "images"], "docker", -signal.SIGINT)]
+
+
+ENDING = pytest.mark.parametrize("name", ["SIGHUP", "SIGTERM"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@ENDING
+@pytest.mark.parametrize("closed", [False, True], ids=["stderr open", "stderr closed"])
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
+def test_run_ends_the_session_on_a_signal(worker, shim, monkeypatch, argv, verb, code, closed,
+                                          name):
+    """A terminal that closes signals the whole process group and takes stderr."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    client = subprocess.Popen([sys.executable, str(shim), *argv], process_group=0,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        wait_for(worker / "job-started")
+        if closed:
+            client.stderr.close()
+        if name == "SIGHUP":
+            os.killpg(client.pid, signal.SIGHUP)
+        else:
+            os.kill(client.pid, signal.SIGTERM)
+        client.wait(30)
+        assert closed or b"session" in client.stderr.read()
+    finally:
+        client.kill()
+        client.wait()
+    assert verbs(worker) == ["begin", "put", verb, "end"]
+    assert not (worker / "work" / SID).exists()
+    assert client.returncode == code
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@ENDING
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
+def test_run_leaves_an_ignored_signal_ignored(worker, shim, monkeypatch, argv, verb, code, name):
+    """As `nohup` does with SIGHUP."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "3")
+    client = subprocess.Popen(
+        [sys.executable, str(shim), *argv], process_group=0, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        preexec_fn=lambda: signal.signal(getattr(signal, name), signal.SIG_IGN))
+    try:
+        wait_for(worker / "job-started")
+        os.killpg(client.pid, getattr(signal, name))
+        err = client.communicate(timeout=30)[1]
+    finally:
+        client.kill()
+        client.wait()
+    assert client.returncode == 0 and b"interrupted" not in err
+    assert verbs(worker) == ["begin", "put", verb, "end"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@ENDING
+@pytest.mark.parametrize("then", ["the signal", "the other", "success", "Ctrl-C"])
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
+def test_a_signal_during_end_does_not_stop_it(worker, monkeypatch, capfd, argv, verb, code, then,
+                                              name):
+    """The first one too, when the job finished or Ctrl-C came before it. After a
+    hangup it is the second: the shell and the kernel may each send one."""
+    number = getattr(signal, name)
+    other = signal.SIGTERM if name == "SIGHUP" else signal.SIGHUP
+
+    def send(number):
+        os.kill(os.getpid(), number)
+        time.sleep(0.2)
+
+    end = lr.StaticVm.end
+
+    def job(*args, **kwargs):
+        if then in ("the signal", "the other"):
+            send(number if then == "the signal" else other)
+        if then == "Ctrl-C":
+            raise KeyboardInterrupt
+        return 0
+
+    def ending(self, sid):
+        send(number)
+        # Ignored, not only caught: the ssh for `end` inherits that.
+        assert signal.getsignal(number) is signal.SIG_IGN
+        end(self, sid)
+
+    def before(signum, frame):  # without the client's handler the test fails, not dies
+        pass
+
+    old = {n: signal.signal(n, before) for n in (number, other)}
+    try:
+        monkeypatch.setattr(lr.StaticVm, verb, job)
+        monkeypatch.setattr(lr.StaticVm, "end", ending)
+        try:
+            got = lr.main(list(argv))
+        except KeyboardInterrupt:  # the one-shot `docker` lets it out, as for Ctrl-C
+            got = -signal.SIGINT
+        assert signal.getsignal(number) is before
+    finally:
+        for n in old:
+            signal.signal(n, old[n])
+    assert got == (0 if then == "success" else code)
+    assert verbs(worker) == ["begin", "put", "end"]
+
+
+JSON_ONE_SHOTS = [(["run", "--json", "--", "true"], "exec", 130),
+                  (["docker", "--json", "--", "images"], "docker", 130)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@pytest.mark.parametrize("fail", ["", "end"], ids=["end works", "end fails"])
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS + JSON_ONE_SHOTS)
+def test_a_terminal_that_is_gone_keeps_the_exit_code(worker, shim, monkeypatch, argv, verb,
+                                                     code, fail):
+    """Neither stdout nor stderr can be written: no message may change the outcome."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    monkeypatch.setenv("FAKE_FAIL", fail)
+    monkeypatch.setenv("FAKE_STDERR", "boom")
+    client = subprocess.Popen([sys.executable, str(shim), *argv], process_group=0,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_for(worker / "job-started")
+        client.stdout.close()
+        client.stderr.close()
+        os.killpg(client.pid, signal.SIGHUP)
+        client.wait(30)
+    finally:
+        client.kill()
+        client.wait()
+    assert verbs(worker) == ["begin", "put", verb, "end"]
+    assert client.returncode == code
 
 
 def test_mcp_signal_handlers_are_put_back(monkeypatch, capfd):
@@ -4256,6 +4695,60 @@ def test_mcp_a_link_named_ssh_sends_nothing(worker, shim, tmp_path, server, give
         asked = lr.run_tool("run", {"command": ["true"], "include_secrets": True,
                                     "dest": str(tmp_path / "out"), **arguments}, options)
         assert asked["isError"] is False and list((tmp_path / "out").rglob("id_rsa"))
+
+
+@pytest.mark.parametrize("server", [[], ["--allow-secrets"]])
+@pytest.mark.parametrize("arguments", [
+    {"src": "link1"}, {"src": "link1/deep"}, {"project": "link1"},
+    {"project": "link1", "src": "deep"}, {"project": "sub", "src": "../link1"},
+    {"project": "link1", "src": "../other"}, {"project": "alias", "src": "../link1"},
+])
+def test_mcp_a_link_chain_through_ssh_sends_nothing(worker, shim, tmp_path, server, arguments):
+    """The child gets the real path, so the server must look at the one given."""
+    put_on_disk(tmp_path, "plain/deep/f", "other/f", "sub/f")
+    (tmp_path / ".ssh").mkdir()
+    folder_link(tmp_path / ".ssh" / "link2", tmp_path / "plain")
+    folder_link(tmp_path / "link1", tmp_path / ".ssh" / "link2")
+    folder_link(tmp_path / "alias", tmp_path / "sub")
+    options = server_args("mcp", "--root", str(tmp_path), *server)
+    for tool, rest in (("run", {"command": ["true"]}), ("docker", {"args": ["images"]}),
+                       ("put", {"id": SID})):
+        result = lr.run_tool(tool, {**rest, **arguments}, options)
+        assert result["isError"] and ".ssh" in texts(result)[0]
+    assert calls(worker) == []
+    if server:
+        asked = lr.run_tool("run", {"command": ["true"], "include_secrets": True,
+                                    "dest": str(tmp_path / "out"), **arguments}, options)
+        assert asked["isError"] is False and list((tmp_path / "out").rglob("f"))
+
+
+def test_mcp_a_link_chain_beside_a_linked_root_is_refused(tmp_path):
+    """`..` leads on from the folder that the root resolves to, not from its name."""
+    put_on_disk(tmp_path, "deep/real/f", "deep/plain/f", "deep/open/f")
+    (tmp_path / "deep" / ".ssh").mkdir()
+    folder_link(tmp_path / "deep" / ".ssh" / "link2", tmp_path / "deep" / "plain")
+    folder_link(tmp_path / "deep" / "link1", tmp_path / "deep" / ".ssh" / "link2")
+    folder_link(tmp_path / "alias", tmp_path / "deep" / "real")
+    server = server_args("mcp", "--root", str(tmp_path / "alias"), "--root", str(tmp_path / "deep"))
+    for arguments in ({"project": "../link1"}, {"src": "../link1"},
+                      {"project": "../link1", "src": "../open"}):
+        with pytest.raises(lr.Failure, match="[.]ssh"):
+            lr.tool_argv("run", {"command": ["true"], **arguments}, server)
+    for arguments in ({}, {"project": "../open"}, {"src": "../open"}):
+        lr.tool_argv("run", {"command": ["true"], **arguments}, server)
+
+
+@pytest.mark.parametrize("arguments", [
+    {"src": "alias"}, {"project": "alias"}, {"project": "alias", "src": "../plain"},
+    {"project": ".ssh", "src": "../plain"}, {"project": ".env.d"}, {"src": ".env.d"},
+])
+def test_mcp_what_the_command_line_sends_is_sent(worker, shim, tmp_path, arguments):
+    """Also from a folder called `.env*`: that name is a secret only for a file."""
+    put_on_disk(tmp_path, "plain/f", ".env.d/f", ".ssh/key")
+    folder_link(tmp_path / "alias", tmp_path / "plain")
+    result = lr.run_tool("run", {"command": ["true"], "dest": str(tmp_path / "out"), **arguments},
+                         server_args("mcp", "--root", str(tmp_path)))
+    assert result["isError"] is False and files_in(tmp_path / "out") == ["f"]
 
 
 def test_mcp_a_root_named_ssh_sends_nothing(worker, shim, tmp_path):

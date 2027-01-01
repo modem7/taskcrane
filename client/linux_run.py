@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import contextlib
 import fnmatch
 import hashlib
 import io
@@ -975,6 +976,65 @@ def without_long_prefix(path: str) -> str:
     return path.removeprefix("\\\\?\\")
 
 
+def link_target(path: str) -> str | None:
+    """Where the symlink or junction at path leads; None if it is neither."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    if not (stat.S_ISLNK(found.st_mode)
+            or getattr(found, "st_reparse_tag", 0) == 0xA0000003):  # a junction
+        return None
+    # With its `\\?\`: without it Windows may open another path, or none.
+    return os.readlink(path)
+
+
+# More links than any system follows to open a file (Windows 63, Linux 40).
+MAX_LINKS = 255
+
+
+def passes_secret(path: str, real: str) -> bool:
+    """Is this file secret by its name as given, by real, which it resolves to, or
+    by one that a link or junction on the way to it gives it? Also true if the
+    links cannot be followed to their end."""
+    # Windows drops `..` before it follows a link, other systems after.
+    plain = os.path.normpath if os.name == "nt" else str
+    # Windows needs the current folder for the drive of `\foo`; elsewhere it may be gone.
+    start = path if os.name != "nt" and os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    start = plain(start)
+    if is_secret(PurePath(os.path.abspath(path)).parts) or is_secret(PurePath(real).parts):
+        return True
+    if real == start:  # no link on the way: the usual case, and the walk is slow
+        return False
+    here, todo, seen = "", list(PurePath(start).parts), set()
+    while todo:
+        part = todo.pop(0)
+        if part == "..":
+            here = os.path.dirname(here)
+            continue
+        step = os.path.join(here, part)
+        try:
+            target = link_target(step)
+        except OSError:  # a link that cannot be read
+            return True
+        if target is None:
+            here = step
+            continue
+        # here has no links left; realpath only undoes other spellings (`SSH~1`).
+        here = os.path.realpath(here)
+        name = os.path.join(here, target)
+        # A `..` in the rest undoes a folder that the caller named, not a link.
+        rest = PurePath(os.path.normpath(os.path.join("", *todo) or ".")).parts
+        if (is_secret((*PurePath(here).parts, part, *rest))
+                or is_secret((*PurePath(name).parts, *rest))):
+            return True
+        here, todo = "", [*PurePath(plain(name)).parts, *todo]
+        if tuple(todo) in seen or len(seen) == MAX_LINKS:  # a loop, or one that grows
+            return True
+        seen.add(tuple(todo))
+    return False
+
+
 def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
     """Files to send: tracked plus untracked-not-ignored in a git tree,
     otherwise everything under src (symlinks are skipped either way). A file
@@ -1004,10 +1064,9 @@ def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
         real = p.resolve()
         if not PurePath(without_long_prefix(str(real))).is_relative_to(top):
             outside.append(p)
-        # The path as given and the one it resolves to: a linked folder, or src
-        # itself, may be, hold or lead into `.ssh` under another name.
-        elif not include_secrets and (is_secret(Path(os.path.abspath(p)).parts)
-                                      or is_secret(real.parts)):
+        # A linked folder, or src itself, may be, hold or lead into or through
+        # `.ssh` under another name.
+        elif not include_secrets and passes_secret(str(p), str(real)):
             held.append(p)
         else:
             files.append(p)
@@ -1046,7 +1105,7 @@ def cache_key(src: Path) -> str:
                               f"{show_path(src)}: {worker_error(check.stderr)}")
     except OSError:  # no git
         url = b""
-    url = re.sub(rb"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", rb"\1", url)
+    url = re.sub(rb"^((?:[A-Za-z0-9+.-]+::)?[A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", rb"\1", url)
     return hashlib.sha256(url or os.fsencode(top)).hexdigest()[:32]
 
 
@@ -1075,25 +1134,44 @@ class HashingReader:
         return data
 
 
+def is_still_sendable(path: Path, handle, top: PurePath, include_secrets: bool) -> bool:
+    """Does the rule of project_files still hold for path, and is handle that file?
+    A link may have taken its place, or a folder's, since it was selected."""
+    real = os.path.realpath(path)
+    try:
+        same = os.path.samestat(os.fstat(handle.fileno()), os.stat(real))
+    except OSError:
+        return False
+    return (same and PurePath(without_long_prefix(real)).is_relative_to(top)
+            and (include_secrets or not passes_secret(str(path), real)))
+
+
 def pack(src: Path, include_secrets: bool = False,
          hashes: dict[str, bytes] | None = None) -> bytes:
     """A tar of the files to send; `hashes` receives the SHA-256 of each."""
     check_src(src)
     buf = io.BytesIO()
+    top = PurePath(without_long_prefix(os.path.realpath(src)))
+    changed = []
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for path in project_files(src, include_secrets):
-            info = tar.gettarinfo(str(path), arcname=path.relative_to(src).as_posix())
-            info.uid = info.gid = 0
-            if os.name == "nt":  # no exec bit on Windows: keep it for scripts
-                with path.open("rb") as head:
-                    info.mode = 0o755 if head.read(2) == b"#!" else 0o644
-            info.uname = info.gname = ""
-            with path.open("rb") as handle:
+            name = path.relative_to(src).as_posix()
+            with path.open("rb") as handle:  # first: what is checked is what is sent
+                if not is_still_sendable(path, handle, top, include_secrets):
+                    changed.append(name)
+                    continue
+                info = tar.gettarinfo(arcname=name, fileobj=handle)
+                info.uid = info.gid = 0
+                if os.name == "nt":  # no exec bit on Windows: keep it for scripts
+                    info.mode = 0o755 if handle.read(2) == b"#!" else 0o644
+                    handle.seek(0)
+                info.uname = info.gname = ""
                 reader = HashingReader(handle)
                 tar.addfile(info, reader)
             if hashes is not None:  # a hard link carries no bytes of its own
                 hashes[info.name] = (hashes[info.linkname] if info.islnk()
                                      else reader.hash.digest())
+    warn_skipped(changed, "not sent {} files that changed while being read")
     return buf.getvalue()
 
 
@@ -1377,6 +1455,10 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
                 count += 1
                 if not member.isdir():
                     report.fetched.append(written_name(parts))
+            # tarfile also stops, without an error, at a cut or a broken header.
+            stream.seek(tar.offset)
+            if stream.read(512) != bytes(512):
+                raise tarfile.ReadError("the archive ends early or is broken")
     except (MemoryError, OverflowError, IndexError, RecursionError) as exc:
         # tarfile lets these out of a header that lies about itself.
         raise tarfile.ReadError(f"broken archive ({type(exc).__name__})") from None
@@ -1489,6 +1571,14 @@ def selection_from(args: argparse.Namespace) -> Selection:
     return Selection(only, check_src(Path(args.src)))
 
 
+def say(text: str) -> None:
+    """A message on stderr, where the terminal may be gone: that changes nothing."""
+    try:
+        print(f"linux-run: {text}", file=sys.stderr, flush=True)
+    except OSError:
+        mcp_emit(sys.stderr, b"")  # or the line kept in the buffer fails again at exit
+
+
 def print_session(sid: str) -> None:
     """Say the id at once: a killed client skips `end`, and the caller can then run it."""
     print(f"linux-run: session {sid}", file=sys.stderr, flush=True)
@@ -1523,14 +1613,15 @@ def run_docker(backend, args: argparse.Namespace) -> int:
                     args.timeout, args.include_secrets, selection.baseline)
         code = docker_steps(backend, args, sid, argv, selection)
     finally:
+        ignore_signals()
         try:
             backend.end(sid)
         except Failure as exc:
             report.end_error = str(exc)
-            print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
+            say(f"{exc}; run `end {sid}` by hand")
         except BaseException as exc:  # a second Ctrl-C too
             report.end_error = end_failure(exc)
-            print(f"linux-run: {report.end_error}; run `end {sid}` by hand", file=sys.stderr)
+            say(f"{report.end_error}; run `end {sid}` by hand")
             raise
     if code:  # it is the command's, though `get` ran since
         report.stage = "docker"
@@ -1564,20 +1655,46 @@ def end_failure(exc: BaseException) -> str:
     return f"{why}: {exc}" if isinstance(exc, OSError) else why
 
 
-def run_job(backend, args: argparse.Namespace) -> int:
-    """run_steps, with Ctrl-C and (not on Windows) SIGTERM ending the session."""
-    old = None
-    if os.name != "nt":
-        old = signal.signal(signal.SIGTERM, signal.default_int_handler)
+# What ends a one-shot call as Ctrl-C does: a closed terminal, `kill`. Windows has neither.
+END_SIGNALS = () if os.name == "nt" else (signal.SIGHUP, signal.SIGTERM)
+
+
+@contextlib.contextmanager
+def signals_interrupt():
+    """END_SIGNALS interrupt as Ctrl-C does. One that was ignored (`nohup`) stays
+    ignored."""
+    def interrupt(signum, frame):
+        ignore_signals()  # once: shell and kernel may each send one
+        raise KeyboardInterrupt
+
+    old = {}
     try:
-        return run_steps(backend, args)
+        for number in END_SIGNALS:
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                old[number] = signal.getsignal(number)
+                signal.signal(number, interrupt)
+        yield
+    finally:
+        for number, handler in old.items():
+            signal.signal(number, handler)
+
+
+def ignore_signals() -> None:
+    """Called before `end`, which none of END_SIGNALS may stop; the ssh it starts
+    inherits this. signals_interrupt puts the old handlers back."""
+    for number in END_SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+
+
+def run_job(backend, args: argparse.Namespace) -> int:
+    """run_steps, with Ctrl-C and END_SIGNALS ending the session."""
+    try:
+        with signals_interrupt():
+            return run_steps(backend, args)
     except KeyboardInterrupt:
-        print("linux-run: interrupted", file=sys.stderr)
+        say("interrupted")
         args.report.error = "interrupted"
         return 130
-    finally:
-        if old is not None:
-            signal.signal(signal.SIGTERM, old)
 
 
 def run_steps(backend, args: argparse.Namespace) -> int:
@@ -1618,11 +1735,12 @@ def run_steps(backend, args: argparse.Namespace) -> int:
             report.stage = "exec"
         return code
     finally:
+        ignore_signals()
         try:
             backend.end(sid)
         except BaseException as exc:  # a second Ctrl-C too: the exit code stands
             why = report.end_error = end_failure(exc)
-            print(f"linux-run: {why}; run `end {sid}` by hand", file=sys.stderr)
+            say(f"{why}; run `end {sid}` by hand")
 
 
 # `mcp`: the verbs as tools of a Model Context Protocol server, over stdio. A tool
@@ -1800,6 +1918,20 @@ def in_git_folder(folder: str) -> bool:
         return any(os.path.lexists(h) and not os.path.isdir(h) for h in heads)
 
 
+def reached_through_ssh(named: str, src: str, cwd: str) -> bool:
+    """Would the command line hold back every file of src, given in the project
+    folder named, which resolves to cwd?"""
+    given = [os.path.join(named, src), os.path.join(cwd, src)]
+    # Windows drops a `..` together with the link before it, but the child starts in
+    # cwd: a link on the way there counts too.
+    if (".." in PurePath(src).parts and not os.path.isabs(src)
+            and os.path.normcase(cwd) != os.path.normcase(os.path.abspath(named))):
+        given.append(named)
+    # Any file will do. `.env*` is a secret as the name of a file, not of a folder.
+    files = [os.path.join(folder, "any-file-of-it") for folder in given]
+    return any(passes_secret(file, os.path.realpath(file)) for file in files)
+
+
 def tool_argv(name: str, arguments: dict,
               server: argparse.Namespace) -> tuple[list[str], bytes | None, str]:
     """The child's arguments after the script path, its stdin and its folder, for
@@ -1843,12 +1975,15 @@ def tool_argv(name: str, arguments: dict,
             argv.append(f"--{key}={value}")
     sends = name in ("run", "put") or (name == "docker" and "id" not in arguments)
     if sends and not arguments.get("include_secrets"):
-        # The child gets the real path, so it cannot see that a link was called `.ssh`.
-        src = os.path.abspath(os.path.join(named, arguments.get("src", "")))
+        # The child gets the real path, so it cannot see what the links were called.
+        folder = arguments.get("src", "")
+        src = os.path.abspath(os.path.join(named, folder))
         # Also as another system may match the name: `.ssh.`, or the short `SSH~1`.
-        if any(part_key(p) in (".ssh", "ssh~1") for p in Path(src).parts):
-            raise Failure(f"{src!r} is in a .ssh folder: nothing in it is sent without "
-                          "include_secrets")
+        if (any(part_key(p) in (".ssh", "ssh~1") for p in Path(src).parts)
+                or any(reached_through_ssh(project, folder, cwd) for project in (
+                    named, os.path.join(server.roots[0], arguments.get("project") or "")))):
+            raise Failure(f"{src!r} is in a .ssh folder or reached through one: nothing in "
+                          "it is sent without include_secrets")
     if "dest" in arguments:
         # A hook that a job puts there would run on this machine.
         paths = (os.path.abspath(os.path.join(named, arguments["dest"])),
@@ -2089,7 +2224,7 @@ class McpServer:
         comes; then interrupt the calls that run and wait for them. Nothing else may
         reach stdout."""
         old = {}
-        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"):
             if number := getattr(signal, name, None):
                 old[number] = signal.getsignal(number)
                 # A child would inherit an ignored signal and could not be interrupted.
@@ -2446,14 +2581,19 @@ def run_reported(args: argparse.Namespace) -> int:
     try:
         code = dispatch(args)
     except KeyboardInterrupt:
-        print("linux-run: interrupted", file=sys.stderr)
+        say("interrupted")
         args.report.error = "interrupted"
         code = 130
     except BaseException as exc:
         args.report.error = report_error(exc)
         raise
     finally:
-        print(args.report.line(code, time.monotonic() - began), flush=True)
+        try:
+            print(args.report.line(code, time.monotonic() - began), flush=True)
+        except OSError:
+            if code != 130:
+                raise
+            mcp_emit(sys.stdout, b"")  # the terminal is gone: the exit code stands
     return code
 
 
@@ -2489,7 +2629,9 @@ def dispatch(args: argparse.Namespace) -> int:
             print(f"linux-run: warning: {warning}", file=sys.stderr)
         backend = make_backend(args.backend, args.host, args.host_file, args.worker_name)
         if args.verb == "docker":
-            return run_docker(backend, args)
+            # With --id the session is the caller's: nothing to end.
+            with signals_interrupt() if args.id is None else contextlib.nullcontext():
+                return run_docker(backend, args)
         if args.verb == "run":
             return run_job(backend, args)
         if args.verb == "begin":
