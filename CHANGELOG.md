@@ -8,8 +8,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `get`, and `--dest` on `run` and `docker`, fail on an archive from the worker that ends early or is broken, instead of unpacking part of it as a success.
 - When the terminal closes (SIGHUP), `run` and a one-shot `docker` end their session, and the MCP server interrupts its calls. Under `nohup` they carry on as before.
+- A one-shot `docker` that gets SIGTERM ends its session, as `run` does. For both, SIGTERM no longer interrupts that `end`, and a SIGTERM that the caller had set to be ignored stays ignored.
 - The dependency cache key leaves out a user and password in an `origin` URL of the form `helper::https://...` too. Projects with such a URL get one new, empty cache.
-- `put`, `run` and `docker` hold back a file that is reached through a chain of links passing through a `.ssh` folder, even if the chain ends elsewhere. `--include-secrets` sends it.
+- `put`, `run` and `docker` hold back a file that is reached through a chain of links passing through a `.ssh` folder, even if the chain ends elsewhere. `--include-secrets` sends it. The MCP server refuses a `project` or `src` that is such a chain, unless the call may and does ask with `include_secrets`.
 - `put`, `run` and `docker` check each file again once it is open, and leave out and name one that was swapped for a link to outside the project, or to a secret, after it was chosen.
 
 ## [0.11.0] - 2027-01-01

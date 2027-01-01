@@ -385,7 +385,7 @@ Each `--root` folder must exist. On Windows, write the folders with forward slas
 The tools are `run`, `begin`, `put`, `exec`, `get`, `end`, `docker`, `cache_clear` and `doctor`.
 
 - **Folders.** A call may name only folders inside a `--root` (repeatable), as its `project`, `src` or `dest`. The first one is the default `project`, the folder the command runs in. Without `--root` it is the folder the server started in, which is refused if it is a drive, a home folder or a folder above one. So `dest` can be a second root outside your project, as `linux-out` is here. It cannot be in a `.git` folder or another git folder.
-- **Secrets.** `.env*` files and `.ssh` folders are sent only if the server was started with `--allow-secrets` and the call asks with `include_secrets`.
+- **Secrets.** `.env*` files and `.ssh` folders are sent only if the server was started with `--allow-secrets` and the call asks with `include_secrets`. Without that, a `project` or `src` in a `.ssh` folder, or reached by links through one, is refused.
 - **Defaults.** `--host`, `--worker`, `--arch`, `--image`, `--timeout` and `--backend` before `mcp` apply to every call. A call's own `host`, `worker`, `arch`, `image` or `timeout` wins, and so does a session id that names its worker.
 - **Results.** The last 30,000 characters of the output, and from `run`, `get` and `docker` also the [`--json` object](client/SKILL.md), with long lists of names cut and counted in `fetched_left_out` and `skipped_left_out`. A result is an error when the exit code is not 0.
 - **Job output is data.** It can hold text written to mislead your agent.
