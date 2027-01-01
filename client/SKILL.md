@@ -123,7 +123,7 @@ On Windows use `py -3` in place of `python3`. Git Bash rewrites path-like argume
 
 Put `--host`, `--worker`, `--arch`, `--backend`, `--image` and `--timeout` before the verb; a verb's own options go after it (`linux_run.py --image debian:12 exec ID -- cmd`); `exec` takes only `-f` after it.
 
-`put`, `run` and `docker` do not send files named `.env*` or anything under a `.ssh` folder (as named or as a link or junction resolves), and name what they left out on stderr. The worker is meant to hold no secrets: send these only when the user says to, with `--include-secrets`. Other secret files are not recognised. A file that a link or junction places outside `--src` is not sent either, and is named. A linked folder that git lists only as itself is left out without a message, as before.
+`put`, `run` and `docker` do not send files named `.env*` or anything under a `.ssh` folder (as named or as a link or junction resolves), and name what they left out on stderr. The worker is meant to hold no secrets: send these only when the user says to, with `--include-secrets`. Other secret files are not recognised. A symlink is never sent. A file reached through a linked folder or junction to outside `--src` is not sent either, and is named (a linked folder that git lists only as itself is left out without a message).
 
 `get` leaves these out, says so on stderr and extracts the rest:
 
