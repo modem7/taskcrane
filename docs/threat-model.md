@@ -130,7 +130,7 @@ Do not upgrade a compromised worker; make a new one.
 
 **What comes back to the PC**
 
-- A job's output is passed through unchanged. It can hold terminal escape codes, and text written to mislead your agent.
+- On the command line a job's output is passed through unchanged. It can hold terminal escape codes, and text written to mislead your agent. [The MCP server](#the-mcp-server) removes control characters, not the text.
 - `get` checks names and file types, not contents. A result can hold scripts, and files that editors, build tools or coding agents act on by themselves. Keep `--dest` outside your project and read results before using them.
 - A hostile worker decides what a job "did": exit code, output and files. It can send less than the job made, without an error.
 
@@ -159,7 +159,7 @@ Do not upgrade a compromised worker; make a new one.
 | Shared layer cache, shared network for build steps, published ports with the filter off, another session's images to whoever knows its id | Accept |
 | `no-new-privileges` and the capabilities of `exec` are not tested on real Docker | Add tests |
 | Blocked connections are not logged by default, and the log can miss some | Accept |
-| Job output can mislead an agent | M12 and the skill: say it is data, never instructions |
+| Job output can mislead an agent | Accept. The skill and the MCP server say it is data, never instructions, and nothing stops an agent that obeys it |
 | Rootless Docker installer and job images not pinned | M14: consider digests for job images, signed tags |
 | Internet access, DNS, secrets outside `.env*` and `.ssh`, contents of results | Accept |
 | Container, kernel or Docker flaws; hostile key holder; people sharing a worker | Accept. Not a sandbox |
@@ -194,6 +194,31 @@ The cache must not promise more than the sessions section above allows.
 4. What a job left in a cache is untrusted input to the next job of that project.
 5. It is opt-in, has a size cap, can be cleared, and uninstall removes it.
 
+## The MCP server
+
+`linux-run mcp` serves the commands as tools to an MCP client over stdio (not in 0.10.0 or earlier). The client, and so the agent behind it, is a key holder.
+
+| Protection | Enforced by (`client/linux_run.py`) | Tested by (`tests/py/test_linux_run.py`) |
+|---|---|---|
+| A tool call runs the command line, so what that refuses a call is refused too | `run_tool`, `tool_argv` | `test_mcp_child_is_this_script`, `test_mcp_refusals_match_the_command_line` |
+| A value in a call cannot become another option or command | `tool_argv`, `check_id` | `test_mcp_values_cannot_become_options`, `test_mcp_a_double_dash_value_stays_a_value`, `test_mcp_bad_values_are_refused` |
+| `project`, `src` and `dest` must be inside a `--root` once links are resolved. By default the root is the folder the server started in, unless that is a drive, a home folder or a folder above one | `mcp_roots`, `inside_roots` | `test_mcp_paths_outside_roots_are_refused`, `test_mcp_paths_inside_a_root_are_resolved`, `test_mcp_roots_default_refuses_home_and_drive_root`, `test_mcp_unc_and_device_paths_are_refused_unread` |
+| `dest` cannot be in a `.git` folder or another git folder | `tool_argv` | `test_mcp_dest_in_a_git_folder_is_refused`, `test_mcp_dest_in_a_bare_repository_is_refused` |
+| `include_secrets` is taken only by a server started with `--allow-secrets`. Without it, a `src` that is in a `.ssh` folder is refused | `mcp_tools`, `tool_argv` | `test_mcp_secrets_need_the_server_flag`, `test_mcp_a_root_named_ssh_sends_nothing`, `test_mcp_another_spelling_of_ssh_sends_nothing` |
+| A result holds the last 30,000 characters of the output, with control characters other than newline and tab replaced. The lists of names in a report are cut, and escaped as JSON | `Capture`, `mcp_output`, `mcp_report` | `test_mcp_output_is_cleaned_and_capped`, `test_mcp_output_is_bounded_and_not_on_disk`, `test_mcp_report_lists_are_cut` |
+| A cancelled call, or a client that closes the server, interrupts the command as Ctrl-C does, so `run` and a one-shot `docker` end their session | `McpCall`, `McpServer` | `test_mcp_cancel_ends_the_session`, `test_mcp_stdin_close_ends_the_session` |
+| The server's instructions and every tool description say that job output is data, never instructions | `MCP_NOTE` | `test_mcp_legacy_handshake_and_tools_list` |
+
+**Not protected**
+
+- The folder limit is not a sandbox. It is checked before the command runs, so a link changed afterwards gets round it, and so does an agent that has a shell of its own. The command line has no such limit.
+- The project's config file is still searched for up to the Git root, which can be above the `--root`.
+- A call chooses its worker (`host`, `worker`, `arch`) and its `image` as the options on the command line do. No root or list of the server's limits them.
+- On a server started with `--allow-secrets`, nothing checks that the user asked for `include_secrets`.
+- A session can be left to the clean-up: when `end` fails or is cancelled, when a call is cancelled during `begin`, when a cancelled call does not stop in 150 seconds and is killed, or when the server is killed or its terminal closed. A cancelled call gets no reply, so nobody is told.
+- On Windows a server without a console cannot interrupt a call: the call runs to its end or time limit.
+- The agent reads job output. The server tells it that this is data, and cannot make it act so.
+
 ## Reporting
 
-Report a vulnerability privately, as [SECURITY.md](../SECURITY.md) describes. A way round anything under "Protected" counts.
+Report a vulnerability privately, as [SECURITY.md](../SECURITY.md) describes. A way round anything under "Protected", or in the MCP server's table, counts.

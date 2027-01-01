@@ -10,9 +10,11 @@ The architecture check needs a worker upgraded with `install.sh --upgrade`.
 
 - Several workers: name them in `[worker:NAME]` sections of your config file and pick one with `--worker NAME` or `--arch amd64|arm64` (or `LINUX_RUN_WORKER`, `LINUX_RUN_ARCH`). A session on a named worker has an id ending in `@NAME`, so later calls go to it. A setup with one `host` works as before.
 - The worker's `status` reports its architecture, and `doctor` fails when it is not the one your config declares.
+- An MCP server: `linux-run mcp` serves the commands as tools over stdio, for agents that speak the Model Context Protocol. A call may use only folders inside `--root`, and may send `.env*` files and `.ssh` folders only on a server started with `--allow-secrets`.
 
 ### Changed
 
+- On Windows, Ctrl-Break now stops the client as Ctrl-C does, so `run` and a one-shot `docker` end their session.
 - `put`, `run` and `docker` send only files that are inside the project folder: one reached through a linked folder or junction to elsewhere is left out and named.
 
 ## [0.10.0] - 2026-12-31
