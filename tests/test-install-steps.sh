@@ -308,12 +308,14 @@ installed() {
 }
 # The stubs note each call. P is the passwd line, G the group line, TAKEN the
 # passwd line for a uid. PS_n is a process that the n-th ps shows for the first time.
-# $tmp/atq holds the queue of at, $tmp/proc the cgroups of processes.
+# HIDDEN is a uid with an account that the list of all accounts leaves out, as LDAP's.
+# $tmp/atq holds the queue of at, $tmp/proc the cgroups of processes. Only root can give
+# a file away, so for find a file's uid is what its name ends with.
 stubs='log() { echo "$*" >>"$tmp/calls"; }
 id() { echo 0; }
 PROC=$tmp/proc
 getent() { case "$1" in
-    passwd) case "${2:-}" in "") printf "%s\n" root:x:0:0::/root:/bin/sh ${OTHER:+"$OTHER"} ;; [0-9]*) [ -n "${TAKEN:-}" ] && echo "$TAKEN" ;; *) [ -n "$P" ] && echo "$P" ;; esac ;;
+    passwd) case "${2:-}" in "") printf "%s\n" root:x:0:0::/root:/bin/sh ${OTHER:+"$OTHER"} ;; "${HIDDEN:-}") echo "$HIDDEN" ;; [0-9]*) [ -n "${TAKEN:-}" ] && echo "$TAKEN" ;; *) [ -n "$P" ] && echo "$P" ;; esac ;;
     group) [ -n "$G" ] && echo "$G" ;;
 esac; }
 timeout() { shift; "$@"; }
@@ -322,6 +324,14 @@ nft() { log nft; cat >>"$tmp/calls"; }
 atq() { cat "$tmp/atq"; }
 atrm() { log atrm "$@"; sed -i -E "/^($(IFS="|"; echo "$*"))\t/d" "$tmp/atq"; }
 rm() { log rm "$@"; [[ -z ${RM_FAILS:-} || $* != *"-- $WORKER_HOME" ]] || return 1; command rm "$@"; }
+find() {
+    local args=()
+    log find "$@"
+    while [ $# -gt 0 ]; do
+        if [ "$1" = -uid ]; then args+=(-name "*.$2"); shift 2; else args+=("$1"); shift; fi
+    done
+    command find "${args[@]}"
+}
 sleep() { :; }
 ps() {
     local new
@@ -622,6 +632,35 @@ for broken in 'atq() { return 1; }' 'atrm() { return 1; }'; do
     gone "uninstall, $broken"
 done
 
+# Without the account, atq does not name the user, but the job's file has the uid.
+spool=$R/var/spool/cron/atjobs
+spooled() {
+    installed
+    mkdir -p "$spool/folder.1001"
+    touch "$spool/a1.1001" "$spool/a2.1002" "$spool/a3.11001" "$spool/.SEQ" "$spool/folder.1001/a4.1001"
+}
+for P in '' "$ours"; do
+    spooled
+    echo "70 1001 1001 1001 1001" >>"$tmp/ps"
+    # With and without the program: the files can outlive its package.
+    box "unset -f atq atrm; command() { [[ \$* != '-v atq' ]] && builtin command \"\$@\"; }; $uninstall"
+    wants "uninstall, a job file of the old uid (account: ${P:-gone})" 0 "uninstalled"
+    [ ! -e "$spool/a1.1001" ] || fail "a job file of the old uid (account: ${P:-gone}) was left"
+    for file in a2.1002 a3.11001 .SEQ folder.1001/a4.1001; do
+        [ -e "$spool/$file" ] || fail "a job file of the old uid (account: ${P:-gone}): removed $file"
+    done
+    in_order "a job file of the old uid" "find $spool" "kill -KILL 70"
+done
+spooled
+P=''
+box "find() { return 1; }; $uninstall"
+wants "uninstall, the job files cannot be removed" 0 "warning: could not remove worker's at jobs from $spool"
+spooled
+box "TAKEN=bob:x:1001:1001::/home/bob:/bin/sh; $uninstall"
+wants "uninstall, job files of a uid that is taken" 0 "uninstalled"
+[ -e "$spool/a1.1001" ] || fail "uninstall, job files of a uid that is taken: removed one"
+P=$ours
+
 # A run that broke off is finished by the next one.
 installed
 box "USERDEL_FAILS=1; $uninstall"
@@ -724,6 +763,12 @@ range_kills() {
     box "$uninstall"
     wants "$name" 0 "uninstalled"
     grep -qxF "kill -KILL $want" "$tmp/calls" || fail "$name: $(grep '^kill' "$tmp/calls")"
+    [ "$(grep -c '^kill' "$tmp/calls")" -eq 1 ] || fail "$name: $(grep '^kill' "$tmp/calls")"
+    # Once, and only for a good range that is somebody else's now.
+    warnings=0
+    [[ $want != 70 || $range != "165536 65536" ]] || warnings=1
+    [ "$(grep -c 'warning: .*ids 165536 to 231071.*left.*alone' <<<"$out")" -eq "$warnings" ] ||
+        fail "$name: want $warnings warning(s) of the range: $out"
 }
 P='' G=''
 others=(alice:100000:65536 bob:231072:65536)
@@ -736,6 +781,20 @@ OTHER="carol:x:170000:170000::/home/carol:/bin/sh"
 export OTHER
 range_kills "the remembered range holds another account" 70 "165536 65536" "${others[@]}"
 unset OTHER
+# One that only a question for its uid finds.
+export HIDDEN=165536
+range_kills "the remembered range holds a hidden account" 70 "165536 65536" "${others[@]}"
+HIDDEN=170000
+range_kills "a hidden account that runs nothing" "70 72 73" "165536 65536" "${others[@]}"
+# Any of a process's uids counts. When that process has ended, the range is still not ours.
+installed
+printf '%s\n' "${others[@]}" >"$R/etc/subuid"
+echo "165536 65536" >"$R/var/lib/taskcrane/id-range"
+printf '%s\n' "70 1001 1001 1001 1001" "73 231071 231071 231071 231071" "90 0 170000 0 0" >>"$tmp/ps"
+box "kill() { log kill \"\$@\"; sed -i -E '/^(70|90) /d' \"\$tmp/ps\"; }; $uninstall"
+wants "a hidden account's process ends" 0 "uninstalled"
+[ "$(grep '^kill' "$tmp/calls")" = "kill -KILL 70" ] || fail "a hidden account's process ends: $(grep '^kill' "$tmp/calls")"
+unset HIDDEN
 for range in x "" 165536 "165536 0" "0 65536" "-1 300000" "165536 -1" "165536 65536 1" "165536 65536x" \
     "165536.5 65536" "0165536 65536" "165536:65536" "1 99999999999" $'165536 65536\n1 10'; do
     range_kills "a malformed range \"$range\"" 70 "$range" "${others[@]}"
