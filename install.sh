@@ -312,8 +312,9 @@ install_files() {
 # count too, so leave some for them. When it runs out, any build can fail. Default: none
 #build_memory=8g
 # CPUs of all builds and the Docker daemons together, at least 0.01. Default: none
-# The cap holds between builds too and slows dockerd, so a low value slows every
-# job. A reboot clears it, until the next build sets it again.
+# The cap stays on between builds and slows dockerd, so a low value slows every
+# job. A reboot clears it, and so can a daemon-reload if you have an app.slice
+# limit of your own, until the next build sets it again.
 #build_cpus=4
 EOT
     # Images the worker keeps pulled, also read by the shell and the reaper. A
