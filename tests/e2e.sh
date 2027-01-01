@@ -1150,7 +1150,7 @@ cat "$tmp/err" >&2
 [ "$next" -eq 0 ] || die "docker ps right after a build that ran out of memory failed ($next)"
 client end "$b"
 [ "$rc" -ne 0 ] || die "a build over build_memory passed"
-grep -F 'the build ran out of memory (limit 512m, shared by all builds)' "$tmp/err" >/dev/null ||
+grep -F 'a build ran out of memory (the limit of 512m is shared by all builds, so it may not be this one)' "$tmp/err" >/dev/null ||
     die "a build over build_memory: no out-of-memory message"
 cap_build 'echo after'
 [ "$rc" -eq 0 ] || die "a small build after one that ran out of memory failed ($rc)"

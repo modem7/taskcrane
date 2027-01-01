@@ -21,6 +21,7 @@ stubbed=(-e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/images#"
     -e "s#^LIMITS_FILE=.*#LIMITS_FILE=$tmp/etc/limits#"
     -e "s#^BUILD_CAP_FILE=.*#BUILD_CAP_FILE=$tmp/build-cap#"
     -e "s#^BUILD_CGROUP=.*#BUILD_CGROUP=$tmp/cgroup#"
+    -e "s#^BUILD_DROPINS=.*#BUILD_DROPINS=$tmp/control#"
     -e "s#^KB_PER_GB=.*#KB_PER_GB=100#"
     -e "s#^CACHE_SECONDS=.*#CACHE_SECONDS=3#"
     -e "s#^PROBE_ADDR=.*#PROBE_ADDR=$tmp/probe#"
@@ -46,7 +47,7 @@ ln -s b/c/d "$tmp/work/$id/a"
 # With HOLD=x a run or build (or the command in HOLD_ON) says started.x and goes
 # on once release.x is there. The command in HANG never answers. A network is a file
 # in net, with its session label in it.
-mkdir "$tmp/img" "$tmp/ctr" "$tmp/net" "$tmp/cgroup"
+mkdir "$tmp/img" "$tmp/ctr" "$tmp/net" "$tmp/cgroup" "$tmp/control" "$tmp/owner"
 : >"$tmp/running"
 : >"$tmp/labelled"
 : >"$tmp/all"
@@ -199,27 +200,53 @@ case "$1" in
         [ "$BUILDX_GIT_INFO$BUILDX_GIT_LABELS${DOCKER_BUILDKIT:-}" = falsefalse1 ] && echo RAN ;;
 esac
 STUB
-# Logs its arguments and what it needs to reach the user manager. Then the kernel has the
-# limits, after APPLY_LATE seconds, but none in a file that IGNORED names.
+# Logs its arguments and what it needs to reach the user manager.
+# A user manager with the one unit app.slice. A limit comes from the folder "control", where
+# set-property writes it, or else from the owner's in "owner", or there is none. The kernel's
+# files are in "cgroup", after APPLY_LATE seconds; the one named in IGNORED keeps what it has.
 cat >"$tmp/sys/systemctl" <<'STUB'
 #!/bin/bash
 echo "systemctl $*" >>"$HOME/calls"
 echo "$XDG_RUNTIME_DIR $DBUS_SESSION_BUS_ADDRESS" >"$HOME/manager"
-[ -z "${SYSTEMCTL_HANGS:-}" ] || exec sleep 60
+[[ -z ${SYSTEMCTL_HANGS:-} || " $* " != *" ${SYSTEMCTL_HANGS_ON:-} "* ]] || exec sleep 60
 [ -z "${SYSTEMCTL_FAILS:-}" ] || exit "$SYSTEMCTL_FAILS"
-apply() {
-    sleep "${APPLY_LATE:-0}"
-    for a in "$@"; do
-        case "$a" in
-            MemoryMax=*) file=memory.max value=${a#*=} ;;
-            CPUQuota=*) file=cpu.max value="${a#*=} 100000" ;;
-            *) continue ;;
-        esac
-        [[ $value != infinity && $value != ' '* ]] || value=max
-        [ "$file" = "${IGNORED:-}" ] || echo "$value" >"$HOME/cgroup/$file"
-    done
+limit() { # NAME
+    local value
+    value=$(cat "$HOME/control/50-$1.conf" 2>/dev/null || cat "$HOME/owner/50-$1.conf" 2>/dev/null)
+    value=${value##*=}
+    echo "${value:-infinity}"
 }
-if [ -n "${APPLY_LATE:-}" ]; then apply "$@" >/dev/null 2>&1 & else apply "$@"; fi
+kernel() { # FILE VALUE
+    [[ $1 == "${IGNORED:-}" || ($1 == memory.swap.max && -n ${NO_SWAP_FILE:-}) ]] || echo "$2" >"$HOME/cgroup/$1"
+}
+apply() {
+    local value
+    sleep "${APPLY_LATE:-0}"
+    value=$(limit MemoryMax)
+    [ "$value" = infinity ] || value=$((value / 4096 * 4096))
+    kernel memory.max "${value/infinity/max}"
+    value=$(limit MemorySwapMax)
+    kernel memory.swap.max "${value/infinity/max}"
+    value=$(limit CPUQuota)
+    value=${value%\%}
+    [ "$value" = infinity ] || value=$((value * ${PERIOD:-100000} / 100))
+    kernel cpu.max "${value/infinity/max} ${PERIOD:-100000}"
+}
+case "$2" in
+    set-property)
+        for a in "${@:5}"; do printf '[Slice]\n%s\n' "$a" >"$HOME/control/50-${a%%=*}.conf"; done ;;
+    daemon-reload) ;;
+    show)
+        if [ "$5" = CPUQuotaPerSecUSec ]; then
+            value=$(limit CPUQuota)
+            [ "$value" = infinity ] || value=${SHOWN:-$((${value%\%} * 10))ms}
+            echo "$value"
+        else
+            limit "$5"
+        fi
+        exit ;;
+esac
+if [ -n "${APPLY_LATE:-}" ]; then apply >/dev/null 2>&1 & else apply; fi
 STUB
 printf '#!/bin/sh\necho 8\n' >"$tmp/sys/nproc"
 # Stands in for the shell that sends the probe. The send fails with the text in
@@ -228,7 +255,7 @@ printf '#!/bin/sh\necho 8\n' >"$tmp/sys/nproc"
 printf '#!/bin/sh\n[ -s "$3" ] || exit 0\ncat "$3" >&2\nexit 1\n' >"$tmp/probe-shell"
 # Planted in the worker's own folder: never used in place of the system's.
 planted=(id cat head tail od tr sort grep awk cut rm mv mkdir chmod touch find flock xargs
-    tar df wc realpath timeout sleep date sha256sum systemctl nproc kill)
+    tar df wc realpath timeout sleep date sha256sum systemctl nproc kill getconf)
 for name in "${planted[@]}"; do
     # shellcheck disable=SC2016
     printf '#!/bin/sh\necho "%s $*" >>"$HOME/planted"\nexit 1\n' "$name" >"$tmp/bin/$name"
@@ -1166,8 +1193,18 @@ limits cpus=64
 gives 4g 8 512
 limits cpus=8.5
 gives 4g 8 512
-limits pids=9999999
-gives 4g 4 9999999
+limits pids=4194304
+gives 4g 4 4194304
+# Docker doubles it for the swap, in 63 bits.
+limits memory=4095p
+gives 4095p 4 512
+# Docker refuses more than 9 decimals.
+limits cpus=1.12345678999
+gives 4g 1.123456789 512
+limits cpus=.50000000001
+gives 4g .500000000 512
+limits cpus=1.123456789
+gives 4g 1.123456789 512
 # As an editor on Windows leaves it, with spaces at the end, without the last newline.
 printf 'memory=1g\r\n\r\n# x\r\ncpus=2 \t\r\npids=99' >"$limits_file"
 gives 1g 2 99
@@ -1179,9 +1216,9 @@ bad_limits "bad line in $limits_file: memory=9x"
 for line in memory memory= =1g =  'memory =1g' 'memory= 1g' ' memory=1g' ' # x' Memory=1g swap=1g \
     build_memory= build_memory=0 build_memory=511m build_memory=536870911 build_memory=8192p build_memory=x \
     build_memory=infinity build_cpus= build_cpus=0 build_cpus=0.009 build_cpus=-1 build_cpus=x build_cpus=50% \
-    memory=5m memory=5.9m memory=6291455 memory=0 memory=-1 memory=1e9 memory=x memory=8192p 'memory=1g # x' \
+    memory=5m memory=5.9m memory=6291455 memory=0 memory=-1 memory=1e9 memory=x memory=4096p memory=8191p 'memory=1g # x' \
     cpus=0 cpus=0.0 cpus=0.000009 cpus=0.009 cpus=. cpus=-1 cpus=1e1 cpus=x cpus=1,5 'cpus=1 --privileged' \
-    pids=0 pids=-1 pids=1.5 pids=012 pids=10000000 \
+    pids=0 pids=-1 pids=1.5 pids=012 pids=4194305 pids=9999999 pids=10000000 \
     max_seconds=0 max_seconds=-1 max_seconds=1.5 max_seconds=060 max_seconds=1000000 max_seconds=5m '*' "\$(touch x)"; do
     bad_line "$line"
 done
@@ -1272,6 +1309,8 @@ for max in '' 7200 999999; do
     allows "$max" 600 "exec $id img"
     allows "$max" 7200 "exec $id img 9999"
     allows "$max" 7200 "put $id img"
+    allows "$max" 600 "put $id img 600"
+    allows "$max" 7200 "put $id img 9999"
     allows "$max" 7200 "docker $id 7200" run img
 done
 allows 300 300 "exec $id img"
@@ -1279,6 +1318,9 @@ allows 300 60 "exec $id img 60"
 allows 1000 600 "exec $id img"
 allows 1000 1000 "exec $id img 7200"
 allows 300 300 "put $id img"
+allows 300 300 "put $id img 7200"
+allows 300 60 "put $id img 60"
+allows 300 300 "put $id img x"
 allows 300 300 "docker $id" run img
 rm "$tmp/sys/timeout" "$limits_file"
 printf '#!/bin/sh\necho 2\n' >"$tmp/sys/nproc"
@@ -1391,13 +1433,31 @@ called "rm -f -v $cid"
 # --- The cap for builds --------------------------------------------------------
 
 set_property="systemctl --user set-property --runtime app.slice"
-cap() { # ARGS...: a build sets exactly this and then runs; without ARGS nothing is set
+reload="systemctl --user daemon-reload"
+built() { # a build runs, after all that was asked of systemd
     : >"$tmp/calls"
     runs "docker $id 30" build .
-    [ "$(grep '^systemctl ' "$tmp/calls")" = "${*:+$set_property $*}" ] ||
-        fail "build with \"$(cat "$limits_file" 2>/dev/null)\": wanted \"$*\": $(cat "$tmp/calls")"
     [ "$(grep -E '^(systemctl|build) ' "$tmp/calls" | tail -n 1 | cut -d' ' -f1)" = build ] ||
         fail "set the cap after the build: $(cat "$tmp/calls")"
+}
+changes() { grep '^systemctl ' "$tmp/calls" | grep -v '^systemctl --user show ' || true; }
+cap() { # ARGS...: a build sets exactly this and then runs; without ARGS nothing is set
+    built
+    [ "$(changes)" = "${*:+$set_property $*}" ] ||
+        fail "build with \"$(cat "$limits_file" 2>/dev/null)\": wanted \"$*\": $(cat "$tmp/calls")"
+}
+# What an earlier build set is taken away: its files, not the owner's limit.
+uncap() { # NAMES [ARGS...]: a build removes the files of NAMES, and then sets ARGS
+    local name
+    built
+    [ "$(changes)" = "$reload${2:+$'\n'$set_property ${*:2}}" ] ||
+        fail "build with \"$(cat "$limits_file" 2>/dev/null)\": wanted \"$*\": $(cat "$tmp/calls")"
+    for name in $1; do
+        [ ! -e "$tmp/control/50-$name.conf" ] || fail "left the limit $name"
+    done
+}
+kernel_has() { # FILE WANT
+    [ "$(cat "$tmp/cgroup/$1")" = "$2" ] || fail "$1 is \"$(cat "$tmp/cgroup/$1")\", want \"$2\""
 }
 # Nothing is asked of systemd while neither key was ever set.
 cap
@@ -1416,18 +1476,69 @@ done
 limits build_memory=1g build_cpus=1.5
 cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=150%
 limits build_cpus=0.29
-cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=29%
+uncap "MemoryMax MemorySwapMax" CPUQuota=29%
+kernel_has memory.max max
 cap CPUQuota=29%
 limits build_memory=1g
-cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=
+uncap CPUQuota MemoryMax=1073741824 MemorySwapMax=0
+kernel_has cpu.max 'max 100000'
 rm "$limits_file"
-cap MemoryMax=infinity MemorySwapMax=infinity
+uncap "MemoryMax MemorySwapMax"
 cap
+# The owner's own limits for app.slice count again, and nothing of theirs is removed. They
+# may be the same as the one that goes.
+for own in 3221225472 1073741824; do
+    limits build_memory=1g build_cpus=1.5
+    cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=150%
+    printf '[Slice]\nMemoryMax=%s\n' "$own" >"$tmp/owner/50-MemoryMax.conf"
+    printf '[Slice]\nCPUQuota=%s\n' 150% >"$tmp/owner/50-CPUQuota.conf"
+    echo mine >"$tmp/control/50-CPUWeight.conf"
+    echo mine >"$tmp/control/owner.conf"
+    rm "$limits_file"
+    SHOWN='1.500000s' uncap "MemoryMax MemorySwapMax CPUQuota"
+    kernel_has memory.max "$own"
+    kernel_has memory.swap.max max
+    kernel_has cpu.max '150000 100000'
+    [ "$(cat "$tmp/control/50-CPUWeight.conf" "$tmp/control/owner.conf" | sort -u)" = mine ] ||
+        fail "removed a file that is not Taskcrane's"
+    [ "$(find "$tmp/owner" -type f | wc -l)" -eq 2 ] || fail "removed a file of the owner"
+    cap
+    rm "$tmp"/owner/* "$tmp/control/50-CPUWeight.conf" "$tmp/control/owner.conf"
+done
+# 100 CPUs, as systemd shows that.
+printf '[Slice]\nCPUQuota=10000%%\n' >"$tmp/owner/50-CPUQuota.conf"
+limits build_cpus=1
+cap CPUQuota=100%
+rm "$limits_file"
+SHOWN='1min 40s' uncap CPUQuota
+kernel_has cpu.max '10000000 100000'
+rm "$tmp"/owner/*
+# A limit that the kernel keeps is reported, and looked at again by the next build.
+still() { # KEY=VALUE FILE
+    limits "$1"
+    built
+    rm "$limits_file"
+    : >"$tmp/calls"
+    for _ in 1 2; do
+        IGNORED=$2 says "cannot set the limits for builds: the removed ${1%=*} is still in effect" \
+            "docker $id 30" build .
+    done
+    if grep '^build ' "$tmp/calls"; then fail "a build ran with the removed $1"; fi
+    built
+    cap
+}
+still build_memory=1g memory.max
+still build_memory=1g memory.swap.max
+still build_cpus=1 cpu.max
 # Never more than the machine has, which is 2 here.
 limits build_cpus=64
 cap CPUQuota=200%
 limits build_cpus=0.01
 cap CPUQuota=1%
+limits build_cpus=1.2999999999
+cap CPUQuota=130%
+# The owner may have another period.
+PERIOD=33333 cap CPUQuota=130%
 # The other verbs do not touch it, nor does a build that is refused.
 : >"$tmp/calls"
 runs "docker $id 30" run img
@@ -1440,17 +1551,17 @@ limits build_memory=1g
 : >"$tmp/calls"
 SYSTEMCTL_FAILS=1 says 'cannot set the limits for builds' "docker $id 30" build .
 begun=$SECONDS
-SYSTEMCTL_HANGS=1 says 'cannot set the limits for builds' "docker $id 30" build .
+SYSTEMCTL_HANGS=1 SYSTEMCTL_HANGS_ON=set-property says 'cannot set the limits for builds' "docker $id 30" build .
 [ $((SECONDS - begun)) -lt 10 ] || fail "waited $((SECONDS - begun))s for systemctl"
 rm "$limits_file"
 SYSTEMCTL_FAILS=1 says 'cannot set the limits for builds' "docker $id 30" build .
 if grep '^build ' "$tmp/calls"; then fail "a build ran without its cap"; fi
-cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=
+uncap "MemoryMax MemorySwapMax CPUQuota"
 cap
 # systemd also says yes when it cannot limit anything: the kernel has the last word.
-uncapped() { # KEY=VALUE FILE
+uncapped() { # KEY=VALUE FILE [WRONG...]: also with what an older limit left there
     limits "$1"
-    for now in 'max 100000' ''; do
+    for now in "${@:3}" 'max 100000' ''; do
         rm -f "$tmp/cgroup/$2"
         [ -z "$now" ] || echo "$now" >"$tmp/cgroup/$2"
         : >"$tmp/calls"
@@ -1460,15 +1571,24 @@ uncapped() { # KEY=VALUE FILE
         if grep '^build ' "$tmp/calls"; then fail "a build ran with $1 and \"$now\" in $2"; fi
     done
 }
-uncapped build_memory=1g memory.max
-uncapped build_cpus=1 cpu.max
+uncapped build_memory=1g memory.max 1073741823 2147483648
+uncapped build_cpus=1 cpu.max '150000 100000' '100000 50000' '100000 x'
+# The page that is not full does not count, nor does swap where the kernel does not limit it.
+limits build_memory=536870913b
+uncap CPUQuota MemoryMax=536870913 MemorySwapMax=0
+kernel_has memory.max 536870912
+echo 4096 >"$tmp/cgroup/memory.swap.max"
+: >"$tmp/calls"
+IGNORED=memory.swap.max says 'build_memory has no effect' "docker $id 30" build .
+rm "$tmp/cgroup/memory.swap.max"
+NO_SWAP_FILE=1 cap MemoryMax=536870913 MemorySwapMax=0
 # It may take a moment.
 limits build_memory=1g build_cpus=1
 echo max >"$tmp/cgroup/memory.max"
 echo 'max 100000' >"$tmp/cgroup/cpu.max"
 APPLY_LATE=0.7 cap MemoryMax=1073741824 MemorySwapMax=0 CPUQuota=100%
 rm "$limits_file"
-cap MemoryMax=infinity MemorySwapMax=infinity CPUQuota=
+uncap "MemoryMax MemorySwapMax CPUQuota"
 # A build that waited for another one to set the cap goes by the file as it is then,
 # so it does not undo a limit that is newer than its own look at the file.
 limits build_memory=1g
@@ -1486,7 +1606,20 @@ wait "$holder"
 finish cap1
 [[ $rc -eq 0 && $out == *RAN* ]] || fail "cap1 did not run after the wait (rc $rc): $out"
 called "$set_property MemoryMax=2147483648 MemorySwapMax=0"
-if grep infinity "$tmp/calls"; then fail "a build undid a newer cap"; fi
+if grep -F "$reload" "$tmp/calls"; then fail "a build undid a newer cap"; fi
+# What hangs on the way to the cap does not outlast the call.
+cut_short() { # TEXT: a build with 2 s ends at its limit, with 124
+    begun=$SECONDS
+    run_verb "docker $id 2" build .
+    [[ $rc -eq 124 && $out == *"$1: the time limit passed" ]] || fail "wanted 124 and \"$1\" (rc $rc): $out"
+    [ $((SECONDS - begun)) -le 4 ] || fail "a build with 2 s took $((SECONDS - begun))s"
+}
+flock -x "$tmp/build-cap" sleep 4 &
+holder=$!
+sleep 0.5
+cut_short 'another build is still setting the limits for builds'
+wait "$holder"
+SYSTEMCTL_HANGS=1 SYSTEMCTL_HANGS_ON=set-property cut_short 'cannot set the limits for builds'
 # Builds of two sessions run side by side: the wait is only for the setting.
 mkdir -p "$tmp/work/$other"
 : >"$tmp/work/$other/Dockerfile"
@@ -1503,7 +1636,7 @@ counted() { printf 'low 0\nhigh 0\nmax 9\noom 7\noom_kill %s\noom_group_kill 0\n
 limits build_memory=1.5g
 counted 2 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id 30" build .
-[[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)" ]] ||
+[[ $rc -eq 137 && $out == "taskcrane-shell: a build ran out of memory (the limit of 1.5g is shared by all builds, so it may not be this one)" ]] ||
     fail "a build out of memory (rc $rc): $out"
 # Docker can restart after that, so the call waits until it has answered three times in a
 # row: an answer before it goes does not count. The status and the message stay.
@@ -1516,7 +1649,7 @@ oom_build() { # SECONDS PINGS: a build out of memory, and how docker then answer
     begun=$SECONDS
     EVENTS=$(counted 3) BUILD_FAILS=137 run_verb "docker $id $1" build .
     took=$((SECONDS - begun))
-    [[ $rc -eq 137 && $out == "taskcrane-shell: the build ran out of memory (limit 1.5g, shared by all builds)"* ]] ||
+    [[ $rc -eq 137 && $out == "taskcrane-shell: a build ran out of memory (the limit of 1.5g is shared by all builds, so it may not be this one)"* ]] ||
         fail "a build out of memory, docker $2 (rc $rc): $out"
 }
 back() { # PINGS COUNT: docker was asked so often, and nothing more is said
@@ -1558,7 +1691,7 @@ limits build_cpus=1
 counted 3 >"$tmp/cgroup/memory.events"
 EVENTS=$(counted 4) BUILD_FAILS=1 silent 1
 rm "$limits_file" "$tmp/cgroup/memory.events"
-cap CPUQuota=
+uncap CPUQuota
 
 # --- The session lock ---------------------------------------------------------
 
@@ -1776,13 +1909,46 @@ unset HANG
 run_verb "end $other"
 [ $((SECONDS - begun)) -lt 70 ] || fail "docker calls had no time limit"
 
-# put is given no limit by the client: it waits less than the client does, and
+# Near the end of a call's time there is less of it for each of these, and for the clean-up.
+over() { # MOST TEXT VERB-LINE [ARGS...]: status 124, after at most MOST seconds
+    begun=$SECONDS
+    run_verb "${@:3}"
+    [[ $rc -eq 124 && $out == *"$2"* && $out != *RAN* ]] || fail "$3 ${*:4}: wanted 124 and \"$2\" (rc $rc): $out"
+    [ $((SECONDS - begun)) -le "$1" ] || fail "$3 ${*:4}: took $((SECONDS - begun))s, want at most $1"
+}
+late='docker did not answer: the time limit passed'
+for line in "put $id img 2" "exec $id img 2"; do HANG='image inspect' over 4 "$late" "$line"; done
+HANG='image inspect' over 4 "$late" "docker $id 2" run img
+HANG='ps -q' over 4 "$late" "docker $id 2" build .
+HANG='network ls' over 4 "$late" "exec $id img 2"
+# The pull of a newer image leaves half of the time, that of a missing one ends the call.
+begun=$SECONDS
+HANG=pull runs "put $id img 6"
+[ $((SECONDS - begun)) -le 5 ] || fail "put with 6 s waited $((SECONDS - begun))s for a pull"
+HANG=pull over 4 'pulling absent:v1 took longer' "put $id absent:v1 2"
+# An image that an ended session left, while another session changes names.
+echo ffffffffffffffff >"$tmp/img/stale"
+flock -x "$tmp/work/.names" sleep 4 &
+holder=$!
+sleep 0.5
+over 4 'another session is still changing image names: the time limit passed' "put $id stale 2"
+wait "$holder"
+rm "$tmp/img/stale"
+# A clean-up that hangs: the client waits 30 s after the limit, and here AFTER_SECONDS is 2.
+sed 's/^AFTER_SECONDS=.*/AFTER_SECONDS=2/' "$shell" >"$tmp/shell3"
+for line in "put $id img 2" "exec $id img 2"; do
+    HOLD=late HANG='rm -f' shell=$tmp/shell3 over 6 'exceeded 2s' "$line"
+done
+
+# Without a word from the client, put waits less than an older client does, and
 # its container does not run for good.
 sed -e 's/^PUT_WAIT_SECONDS=.*/PUT_WAIT_SECONDS=1/' -e 's/^PUT_SECONDS=.*/PUT_SECONDS=2/' "$shell" >"$tmp/shell2"
 start d7 "docker $id 30" run img
 appears "$tmp/started.d7"
 shell=$tmp/shell2 run_verb "put $id img"
 [[ $rc -eq 124 && $out == *'waited 1s for another call'* ]] || fail "put: no end to the wait (rc $rc): $out"
+# With a word it waits no longer than that.
+over 4 'waited 2s for another call' "put $id img 2"
 finish d7
 : >"$tmp/calls"
 HOLD=p3 shell=$tmp/shell2 run_verb "put $id img"

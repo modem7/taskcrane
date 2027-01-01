@@ -8,7 +8,8 @@
 #   begin [KEY]        print a new session id, create its workdir. With KEY (32
 #                      hex digits that stand for a project) the session's exec
 #                      calls get that project's dependency cache at /cache
-#   put ID IMAGE       extract a tar stream from stdin into the workdir, inside
+#   put ID IMAGE [SECONDS]
+#                      extract a tar stream from stdin into the workdir, inside
 #                      a throwaway container (IMAGE must have tar)
 #                      (refused, like exec and docker, when the network
 #                      filter is wanted and not loaded).
@@ -17,7 +18,9 @@
 #                      pull fails. Other tags and digests are pulled only if
 #                      missing. A copy that an ended session built is never
 #                      used: it is untagged, or the call is refused.
-#                      put waits at most 2 minutes for a docker call
+#                      put waits at most 2 minutes for a docker call. With
+#                      SECONDS (as for exec) all of it is killed after that, exit
+#                      status 124; a client before 1.0 does not send it
 #   exec ID IMAGE [SECONDS]
 #                      run the script on stdin in a throwaway container; killed
 #                      after SECONDS (default 600, at most 7200; a missing or
@@ -111,13 +114,16 @@ PROBE_SHELL=/bin/bash
 DEFAULT_SECONDS=600
 MAX_SECONDS=7200
 PULL_SECONDS=120
-# put is not told how long the client waits (600 s unless set otherwise), so its
-# wait and its pull are short enough to leave time for the files. Its container
-# may run as long as the longest job.
+# An older client does not tell put how long it waits (600 s unless set otherwise), so
+# the wait and the pull are short enough to leave time for the files. Then its
+# container may run as long as the longest job.
 PUT_WAIT_SECONDS=120
 PUT_SECONDS=$MAX_SECONDS
 # For docker calls that only ask or clean up.
 DOCKER_SECONDS=30
+# What a call may take after its limit, to clean up and to name what it built. The client
+# gives up 30 s after the limit.
+AFTER_SECONDS=20
 # For asking why a job failed, and whether Docker is back after a build that ran out of
 # memory. Short, as the job's result waits for it (see CACHE_SECONDS).
 OOM_SECONDS=5
@@ -128,6 +134,8 @@ LIMITS_FILE=/etc/taskcrane/limits
 BUILD_CAP_FILE=/run/user/$UID/taskcrane-build-cap
 # Where the kernel has those limits, and counts the processes killed for want of memory.
 BUILD_CGROUP=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice
+# Where `systemctl --user set-property --runtime` writes them.
+BUILD_DROPINS=/run/user/$UID/systemd/user.control/app.slice.d
 # Dependency caches: $CACHE_ROOT/KEY, one for each project.
 CACHE_ROOT="$HOME/cache"
 CACHE_MAX_FILE=/etc/taskcrane/cache-max
@@ -150,14 +158,35 @@ FRONTEND=(--build-arg "BUILDKIT_SYNTAX=$FRONTEND_IMAGE")
 # another session stays, and so does one in use (rmi without -f refuses); one
 # that another session only pulled is pulled again next time.
 IMAGE_LIST=/etc/taskcrane/images
+
+# When a call with a limit must be done, and when its clean-up must be too, as values of
+# $SECONDS. Empty for a call that has no limit.
+call_ends='' after_ends=''
+# Starts the time of a call, and sets $called for seconds_left.
+time_call() { # SECONDS
+    called=$SECONDS
+    call_ends=$((called + $1)) after_ends=$((called + $1 + AFTER_SECONDS))
+}
+# For what comes after the job.
+job_over() { call_ends=$after_ends; }
+time_is_up() { [[ -n $call_ends && $SECONDS -ge $call_ends ]]; }
+# Prints how long a step may take: SECONDS, or what is left of the call if that is less,
+# at least 1.
+within() { # SECONDS
+    local left=$1
+    [[ -z $call_ends || $((call_ends - SECONDS)) -ge $left ]] || left=$((call_ends - SECONDS))
+    [ "$left" -gt 0 ] || left=1
+    echo "$left"
+}
+
 # A docker command that must not keep the session's lock when Docker hangs.
-brief_docker() { timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" "$@"; }
+brief_docker() { timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" "$@"; }
 snapshot_images() {
     local list
     [ ! -f "$ROOT/$id.images" ] || return 0
     # Not straight into the file: a list cut short would make `end` remove
     # images that were there before.
-    list=$(brief_docker images -a -q --no-trunc) || die "docker did not answer"
+    list=$(brief_docker images -a -q --no-trunc) || give_up "docker did not answer"
     sort -u <<<"$list" >"$ROOT/$id.images"
 }
 remove_session_images() {
@@ -173,9 +202,9 @@ remove_session_images() {
     # In this order, so that another session's build is never in the first list
     # only. This session's own labelled images are gone by now.
     all=$(brief_docker images -a --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}') ||
-        die "docker did not answer"
+        give_up "docker did not answer"
     keep+=$'\n'$(brief_docker images -a -q --no-trunc --filter label=taskcrane-session) ||
-        die "docker did not answer"
+        give_up "docker did not answer"
     while read -r iid ref; do
         [ -n "$iid" ] || continue
         grep -qxF "$iid" <<<"$keep" && continue
@@ -186,6 +215,12 @@ remove_session_images() {
 }
 
 die() { echo "taskcrane-shell: $*" >&2; exit 2; }
+# The same for a step that `within` may have cut short: then the limit is the reason.
+give_up() {
+    time_is_up || die "$*"
+    echo "taskcrane-shell: $*: the time limit passed" >&2
+    exit 124
+}
 
 # Runs a command, until $deadline if that is set (a value of $SECONDS). It does not get
 # the locks of a cache: nothing that is left of it can keep a job waiting. timeout has
@@ -385,7 +420,7 @@ image_session() {
     local rc=0
     owner=$(brief_docker image inspect -f \
         '{{with .Config}}{{with .Labels}}{{index . "taskcrane-session"}}{{end}}{{end}}' "$1" 2>/dev/null) || rc=$?
-    [ "$rc" -le 1 ] || die "docker did not answer"
+    [ "$rc" -le 1 ] || give_up "docker did not answer"
     [[ $owner =~ ^[0-9a-f]{16}$ ]] || owner=
     return "$rc"
 }
@@ -396,7 +431,7 @@ image_session() {
 with_names_lock() { # FUNCTION ARGS...
     local fd rc=0
     exec {fd}>>"$ROOT/.names"
-    flock -w 60 "$fd" || die "another session is still changing image names"
+    flock -w "$(within 60)" "$fd" || give_up "another session is still changing image names"
     "$@" || rc=$?
     exec {fd}>&-
     return "$rc"
@@ -433,7 +468,7 @@ refresh_image() { # IMAGE SECONDS
     [[ $last != *:* || $last == *:latest ]] || return 0
     image_session "$1" || true
     [[ -z $owner || ! -d $ROOT/$owner ]] || return 0
-    timeout -s KILL "$2" "$DOCKER" pull --quiet "$1" </dev/null >/dev/null ||
+    timeout -s KILL "$(within "$2")" "$DOCKER" pull --quiet "$1" </dev/null >/dev/null ||
         echo "taskcrane-shell: could not pull $1, using the cached copy if there is one, unless an ended session built it" >&2
 }
 
@@ -494,7 +529,7 @@ find_image() { # IMAGE
 # session can give the name to an image of its own at any moment, also between a
 # check of the name and docker's own look at it. What is checked last is the ID.
 resolve_image() { # IMAGE POLICY SECONDS [PLATFORM [--quiet]]
-    local start=$SECONDS rc=0 platform=()
+    local start left rc=0 platform=()
     [ -z "${4:-}" ] || platform=(--platform "$4")
     check_image_session "$1"
     case "$2" in
@@ -504,10 +539,12 @@ resolve_image() { # IMAGE POLICY SECONDS [PLATFORM [--quiet]]
     esac
     if [ "$rc" -ne 0 ]; then
         rc=0
+        start=$SECONDS
+        left=$(within "$3")
         # stdin is the job's tar or script, and stdout is the job's output.
-        timeout -s KILL "$3" "$DOCKER" pull "${platform[@]}" ${5:+"$5"} "$1" </dev/null >&2 || rc=$?
-        if timed_out "$rc" "$start" "$3"; then
-            echo "taskcrane-shell: pulling $1 took longer than the ${3}s left" >&2
+        timeout -s KILL "$left" "$DOCKER" pull "${platform[@]}" ${5:+"$5"} "$1" </dev/null >&2 || rc=$?
+        if timed_out "$rc" "$start" "$left"; then
+            echo "taskcrane-shell: pulling $1 took longer than the ${left}s left" >&2
             exit 124
         fi
         # 125 as from `docker run`. An image that is there but could not be seen
@@ -516,7 +553,7 @@ resolve_image() { # IMAGE POLICY SECONDS [PLATFORM [--quiet]]
     fi
     rc=0
     image_id=$(brief_docker image inspect -f '{{.Id}}' "$1" 2>/dev/null) || rc=$?
-    [ "$rc" -le 1 ] || die "docker did not answer"
+    [ "$rc" -le 1 ] || give_up "docker did not answer"
     if [ -z "$image_id" ] || ! image_session "$image_id"; then
         echo "taskcrane-shell: there is no image $1" >&2
         exit 125
@@ -561,14 +598,18 @@ read_limits() {
         [[ $line == *=* && $key =~ $known && $seen != *" $key "* ]] || die "bad line in $LIMITS_FILE: $line"
         seen+="$key "
         case "$key" in
-            # Docker's least, and what still fits in its number of bytes.
-            memory) size_within "$value" 6m 8191p ;;
-            # The Docker daemons need some of it too.
+            # Docker's least, and its most: it doubles the number of bytes for the swap,
+            # and from 4096p on that does not fit in 63 bits.
+            memory) size_within "$value" 6m 4095p ;;
+            # The Docker daemons need some of it too. systemd doubles nothing.
             build_memory) size_within "$value" 512m 8191p ;;
             cpus|build_cpus) [[ $value =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] && enough_cpus "$value" ;;
-            pids) [[ $value =~ ^[1-9][0-9]{0,6}$ ]] ;;
+            # The kernel takes no more.
+            pids) [[ $value =~ ^[1-9][0-9]{0,6}$ && $value -le 4194304 ]] ;;
             max_seconds) [[ $value =~ ^[1-9][0-9]{0,5}$ ]] ;;
         esac || die "bad line in $LIMITS_FILE: $line"
+        # Docker refuses more than 9 decimals.
+        [[ $key != *cpus || ! $value =~ ^[0-9]*\.[0-9]{9} ]] || value=${BASH_REMATCH[0]}
         case "$key" in
             memory) memory=$value ;;
             cpus) cpus=$value ;;
@@ -585,14 +626,51 @@ read_limits() {
     if LC_ALL=C awk -v n="$build_cpus" -v max="$machine" 'BEGIN { exit !(n + 0 > max) }'; then build_cpus=$machine; fi
 }
 
-# True when the kernel has a limit for builds. systemd also reports success when it cannot
-# apply one, and can answer just before it does, so this waits up to 2 s.
-build_capped() { # FILE
-    local value rest
+# systemctl for the worker's own user manager. ssh need not have set what it needs to find that.
+user_systemctl() {
+    XDG_RUNTIME_DIR="/run/user/$UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID/bus" \
+        timeout -s KILL "$(within "$DOCKER_SECONDS")" systemctl --user "$@" </dev/null
+}
+
+# Prints the limit that systemd has for app.slice, as build_capped takes it.
+app_limit() { # PROPERTY
+    local value
+    value=$(user_systemctl show app.slice -p "$1" --value) || return 1
+    # A time, such as "1min 40s" or "1.500000s".
+    [[ $1 != *USec || $value == infinity ]] || value=$(LC_ALL=C awk '{
+        for (i = 1; i <= NF; i++)
+            us += $i * ($i ~ /min$/ ? 60000000 : $i ~ /ms$/ ? 1000 : $i ~ /us$/ ? 1 : 1000000)
+        printf "%.0f", us }' <<<"$value")
+    [[ $value =~ ^([0-9]+|infinity)$ ]] || return 1
+    echo "$value"
+}
+
+# True when the kernel has this limit for builds: bytes, for cpu.max microseconds of CPU
+# time a second, or "infinity". systemd also reports success when it cannot apply one, and
+# can answer just before it does, so this waits up to 2 s.
+build_capped() { # FILE LIMIT
+    local value period want page
+    # A kernel without a limit for swap has no such file.
+    [[ $1 != memory.swap.max || -e $BUILD_CGROUP/$1 ]] || return 0
+    page=$(getconf PAGE_SIZE)
     for _ in {1..20}; do
-        value=
-        { read -r value rest <"$BUILD_CGROUP/$1"; } 2>/dev/null || true
-        [[ -z $value || $value == max ]] || return 0
+        value='' period=''
+        { read -r value period <"$BUILD_CGROUP/$1"; } 2>/dev/null || true
+        if [ "$2" = infinity ]; then
+            want=max
+            # Without the file nothing is limited.
+            value=${value:-max}
+        elif [ "$1" = cpu.max ]; then
+            [[ $period =~ ^[1-9][0-9]*$ ]] || period=0
+            want=$(($2 * period / 1000000))
+            # systemd's least.
+            [ "$want" -ge 1000 ] || want=1000
+        else
+            # The kernel counts whole pages.
+            want=$(($2 - $2 % page))
+        fi
+        [ "$value" != "$want" ] || return 0
+        ! time_is_up || return 1
         sleep 0.1
     done
     return 1
@@ -601,12 +679,14 @@ build_capped() { # FILE
 # Sets the owner's limits for builds on app.slice of the user manager, where every
 # build step runs, and the Docker daemons too, but no job. BuildKit in a rootless
 # Docker drops the limits of a single build. What an earlier build set and the file no
-# longer has is reset; without either, app.slice is left as the owner has it.
+# longer has is removed, so that a limit of the owner's own on app.slice counts again;
+# without either, app.slice is left as the owner has it.
 cap_builds() {
-    local fd had want='' props=() bytes percent
+    local fd had want='' props=() gone=() bytes swap percent usec
+    local failed='cannot set the limits for builds'
     [[ -n $build_memory$build_cpus || -s $BUILD_CAP_FILE ]] || return 0
-    exec {fd}>>"$BUILD_CAP_FILE" || die "cannot set the limits for builds"
-    flock -w "$DOCKER_SECONDS" "$fd" || die "another build is still setting the limits for builds"
+    exec {fd}>>"$BUILD_CAP_FILE" || die "$failed"
+    flock -w "$(within "$DOCKER_SECONDS")" "$fd" || give_up "another build is still setting the limits for builds"
     # Again: what another build set meanwhile can come from a newer file.
     read_limits
     had=$(<"$BUILD_CAP_FILE")
@@ -616,26 +696,39 @@ cap_builds() {
             printf "%.0f", s * 1024 ^ (match(s, /[bkmgtp]/) ? index("bkmgtp", substr(s, RSTART, 1)) - 1 : 0) }')
         want=memory props=("MemoryMax=$bytes" MemorySwapMax=0)
     elif [[ $had == *memory* ]]; then
-        props=(MemoryMax=infinity MemorySwapMax=infinity)
+        gone=("$BUILD_DROPINS/50-MemoryMax.conf" "$BUILD_DROPINS/50-MemorySwapMax.conf")
     fi
     if [ -n "$build_cpus" ]; then
         percent=$(LC_ALL=C awk -v n="$build_cpus" 'BEGIN { printf "%.0f", n * 100 }')
         want+=" cpus" props+=("CPUQuota=$percent%")
+        usec=$((percent * 10000))
     elif [[ $had == *cpus* ]]; then
-        props+=(CPUQuota=)
+        gone+=("$BUILD_DROPINS/50-CPUQuota.conf")
     fi
-    if [ "${#props[@]}" -gt 0 ]; then
-        # Noted first, so that what a call that fails or is killed did set is reset too.
+    if [ "$((${#props[@]} + ${#gone[@]}))" -gt 0 ]; then
+        # Noted first, so that what a call that fails or is killed did set is removed too.
         echo "$had $want" >"$BUILD_CAP_FILE"
-        # ssh need not have set what systemctl needs to find the user manager.
-        XDG_RUNTIME_DIR="/run/user/$UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID/bus" \
-            timeout -s KILL "$DOCKER_SECONDS" \
-            systemctl --user set-property --runtime app.slice "${props[@]}" </dev/null >&2 ||
-            die "cannot set the limits for builds"
-        [ -z "$build_memory" ] || build_capped memory.max ||
-            die "cannot set the limits for builds: build_memory has no effect"
-        [ -z "$build_cpus" ] || build_capped cpu.max ||
-            die "cannot set the limits for builds: build_cpus has no effect"
+        if [ "${#gone[@]}" -gt 0 ]; then
+            rm -f -- "${gone[@]}" || die "$failed"
+            user_systemctl daemon-reload >&2 || give_up "$failed"
+        fi
+        if [ "${#props[@]}" -gt 0 ]; then
+            user_systemctl set-property --runtime app.slice "${props[@]}" >&2 || give_up "$failed"
+        fi
+        if [ -n "$build_memory" ]; then
+            { build_capped memory.max "$bytes" && build_capped memory.swap.max 0; } ||
+                give_up "$failed: build_memory has no effect"
+        elif [[ $had == *memory* ]]; then
+            { bytes=$(app_limit MemoryMax) && swap=$(app_limit MemorySwapMax); } || give_up "$failed"
+            { build_capped memory.max "$bytes" && build_capped memory.swap.max "$swap"; } ||
+                give_up "$failed: the removed build_memory is still in effect"
+        fi
+        if [ -n "$build_cpus" ]; then
+            build_capped cpu.max "$usec" || give_up "$failed: build_cpus has no effect"
+        elif [[ $had == *cpus* ]]; then
+            usec=$(app_limit CPUQuotaPerSecUSec) || give_up "$failed"
+            build_capped cpu.max "$usec" || give_up "$failed: the removed build_cpus is still in effect"
+        fi
         printf %s "$want" >"$BUILD_CAP_FILE"
     fi
     # Not for docker to inherit: the next build would wait for the end of this one.
@@ -1047,7 +1140,7 @@ set_contexts() { # LIMIT CALLED
     contexts=()
     [ -z "$build_pull" ] || return 0
     names=$(brief_docker images --filter "label=taskcrane-session=$id" --format '{{.Repository}}:{{.Tag}} {{.ID}}' --no-trunc) ||
-        die "docker did not answer"
+        give_up "docker did not answer"
     names=$(grep -F "tc.invalid/$id/" <<<"$names" | sort -u) || return 0
     start=$SECONDS
     left=$(seconds_left "$1" "$2")
@@ -1174,7 +1267,7 @@ job_seconds() {
 has_network() {
     local found
     found=$(brief_docker network ls -q --filter "label=taskcrane-session=$id" </dev/null) ||
-        die "docker did not answer"
+        give_up "docker did not answer"
     [ -n "$found" ]
 }
 
@@ -1192,7 +1285,7 @@ session_network() { # LIMIT CALLED
         --label "taskcrane-session=$id" "tc-$id" 2>&1 >/dev/null </dev/null) || rc=$?
     [ "$rc" -ne 0 ] || return 0
     if timed_out "$rc" "$start" "$limit"; then
-        [ "$limit" -eq "$left" ] || die "docker did not answer"
+        [ "$limit" -eq "$left" ] || give_up "docker did not answer"
         echo "taskcrane-shell: making the session's network took longer than the ${left}s left" >&2
         exit 124
     fi
@@ -1203,7 +1296,7 @@ session_network() { # LIMIT CALLED
 # One that a container still uses stays, for the call that has the container or the reaper.
 remove_network() {
     brief_docker network ls -q --filter "label=taskcrane-session=$id" |
-        xargs -r timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" network rm >/dev/null 2>&1 || true
+        xargs -r timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" network rm >/dev/null 2>&1 || true
 }
 
 # For a call that exits: `end` does not wait, so it can have come before this call made
@@ -1216,7 +1309,8 @@ remove_ended_network() { [ -d "$ROOT/$id" ] || remove_network; }
 # or run of the session, `end` or the reaper.
 container_name() {
     name="tc-$id-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    trap 'brief_docker rm -f -v "$name" >/dev/null 2>&1 || true
+    trap 'job_over
+        brief_docker rm -f -v "$name" >/dev/null 2>&1 || true
         remove_ended_network' EXIT
 }
 
@@ -1224,7 +1318,7 @@ container_name() {
 # the session's lock alone.
 remove_containers() {
     brief_docker ps -aq --filter "label=taskcrane-session=$id" |
-        xargs -r timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" rm -f -v >/dev/null 2>&1 || true
+        xargs -r timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" rm -f -v >/dev/null 2>&1 || true
 }
 
 # Prints what is left of a call's limit after waiting, at least 1. The client
@@ -1268,26 +1362,34 @@ put)
     check_image "$image"
     read_limits
     set_limits
-    secs=$PUT_SECONDS
-    [ "$secs" -le "$max_seconds" ] || secs=$max_seconds
-    take_lock -s "$PUT_WAIT_SECONDS"
+    if [ -n "${args[3]:-}" ]; then
+        secs=$(job_seconds "${args[3]}")
+        time_call "$secs"
+    else
+        # An older client: each step has a limit of its own.
+        secs=$PUT_SECONDS
+        [ "$secs" -le "$max_seconds" ] || secs=$max_seconds
+    fi
+    take_lock -s "$(within "$PUT_WAIT_SECONDS")"
     require_egress
     find_image "$image"
-    refresh_image "$found" "$PULL_SECONDS"
-    resolve_image "$found" missing "$secs"
+    # At most half of what is left, as in exec.
+    refresh_image "$found" "$((($(within "$((2 * PULL_SECONDS))") + 1) / 2))"
+    resolve_image "$found" missing "$(within "$secs")"
     # Again: `end` can come during the pull, and docker makes a missing folder.
     workdir
     container_name
     rc=0
     start=$SECONDS
+    left=$(within "$secs")
     # Extract inside a container that sees only the workdir, so a symlink in
     # the archive resolves in the container's filesystem, never on this host.
-    timeout -s KILL "$secs" "$DOCKER" run --rm -i \
+    timeout -s KILL "$left" "$DOCKER" run --rm -i \
         --name "$name" --label "taskcrane-session=$id" \
         --network none --cap-drop ALL "${limits[@]}" \
         -v "$ROOT/$id:/work" -w /work \
         --pull never "$image_id" tar -x -f - --no-same-owner -C /work || rc=$?
-    if timed_out "$rc" "$start" "$secs"; then
+    if timed_out "$rc" "$start" "$left"; then
         echo "taskcrane-shell: put exceeded ${secs}s and was killed" >&2
         rc=124
     fi
@@ -1300,7 +1402,7 @@ exec)
     read_limits
     set_limits
     secs=$(job_seconds "${args[3]:-}")
-    called=$SECONDS
+    time_call "$secs"
     take_lock -s "$secs"
     require_egress
     find_image "$image"
@@ -1361,7 +1463,7 @@ docker)
         build|run) read_limits ;;
     esac
     secs=$(job_seconds "${args[2]:-}")
-    called=$SECONDS
+    time_call "$secs"
     # ps, images and logs only look, so they neither wait for a run or build nor
     # clean up after one, and leave the list of images to the first of those.
     case "$sub" in
@@ -1381,7 +1483,7 @@ docker)
             # The lock ends with the call that took it. A container can outlive
             # that call, when it was killed, and still change the build's paths.
             running=$(brief_docker ps -q --filter "label=taskcrane-session=$id") ||
-                die "docker did not answer"
+                give_up "docker did not answer"
             [ -z "$running" ] || die "a container of this session is still running"
             check_build_args "${dargs[@]:1}"
             # After the client's options: docker uses the last value of an arg. The
@@ -1402,7 +1504,8 @@ docker)
     if [[ $sub == build || $sub == run ]]; then
         snapshot_images
         rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
-        trap 'rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
+        trap 'job_over
+            rm -f -- "$ROOT/$id.iid" "$ROOT/$id.cid"
             remove_containers
             remove_ended_network' EXIT
     fi
@@ -1442,9 +1545,10 @@ docker)
         cid=$(cat "$ROOT/$id.cid" 2>/dev/null) || true
         [[ ! $cid =~ ^[0-9a-f]{64}$ ]] || say_oom "$cid" "$run_memory"
     elif [[ $sub == build && $rc -ne 0 && -n $build_memory && -n $kills && $(build_kills) -gt $kills ]]; then
-        echo "taskcrane-shell: the build ran out of memory (limit $build_memory, shared by all builds)" >&2
+        echo "taskcrane-shell: a build ran out of memory (the limit of $build_memory is shared by all builds, so it may not be this one)" >&2
         wait_for_docker "$(seconds_left "$secs" "$called")"
     fi
+    job_over
     [[ $sub != build || $rc -ne 0 ]] || tag_build
     exit "$rc"
     ;;
