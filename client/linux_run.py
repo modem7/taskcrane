@@ -78,7 +78,7 @@ SESSION_RE = re.compile(r"[0-9a-f]{16}(?:@(?P<worker>" + WORKER_NAME_RE.pattern[
 ARCHES = ("amd64", "arm64")
 
 # This release; the same as in pyproject.toml and install.sh.
-RELEASE = "0.10.0"
+RELEASE = "0.11.0"
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 DEFAULT_IMAGE = "ubuntu:24.04"
 DEFAULT_TIMEOUT = 600
