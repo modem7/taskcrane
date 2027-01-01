@@ -15,9 +15,6 @@ The architecture check needs a worker upgraded with `install.sh --upgrade`.
 ### Changed
 
 - On Windows, Ctrl-Break now stops the client as Ctrl-C does, so `run` and a one-shot `docker` end their session.
-
-### Changed
-
 - `put`, `run` and `docker` send only files that are inside the project folder: one reached through a linked folder or junction to elsewhere is left out and named.
 
 ## [0.10.0] - 2026-12-31
