@@ -985,11 +985,8 @@ def link_target(path: str) -> str | None:
     if not (stat.S_ISLNK(found.st_mode)
             or getattr(found, "st_reparse_tag", 0) == 0xA0000003):  # a junction
         return None
-    link = os.readlink(path)
-    if os.name != "nt":
-        return link
-    plain = without_long_prefix(link)  # not of a `\\?\Volume{...}` name, which needs it
-    return plain if os.path.isabs(plain) else link
+    # With its `\\?\`: without it Windows may open another path, or none.
+    return os.readlink(path)
 
 
 # More links than any system follows to open a file (Windows 63, Linux 40).
@@ -1022,7 +1019,7 @@ def passes_secret(path: str, real: str) -> bool:
             here = step
             continue
         # here has no links left; realpath only undoes other spellings (`SSH~1`).
-        here = without_long_prefix(os.path.realpath(here))
+        here = os.path.realpath(here)
         name = os.path.join(here, target)
         # A `..` in the rest undoes a folder that the caller named, not a link.
         rest = PurePath(os.path.normpath(os.path.join("", *todo) or ".")).parts
@@ -1981,7 +1978,8 @@ def tool_argv(name: str, arguments: dict,
         src = os.path.abspath(os.path.join(named, folder))
         # Also as another system may match the name: `.ssh.`, or the short `SSH~1`.
         if (any(part_key(p) in (".ssh", "ssh~1") for p in Path(src).parts)
-                or reached_through_ssh(named, folder, cwd)):
+                or any(reached_through_ssh(project, folder, cwd) for project in (
+                    named, os.path.join(server.roots[0], arguments.get("project") or "")))):
             raise Failure(f"{src!r} is in a .ssh folder or reached through one: nothing in "
                           "it is sent without include_secrets")
     if "dest" in arguments:

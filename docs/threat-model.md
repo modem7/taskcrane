@@ -90,6 +90,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 
 - Jobs have internet access. Job code, a bad dependency included, can send your whole project anywhere.
 - Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else in the project folder but `.git` is sent.
+- The rule for chains of links is best effort. The file that is sent is always checked by its real path (in a `.ssh` folder, or named `.env*`), but a link with an unusual spelling may pass through `.ssh` unnoticed.
 - The second check narrows the race with a program on your PC that changes the project while it is sent, and does not close it: links swapped at the right moments can still get a file sent, and a file replaced by another one of the project is sent.
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.

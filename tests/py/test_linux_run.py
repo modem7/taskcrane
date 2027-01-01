@@ -15,6 +15,7 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -1340,6 +1341,56 @@ def test_a_link_by_the_device_name_of_a_volume_is_followed(tmp_path):
                        (below / "plain", False), (below / "secret", True)):
         assert (path / "f").read_text() == "mine"
         assert held_by_link(path / "f") is held
+
+
+def raw_junction(link: str, target: str) -> None:
+    """A junction to exactly target: the usual ways to make one shorten or tidy it."""
+    import ctypes
+    from ctypes import wintypes
+    os.mkdir(link)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, *[wintypes.DWORD] * 2, wintypes.LPVOID,
+                                   *[wintypes.DWORD] * 2, wintypes.HANDLE]
+    kernel.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPCVOID, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.LPDWORD, wintypes.LPVOID]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    name = ("\\??\\" + target).encode("utf-16-le")
+    paths = struct.pack("<4H", 0, len(name), len(name) + 2, 0) + name + b"\0" * 4
+    data = struct.pack("<LHH", 0xA0000003, len(paths), 0) + paths
+    # GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | _OPEN_REPARSE_POINT
+    handle = kernel.CreateFileW(link, 0x40000000, 0, None, 3, 0x02200000, None)
+    assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    try:  # FSCTL_SET_REPARSE_POINT
+        assert kernel.DeviceIoControl(handle, 0x900A4, data, len(data), None, 0,
+                                      wintypes.DWORD(), None), ctypes.get_last_error()
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="names that only Windows reads in two ways")
+@pytest.mark.parametrize("through", [".ssh", "other"])
+@pytest.mark.parametrize("folder", ["\\".join(["d" * 100] * 3), "dot."], ids=["long", "dot"])
+def test_a_link_to_a_name_that_windows_would_change_is_followed(
+        tmp_path, monkeypatch, folder, through):
+    top = os.path.realpath(tmp_path)
+    put_on_disk(tmp_path, "plain/f")
+    (tmp_path / through).mkdir()
+    folder_link(tmp_path / through / "link2", tmp_path / "plain")
+    os.makedirs(f"\\\\?\\{top}\\{folder}")
+    raw_junction(f"\\\\?\\{top}\\{folder}\\j", f"{top}\\{through}\\link2")
+    raw_junction(f"{top}\\link1", f"{top}\\{folder}\\j")
+    assert (tmp_path / "link1" / "f").read_text() == "mine"
+    lstat = os.lstat
+
+    def short_paths_only(path, **kwargs):  # as with long paths off, the default
+        if len(str(path)) >= 260 and not str(path).startswith("\\\\?\\"):
+            raise FileNotFoundError(path)
+        return lstat(path, **kwargs)
+
+    monkeypatch.setattr(lr.os, "lstat", short_paths_only)
+    assert held_by_link(tmp_path / "link1" / "f") is (through == ".ssh")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a file name only off Windows")
@@ -4654,6 +4705,22 @@ def test_mcp_a_link_chain_through_ssh_sends_nothing(worker, shim, tmp_path, serv
         asked = lr.run_tool("run", {"command": ["true"], "include_secrets": True,
                                     "dest": str(tmp_path / "out"), **arguments}, options)
         assert asked["isError"] is False and list((tmp_path / "out").rglob("f"))
+
+
+def test_mcp_a_link_chain_beside_a_linked_root_is_refused(tmp_path):
+    """`..` leads on from the folder that the root resolves to, not from its name."""
+    put_on_disk(tmp_path, "deep/real/f", "deep/plain/f", "deep/open/f")
+    (tmp_path / "deep" / ".ssh").mkdir()
+    folder_link(tmp_path / "deep" / ".ssh" / "link2", tmp_path / "deep" / "plain")
+    folder_link(tmp_path / "deep" / "link1", tmp_path / "deep" / ".ssh" / "link2")
+    folder_link(tmp_path / "alias", tmp_path / "deep" / "real")
+    server = server_args("mcp", "--root", str(tmp_path / "alias"), "--root", str(tmp_path / "deep"))
+    for arguments in ({"project": "../link1"}, {"src": "../link1"},
+                      {"project": "../link1", "src": "../open"}):
+        with pytest.raises(lr.Failure, match="[.]ssh"):
+            lr.tool_argv("run", {"command": ["true"], **arguments}, server)
+    for arguments in ({}, {"project": "../open"}, {"src": "../open"}):
+        lr.tool_argv("run", {"command": ["true"], **arguments}, server)
 
 
 @pytest.mark.parametrize("arguments", [
