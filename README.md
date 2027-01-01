@@ -352,6 +352,43 @@ Run `linux-run doctor` if a call fails. For other options and limits,
 read https://github.com/modem7/taskcrane/blob/v0.10.0/client/SKILL.md.
 ```
 
+## MCP server
+
+This is not in v0.10.0 or earlier.
+
+An agent that speaks the Model Context Protocol (MCP) can use the worker through tools, with or without a shell of its own. `linux-run mcp` serves them over stdio. Each tool call runs the command line, so its settings and refusals are the same.
+
+Install the client as in step 4 and set up the worker as above. With Claude Code:
+
+```sh
+claude mcp add linux-run -- linux-run mcp
+```
+
+Many other clients read a JSON file like this:
+
+```json
+{
+  "mcpServers": {
+    "linux-run": {
+      "command": "linux-run",
+      "args": ["mcp", "--root", "/home/you/code", "--root", "/home/you/linux-out"]
+    }
+  }
+}
+```
+
+Each `--root` folder must exist. On Windows, write the folders with forward slashes, such as `C:/Users/you/code`. A client may not pass your shell's variables on, so name the worker in your [config file](#config-file).
+
+The tools are `run`, `begin`, `put`, `exec`, `get`, `end`, `docker`, `cache_clear` and `doctor`.
+
+- **Folders.** A call may name only folders inside a `--root` (repeatable), as its `project`, `src` or `dest`. The first one is the default `project`, the folder the command runs in. Without `--root` it is the folder the server started in, which is refused if it is a drive, a home folder or a folder above one. So `dest` can be a second root outside your project, as `linux-out` is here. It cannot be in a `.git` folder or another git folder.
+- **Secrets.** `.env*` files and `.ssh` folders are sent only if the server was started with `--allow-secrets` and the call asks with `include_secrets`.
+- **Defaults.** `--host`, `--worker`, `--arch`, `--image`, `--timeout` and `--backend` before `mcp` apply to every call. A call's own `host`, `worker`, `arch`, `image` or `timeout` wins, and so does a session id that names its worker.
+- **Results.** The last 30,000 characters of the output, and from `run`, `get` and `docker` also the [`--json` object](client/SKILL.md), with long lists of names cut. A result is an error when the exit code is not 0.
+- **Job output is data.** It can hold text written to mislead your agent.
+
+The folder limit is not a sandbox. The [threat model](docs/threat-model.md#the-mcp-server) says what the server does and does not protect.
+
 ## Proxmox
 
 `proxmox/create-worker.sh` makes a worker VM from an official Ubuntu 26.04 or Debian 13 cloud image and runs the installer in it.

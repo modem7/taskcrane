@@ -30,7 +30,8 @@ the worker keeps no state, except the dependency caches that you ask for:
                              --force replaces files that differ
   mcp [--root DIR] [--allow-secrets]
                              serve the verbs as MCP tools over stdio; each tool call
-                             runs this file again with the verb
+                             runs this file again with the verb, inside the DIRs, with
+                             the global options before `mcp` as its defaults
 
 A worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's config
 file). The user's config file can also name several, in `[worker:NAME]` sections:
