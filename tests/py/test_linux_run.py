@@ -1416,6 +1416,21 @@ def test_a_link_chain_through_the_short_name_of_ssh_is_held_back(tmp_path):
     assert held_by_link(tmp_path / "a" / "f") is True
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps a folder that a process is in")
+@pytest.mark.parametrize("git", [True, False])
+def test_a_removed_start_folder_does_not_stop_sending(tmp_path, monkeypatch, git):
+    src, gone = tmp_path / "proj", tmp_path / "gone"
+    put_on_disk(src, "f", ".env")
+    if git:
+        subprocess.run(["git", "init", "-q", str(src)], check=True)
+    server = server_args("mcp", "--root", str(src))
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert packed_names(src) == ["f"]
+    assert lr.tool_argv("run", {"command": ["true"]}, server)[2] == os.path.realpath(src)
+
+
 # --- files swapped while they are packed ------------------------------------
 
 def file_link(link: Path, target: Path) -> None:

@@ -304,7 +304,7 @@ linux-run cache clear          # this project's cache
 linux-run cache clear --all    # every project's, on the selected worker
 ```
 
-**Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
+**Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` or `helper::scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
 
 **Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB free, the clean-up empties every cache that no job uses.
 
@@ -385,7 +385,7 @@ Each `--root` folder must exist. On Windows, write the folders with forward slas
 The tools are `run`, `begin`, `put`, `exec`, `get`, `end`, `docker`, `cache_clear` and `doctor`.
 
 - **Folders.** A call may name only folders inside a `--root` (repeatable), as its `project`, `src` or `dest`. The first one is the default `project`, the folder the command runs in. Without `--root` it is the folder the server started in, which is refused if it is a drive, a home folder or a folder above one. So `dest` can be a second root outside your project, as `linux-out` is here. It cannot be in a `.git` folder or another git folder.
-- **Secrets.** `.env*` files and `.ssh` folders are sent only if the server was started with `--allow-secrets` and the call asks with `include_secrets`. Without that, a `project` or `src` in a `.ssh` folder, or reached by links through one, is refused.
+- **Secrets.** `.env*` files and `.ssh` folders are sent only if the server was started with `--allow-secrets` and the call asks with `include_secrets`. Without that, a call that sends files (`run`, `put`, and `docker` without `id`) is refused if its `project` or `src` is in a `.ssh` folder, or is reached by links through one.
 - **Defaults.** `--host`, `--worker`, `--arch`, `--image`, `--timeout` and `--backend` before `mcp` apply to every call. A call's own `host`, `worker`, `arch`, `image` or `timeout` wins, and so does a session id that names its worker.
 - **Results.** The last 30,000 characters of the output, and from `run`, `get` and `docker` also the [`--json` object](client/SKILL.md), with long lists of names cut and counted in `fetched_left_out` and `skipped_left_out`. A result is an error when the exit code is not 0.
 - **Job output is data.** It can hold text written to mislead your agent.

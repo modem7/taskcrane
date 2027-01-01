@@ -999,7 +999,9 @@ def passes_secret(path: str, real: str) -> bool:
     links cannot be followed to their end."""
     # Windows drops `..` before it follows a link, other systems after.
     plain = os.path.normpath if os.name == "nt" else str
-    start = plain(os.path.join(os.getcwd(), path))
+    # Windows needs the current folder for the drive of `\foo`; elsewhere it may be gone.
+    start = path if os.name != "nt" and os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    start = plain(start)
     if is_secret(PurePath(os.path.abspath(path)).parts) or is_secret(PurePath(real).parts):
         return True
     if real == start:  # no link on the way: the usual case, and the walk is slow
