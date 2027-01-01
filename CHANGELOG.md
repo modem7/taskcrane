@@ -21,7 +21,7 @@ The worker changes need a worker upgraded with `install.sh --upgrade`.
 - After a key of the build cap is removed, your own limit on `app.slice` counts again. On a worker that had the cap under an earlier release, this can take a restart of the user manager, for example a reboot.
 - `cpus` and `build_cpus` with more than 9 decimals work: the rest is cut off.
 - A call's waits for Docker and systemd end with the call's own time limit.
-- A job no longer waits while its project's cache is measured, and a job that removes files meanwhile no longer causes a "cannot measure the dependency cache" message.
+- A job no longer waits while its project's cache is measured, and a job that is still removing files then no longer causes a "cannot measure the dependency cache" message. One that has just ended still can; the cache is kept.
 - `end` tries up to 3 times, 1 second apart, when another call is removing the same containers, network or images.
 - `--uninstall` removes the `at` jobs of `worker`. If the account was deleted by hand first, it also finds processes under the ids that the installer noted, and leaves containers of the machine's own Docker alone.
 - A cache limit set after an installer run that broke off no longer gets a wrong file mode.

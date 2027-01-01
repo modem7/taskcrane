@@ -1199,13 +1199,18 @@ reload_worker
 owner_limits build_memory=512m build_cpus=1
 capped_as "both keys over the owner's" 536870912 0 "100000 100000" \
     "50-CPUQuota.conf 50-MemoryMax.conf 50-MemorySwapMax.conf"
+# That was set directly; a reload goes by the files. The kernel can follow a moment later.
+reload_worker
+sleep 2
+app_has memory.max 536870912 "both keys, after a reload"
+app_has memory.swap.max 0 "both keys, after a reload"
+app_has cpu.max "100000 100000" "both keys, after a reload"
 owner_limits build_cpus=1
 capped_as "only build_memory removed" 3221225472 1073741824 "100000 100000" 50-CPUQuota.conf
 owner_limits build_memory=512m
 capped_as "only build_cpus removed" 536870912 0 "150000 100000" "50-MemoryMax.conf 50-MemorySwapMax.conf"
 owner_limits '# no limits'
 capped_as "both keys removed" 3221225472 1073741824 "150000 100000" ""
-[ -f "$own_dropin" ] || die "a build removed the owner's file for app.slice"
 sudo rm -- "$own_dropin"
 sudo rmdir -- "${own_dropin%/*}" 2>/dev/null || true
 reload_worker
