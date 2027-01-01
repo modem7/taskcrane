@@ -51,6 +51,7 @@ import io
 import json
 import ntpath
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -1479,6 +1480,7 @@ MCP_META = "io.modelcontextprotocol/"
 MCP_BATCHES = "2025-03-26"  # the one version with JSON-RPC batches; it requires them
 MCP_OUTPUT_CHARS = 30000
 MCP_OUTPUT_BYTES = 4 * MCP_OUTPUT_CHARS + 4  # what they take at most, in UTF-8
+MCP_LIST_CHARS = 3000  # of each list of names in a report
 MCP_DRAIN_SECONDS = 5  # for the end of a child's output, once it has exited
 MCP_PROGRESS_SECONDS = 10
 MCP_KILL_SECONDS = 150  # for a cancelled call to end its session, which may take 120
@@ -1576,14 +1578,22 @@ def mcp_tools(secrets: bool) -> list[dict]:
 
 def mcp_roots(given: list[str] | None, start: Path) -> list[str]:
     """The folders that tools may name, with links resolved: the `--root` options,
-    else `start`, unless that is as wide as a home folder or a drive."""
+    else `start`, unless that is a drive, a home folder or a folder above one."""
+    def is_root(folder: Path) -> bool:
+        try:
+            return os.path.samefile(root, folder)
+        except OSError:  # it does not exist
+            return False
+
     if not given:
         root = os.path.realpath(start)
         try:
-            home = os.path.samefile(root, Path.home())
+            home = Path.home()
+            real = Path(os.path.realpath(home))
+            wide = [home, *home.parents, real, *real.parents]
         except (OSError, RuntimeError):  # there is no home folder
-            home = False
-        if home or os.path.dirname(root) == root:
+            wide = []
+        if os.path.dirname(root) == root or any(map(is_root, wide)):
             raise Failure(f"the server started in {show_path(root)}, which is too wide a "
                           "folder for the tools; pass --root DIR")
         return [root]
@@ -1606,10 +1616,17 @@ def inside_roots(value: str, base: str, roots: list[str]) -> str:
         except ValueError:  # another drive
             return False
 
+    def share(path: str) -> str:
+        return os.path.normcase(os.path.splitdrive(path)[0])
+
+    path = os.path.join(base, value)
     try:
-        path = os.path.realpath(os.path.join(base, value))
+        # Windows signs in to the host of a `\\host\share` that it is asked about, and
+        # `\\?\` can spell one too: look only at a share that a root is on.
+        known = not share(path).startswith("\\\\") or share(path) in map(share, roots)
+        path = os.path.realpath(path) if known else ""
         # Windows reads some names, such as `.. `, in another way the second time.
-        if path == os.path.realpath(path) and any(holds(root, path) for root in roots):
+        if known and path == os.path.realpath(path) and any(holds(r, path) for r in roots):
             return path
     except (OSError, ValueError):  # no such drive, a NUL
         pass
@@ -1632,6 +1649,9 @@ def tool_argv(name: str, arguments: dict,
         _check_type(key, value, properties[key])
     cwd = inside_roots(arguments.get("project") or server.roots[0], server.roots[0],
                        server.roots)
+    # The same folder by the names it was given, with links not resolved.
+    named = os.path.join(os.path.abspath((server.root or ["."])[0]),
+                         arguments.get("project") or "")
 
     argv = []
     for key in ("host", "image", "timeout", "backend"):
@@ -1652,6 +1672,20 @@ def tool_argv(name: str, arguments: dict,
         if key in arguments:  # an empty one means the same as none, or `cwd`
             value = arguments[key] and inside_roots(arguments[key], cwd, server.roots)
             argv.append(f"--{key}={value}")
+    sends = name in ("run", "put") or (name == "docker" and "id" not in arguments)
+    if sends and not arguments.get("include_secrets"):
+        # The child gets the real path, so it cannot see that a link was called `.ssh`.
+        src = os.path.abspath(os.path.join(named, arguments.get("src", "")))
+        if is_secret(Path(src, "file").parts):
+            raise Failure(f"{src!r} is in a .ssh folder: nothing in it is sent without "
+                          "include_secrets")
+    if "dest" in arguments:
+        # A hook that a job puts there would run on this machine.
+        paths = (os.path.abspath(os.path.join(named, arguments["dest"])),
+                 os.path.join(cwd, value))
+        if any(is_git_name(part) for path in paths for part in re.split(r"[/\\]", path)):
+            raise Failure(f"dest {arguments['dest']!r} is in a .git folder, where a tool "
+                          "may not write")
     argv += [f"--only={pattern}" for pattern in arguments.get("only", [])]
     if arguments.get("changed"):
         argv.append("--changed")
@@ -1758,6 +1792,33 @@ def mcp_output(output: Capture) -> str:
     return f"[{hidden} earlier bytes not shown]\n{text}" if hidden else text
 
 
+def _first_names(names: list[str]) -> list[str]:
+    size = 0
+    for count, name in enumerate(names):
+        size += len(json.dumps(name)) + 1
+        if size > MCP_LIST_CHARS:
+            return names[:count]
+    return names
+
+
+def mcp_report(data: bytes) -> str:
+    """The child's --json, with its lists of names cut: a job chooses how many
+    there are. Empty if the child did not finish it."""
+    try:
+        report = json.loads(data)
+        fetched, skipped = report["fetched"], report["skipped"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+    report["fetched"] = _first_names(fetched)
+    report["skipped"] = {why: _first_names(names) for why, names in skipped.items()}
+    if left := len(fetched) - len(report["fetched"]):
+        report["fetched_left_out"] = left
+    if cut := {why: left for why, names in skipped.items()
+               if (left := len(names) - len(report["skipped"][why]))}:
+        report["skipped_left_out"] = cut
+    return json.dumps(report, separators=(",", ":"))
+
+
 def _exit_line(text: str, code: int) -> str:
     gap = "\n" if text and not text.endswith("\n") else ""
     return f"{text}{gap}exit code: {code}"
@@ -1798,7 +1859,7 @@ def run_tool(name: str, arguments: dict, server: argparse.Namespace, progress=No
         for pipe in filter(None, (output, report)):
             pipe.join(MCP_DRAIN_SECONDS)  # a process it left behind may hold the pipe
         text = mcp_output(output)
-        summary = report.data.decode("utf-8", "replace").strip() if report else ""
+        summary = mcp_report(bytes(report.data)) if report else ""
     except Failure as exc:
         why, code = str(exc), exc.code
     except (OSError, ValueError) as exc:  # no such folder, a NUL or a lone surrogate
@@ -1825,7 +1886,15 @@ def mcp_emit(stream, data: bytes) -> None:
         os.close(null)
 
 
+def mcp_stdin():
+    """The client's lines. Not through sys.stdin: a thread reads them, and Python
+    could not close that one while the thread waits for a line."""
+    return open(sys.stdin.fileno(), "rb", closefd=False)
+
+
 def mcp_log(text: str) -> None:
+    if sys.stderr is None:  # started without one
+        return
     mcp_emit(sys.stderr, f"linux-run: {clean(text, 1000)}\n".encode())
 
 
@@ -1839,27 +1908,55 @@ class McpServer:
         self.lock = threading.Lock()  # for stdout
         self.threads: list[threading.Thread] = []
         self.calls: list[McpCall] = []  # those that run
+        self.lines: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()  # None: the end
+        self.code = 0
 
     def serve(self) -> int:
-        """Read messages, one per line, from stdin until it closes; then interrupt
-        the calls that run and wait for them. Nothing else may reach stdout."""
-        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
-            # A child would inherit that and could not be interrupted. A handler is
-            # not inherited, and this one ignores the signal here as before.
-            signal.signal(signal.SIGINT, lambda *_: None)
-        code = 0
+        """Handle messages, one per line, from stdin until it closes or a signal
+        comes; then interrupt the calls that run and wait for them. Nothing else may
+        reach stdout."""
+        old = {}
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            if number := getattr(signal, name, None):
+                old[number] = signal.getsignal(number)
+                # A child would inherit an ignored signal and could not be interrupted.
+                # A handler is not inherited, so ignore the signal with one.
+                signal.signal(number, (lambda *_: None) if old[number] is signal.SIG_IGN
+                              else self.stop)
         try:
-            for line in sys.stdin.buffer:
+            threading.Thread(target=self.read, daemon=True).start()
+            while not self.code:
+                try:
+                    # Not for ever: Windows runs a handler only when this returns.
+                    line = self.lines.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
                 if line.strip():
                     self.threads = [t for t in self.threads if t.is_alive()]
                     self.line(line)
-        except KeyboardInterrupt:
-            code = 130
-        for call in list(self.calls):
-            call.cancel()
-        for thread in self.threads:
-            thread.join()
-        return code
+            for call in list(self.calls):
+                call.cancel()
+            for thread in self.threads:
+                thread.join()
+        finally:
+            for number, handler in old.items():
+                signal.signal(number, handler)
+        return self.code
+
+    def stop(self, *_) -> None:
+        """A signal's handler. It raises nothing, so that no second signal can keep
+        a call from being cancelled."""
+        self.code = 130
+        self.lines.put(None)
+
+    def read(self) -> None:
+        try:
+            for line in mcp_stdin():
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
 
     def write(self, message: dict | list) -> None:
         # ASCII, and bytes: no "\r\n" on Windows

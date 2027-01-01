@@ -3397,25 +3397,37 @@ def request(ident, method, **params):
     return {"jsonrpc": "2.0", "id": ident, "method": method, "params": params}
 
 
-class Stdin:
-    """The client's end stays open until every call is answered."""
+def client_end(monkeypatch, lines, timers: bool = True) -> None:
+    """What the server reads: its client's end stays open until every line is
+    handled and every call is answered."""
+    handled = []
+    handle = lr.McpServer.line
 
-    def __init__(self, lines):
-        self.lines = lines
+    def line(self, data):
+        handle(self, data)
+        handled.append(data)
 
-    @property
-    def buffer(self):
+    def stdin():
         idle = set(threading.enumerate())
-        yield from self.lines
-        while set(threading.enumerate()) - idle:
+        count = 0
+        for data in lines:
+            yield data
+            count += bool(data.strip())
+        while len(handled) < count or [
+                t for t in set(threading.enumerate()) - idle
+                if timers or not isinstance(t, threading.Timer)]:
             time.sleep(0.01)
+
+    monkeypatch.setattr(lr.McpServer, "line", line)
+    monkeypatch.setattr(lr, "mcp_stdin", stdin)
 
 
 def serve(monkeypatch, capfd, *messages, argv=("mcp",)) -> list:
-    monkeypatch.setattr(sys, "stdin", Stdin([
-        m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n" for m in messages]))
-    capfd.readouterr()
-    assert lr.main(list(argv)) == 0
+    with monkeypatch.context() as patch:
+        client_end(patch, [m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n"
+                           for m in messages])
+        capfd.readouterr()
+        assert lr.main(list(argv)) == 0
     return [json.loads(line) for line in capfd.readouterr().out.splitlines()]
 
 
@@ -3739,12 +3751,13 @@ def test_mcp_output_is_bounded_and_not_on_disk(monkeypatch):
 def test_mcp_two_full_pipes_do_not_block(monkeypatch):
     child(monkeypatch, "for _ in range(30):\n"
                        "    os.write(2, b'e' * 100000)\n"
-                       "    os.write(1, b'r' * 100000)\n"
+                       "    os.write(1, b' ' * 100000)\n"
+                       "print('{\"fetched\":[],\"skipped\":{}}')\n"
                        "sys.exit(4)")
     result = lr.run_tool("run", {"command": ["x"]}, server_args())
     output, report = texts(result)
     assert output == f"[{3000000 - 30000} earlier bytes not shown]\n" + "e" * 30000
-    assert report == "r" * 3000000 and result["isError"] is True
+    assert report == '{"fetched":[],"skipped":{}}' and result["isError"] is True
 
 
 def test_mcp_a_process_that_keeps_the_pipe_does_not_block(monkeypatch):
@@ -3857,12 +3870,22 @@ def test_mcp_roots_default_refuses_home_and_drive_root(tmp_path, monkeypatch, ca
     folder_link(tmp_path / "link", home)
     for var in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(var, str(home))
-    for start in (home, tmp_path / "link", Path(home.anchor)):
+    for start in (home, tmp_path / "link", tmp_path, home.parent.parent, Path(home.anchor)):
         with pytest.raises(lr.Failure, match="--root"):
             lr.mcp_roots(None, start)
         assert lr.mcp_roots([str(start)], tmp_path) == [os.path.realpath(start)]
     assert lr.mcp_roots(None, home / "project")
-    monkeypatch.chdir(home)
+    (tmp_path / "beside").mkdir()
+    assert lr.mcp_roots(None, tmp_path / "beside")
+    # A home that is a link, or does not exist yet: the folders above it count.
+    (tmp_path / "links").mkdir()
+    folder_link(tmp_path / "links" / "me", home)
+    for name in ("links/me", "links/nobody"):
+        for var in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(var, str(tmp_path / name))
+        with pytest.raises(lr.Failure, match="--root"):
+            lr.mcp_roots(None, tmp_path / "links")
+    monkeypatch.chdir(tmp_path / "links")
     code, out, err = run(capfd, "mcp")
     assert (code, out) == (2, "") and "--root" in err
 
@@ -4114,38 +4137,181 @@ def test_mcp_stdin_close_ends_the_session(worker, shim, tmp_path, monkeypatch, n
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", verb, "end"]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
-def test_mcp_ctrl_c_on_the_server_interrupts_each_call_once(worker, shim, tmp_path, monkeypatch):
-    """A terminal sends Ctrl-C to the whole process group: the calls are not in it."""
+@pytest.mark.parametrize("name", ["SIGBREAK"] if os.name == "nt" else ["SIGINT", "SIGTERM"])
+def test_mcp_a_signal_to_the_server_interrupts_each_call_once(worker, shim, tmp_path, monkeypatch,
+                                                              name):
+    """Also while the client keeps stdin open. A terminal signals the server's whole
+    process group: the calls are not in it."""
     monkeypatch.setenv("FAKE_JOB_SLOW", "50")
     project = tmp_path / "proj"
     project.mkdir()
-    with McpClient(shim, project, process_group=0) as client:
+    now = tmp_path / "signal-now"
+    if os.name == "nt":  # only a process on the server's console can send Ctrl-Break
+        sender = tmp_path / "sender.py"
+        sender.write_text(
+            "import os, signal, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, {str(shim)!r}, 'mcp'],\n"
+            "                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)\n"
+            f"while not os.path.exists({str(now)!r}): time.sleep(0.05)\n"
+            "for _ in range(2):\n"
+            "    p.send_signal(signal.CTRL_BREAK_EVENT)\n"
+            "    time.sleep(0.1)\n"
+            "sys.exit(p.wait())\n")
+        client = McpClient(sender, project)
+    else:
+        client = McpClient(shim, project, process_group=0)
+    with client:
         client.send(request(1, "tools/call", name="run", arguments=JOB))
         wait_for(worker / "job-started")
-        os.killpg(client.proc.pid, signal.SIGINT)
+        began = time.monotonic()
+        now.touch()
+        if os.name != "nt":
+            for _ in range(2):
+                os.killpg(client.proc.pid, getattr(signal, name))
+                time.sleep(0.1)
         assert client.proc.wait(30) == 130
+        assert time.monotonic() - began < 15
         assert client.proc.stderr.read() == b"" == client.proc.stdout.read()
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", "exec", "end"]
 
 
+def test_mcp_signal_handlers_are_put_back(monkeypatch, capfd):
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    serve(monkeypatch, capfd, request(1, "ping"))
+    assert before == {s: signal.getsignal(s) for s in before}
+
+
+def test_mcp_log_without_stderr(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", None)
+    lr.mcp_log("x")
+    call = lr.McpCall()
+    call.child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    call.kill()
+    assert call.child.wait(20) != 0
+
+
+@pytest.mark.parametrize("server,given", [([], {}), (["--allow-secrets"], {}),
+                                          (["--allow-secrets"], {"include_secrets": False})])
+@pytest.mark.parametrize("arguments", [
+    {"src": ".ssh"}, {"src": ".SSH" if os.name == "nt" else "sub/../.ssh"}, {"src": ".ssh/deep"},
+    {"project": ".ssh"}, {"project": ".ssh", "src": "deep"}, {"project": "sub", "src": "../.ssh"},
+])
+def test_mcp_a_link_named_ssh_sends_nothing(worker, shim, tmp_path, server, given, arguments):
+    """The command line holds back what it reaches through `.ssh`, whatever the
+    folder behind that name is called."""
+    for name in ("sub", "keys/deep"):
+        (tmp_path / name).mkdir(parents=True)
+    for name in ("keys/id_rsa", "keys/deep/id_rsa"):
+        (tmp_path / name).write_text("KEY")
+    folder_link(tmp_path / ".ssh", tmp_path / "keys")
+    options = server_args("mcp", "--root", str(tmp_path), *server)
+    for tool, rest in (("run", {"command": ["true"]}), ("docker", {"args": ["images"]}),
+                       ("put", {"id": SID})):
+        result = lr.run_tool(tool, {**rest, **arguments, **given}, options)
+        assert result["isError"] and ".ssh" in texts(result)[0]
+    assert calls(worker) == []
+    if server:  # the user's word, both times
+        asked = lr.run_tool("run", {"command": ["true"], "include_secrets": True,
+                                    "dest": str(tmp_path / "out"), **arguments}, options)
+        assert asked["isError"] is False and list((tmp_path / "out").rglob("id_rsa"))
+
+
+def test_mcp_a_root_named_ssh_sends_nothing(worker, shim, tmp_path):
+    (tmp_path / "keys").mkdir()
+    (tmp_path / "keys" / "id_rsa").write_text("KEY")
+    folder_link(tmp_path / ".ssh", tmp_path / "keys")
+    result = lr.run_tool("run", JOB, server_args("mcp", "--root", str(tmp_path / ".ssh")))
+    assert result["isError"] and calls(worker) == []
+
+
+@pytest.mark.parametrize("arguments", [
+    {"dest": ".git"}, {"dest": ".git/hooks"}, {"dest": ".GIT/new"}, {"dest": "sub/.git/x"},
+    {"dest": "git~1"}, {"dest": "hooks"}, {"dest": "hooks/new"}, {"dest": "{top}/.git/hooks"},
+    {"project": ".git", "dest": "hooks"}, {"project": ".git", "dest": "."},
+    {"project": ".git", "dest": ""}, {"project": "sub", "dest": "../.git"},
+    {"dest": "named/.git"},
+])
+@pytest.mark.parametrize("tool,rest", [
+    ("run", {"command": ["true"]}), ("get", {"id": SID}), ("docker", {"args": ["images"]}),
+])
+def test_mcp_dest_in_a_git_folder_is_refused(worker, tmp_path, monkeypatch, tool, rest, arguments):
+    for name in (".git/hooks", "sub", "named", "plain"):
+        (tmp_path / name).mkdir(parents=True)
+    folder_link(tmp_path / "hooks", tmp_path / ".git" / "hooks")
+    folder_link(tmp_path / "named" / ".git", tmp_path / "plain")
+    monkeypatch.setattr(lr.subprocess, "Popen", raising(AssertionError("a process")))
+    arguments = {k: v.replace("{top}", str(tmp_path)) for k, v in arguments.items()}
+    result = lr.run_tool(tool, {**rest, **arguments}, server_args("mcp", "--root", str(tmp_path)))
+    assert result["isError"] and "a .git folder" in texts(result)[0]
+    for fine in ("git", ".github", "sub/.gitignore.d", ".git/../out"):
+        lr.tool_argv(tool, {**rest, "dest": fine}, server_args("mcp", "--root", str(tmp_path)))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC and device paths")
+@pytest.mark.parametrize("value", [
+    "\\\\evil\\share", "//evil/share/x", "\\/evil/share", "\\\\evil", "\\\\\\evil\\share",
+    "\\\\?\\UNC\\evil\\share", "//?/UNC/evil/share", "\\\\.\\UNC\\evil\\share", "\\\\.\\pipe\\x",
+    "\\\\?\\C:\\", "\\\\?\\GLOBALROOT\\Device\\Mup\\evil\\share",
+])
+@pytest.mark.parametrize("key", ["project", "src", "dest"])
+def test_mcp_unc_and_device_paths_are_refused_unread(tmp_path, monkeypatch, key, value):
+    """To look at `\\\\host\\share` is to sign in to that host."""
+    seen = []
+    real = os.path.realpath
+    server = server_args("mcp", "--root", str(tmp_path))
+    monkeypatch.setattr(lr.os.path, "realpath", lambda p, **k: seen.append(p) or real(p, **k))
+    with pytest.raises(lr.Failure, match="outside the folders"):
+        lr.tool_argv("run", {"command": ["true"], key: value}, server)
+    assert all("evil" not in p and not p.startswith(("\\\\", "//")) for p in seen)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC paths")
+def test_mcp_a_root_on_a_share_works(monkeypatch):
+    monkeypatch.setattr(lr.os.path, "realpath", lambda p, **k: os.path.normpath(p))
+    roots = ["\\\\nas\\work\\proj", "C:\\x"]
+    for value in ("sub", "\\\\nas\\work\\proj\\sub", "//NAS/Work/proj/sub", "C:\\x\\y"):
+        assert lr.inside_roots(value, roots[0], roots).lower().endswith(("proj\\sub", "x\\y"))
+    for value in ("..", "\\\\nas\\other\\proj", "\\\\nas\\work\\", "\\\\nas2\\work\\proj"):
+        with pytest.raises(lr.Failure, match="outside the folders"):
+            lr.inside_roots(value, roots[0], roots)
+
+
+def test_mcp_report_lists_are_cut(monkeypatch, capfd):
+    names = [f"out/é{i:06}" for i in range(5000)]
+    report = {"exit_code": 0, "stage": "done", "error": None, "fetched": names,
+              "skipped": {"link": names, "git": ["a"], "head": ["x" * 9000]}, "end_error": None}
+    child(monkeypatch, f"import json\nnames = [f'out/é{{i:06}}' for i in range(5000)]\n"
+                       f"print(json.dumps({{**{ {**report, 'fetched': 0, 'skipped': 0}!r}, "
+                       "'fetched': names, 'skipped': {'link': names, 'git': ['a'], "
+                       "'head': ['x' * 9000]}}))")
+    text = texts(lr.run_tool("run", JOB, server_args()))[1]
+    got = json.loads(text)
+    assert len(text) < 3 * lr.MCP_LIST_CHARS and lr.MCP_LIST_CHARS <= 5000
+    kept, linked = len(got["fetched"]), len(got["skipped"]["link"])
+    assert got["fetched"] == names[:kept] and kept > 50
+    assert got["skipped"] == {"link": names[:linked], "git": ["a"], "head": []}
+    assert got["fetched_left_out"] == 5000 - kept
+    assert got["skipped_left_out"] == {"link": 5000 - linked, "head": 1}
+    assert {k: got[k] for k in ("exit_code", "stage", "error", "end_error")} == {
+        k: report[k] for k in ("exit_code", "stage", "error", "end_error")}
+
+    # A short report is passed on as it is; half a report is not passed on.
+    child(monkeypatch, """print('{"fetched":["a"],"skipped":{}}')""")
+    assert texts(lr.run_tool("run", JOB, server_args()))[1] == '{"fetched":["a"],"skipped":{}}'
+    child(monkeypatch, """print('{"fetched":["a",')""")
+    assert texts(lr.run_tool("run", JOB, server_args())) == ["exit code: 0"]
+
+
 def cancelled_call(monkeypatch, capfd, ready: Path) -> list:
     """A call that is cancelled once its child has made the file, then a ping."""
-    class Client(Stdin):
-        @property
-        def buffer(self):
-            idle = set(threading.enumerate())
-            yield json.dumps(request(1, "tools/call", name="doctor",
-                                     _meta={"progressToken": 1})).encode()
-            wait_for(ready)
-            yield (b'{"jsonrpc":"2.0","method":"notifications/cancelled",'
-                   b'"params":{"requestId":1}}')
-            yield b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
-            while [t for t in set(threading.enumerate()) - idle
-                   if not isinstance(t, threading.Timer)]:
-                time.sleep(0.01)
+    def lines():
+        yield json.dumps(request(1, "tools/call", name="doctor",
+                                 _meta={"progressToken": 1})).encode()
+        wait_for(ready)
+        yield b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}'
+        yield b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
 
-    monkeypatch.setattr(sys, "stdin", Client([]))
+    client_end(monkeypatch, lines(), timers=False)
     capfd.readouterr()
     assert lr.main(["mcp"]) == 0
     return [json.loads(line) for line in capfd.readouterr().out.splitlines()]
