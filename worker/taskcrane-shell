@@ -302,6 +302,14 @@ drop_old() { # KEY
     fi
 }
 
+# True when a running container has the cache: one can outlive the call that held the lock
+# for it. Without an answer from docker within DOCKER_SECONDS, the lock alone counts.
+cache_mounted() { # KEY
+    local running deadline=${deadline:-$((SECONDS + DOCKER_SECONDS))}
+    running=$(bounded "$DOCKER" ps -q --filter "label=taskcrane-cache=$1" 2>/dev/null) || return 1
+    [ -n "$running" ]
+}
+
 # Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
 # could not be done, and stderr says why. The lock files stay: a new one beside a
 # lock that is still held would let a job in. KEY is renamed first, so that a
@@ -317,22 +325,27 @@ empty_cache() ( # KEY [GB]
     if [ -n "${2:-}" ]; then
         flock -n -x "$cache_fd" || exit 1
         # Measuring can take long, so first without the locks: a new job need not wait
-        # and a clear is not refused. What counts is the size under the lock.
+        # and a clear is not refused. What counts is the second size, which is taken with
+        # the lock shared: a new job need not wait for that either, and then the cache
+        # stays. Another clear waits for $old_fd.
         flock -u "$cache_fd"
         flock -u "$old_fd"
         ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
         # Again: another call can have left one meanwhile.
         drop_old "$1" || exit 2
-    fi
-    flock -n -x "$cache_fd" || exit 1
-    [ -d "$cache" ] || exit 0
-    if [ -n "${2:-}" ]; then
+        flock -n -s "$cache_fd" || exit 1
+        [ -d "$cache" ] || exit 0
         if ! kb=$(cache_kb "$cache"); then
             echo "taskcrane-shell: cannot measure the dependency cache $1" >&2
             exit 2
         fi
         [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
     fi
+    flock -n -x "$cache_fd" || exit 1
+    [ -d "$cache" ] || exit 0
+    ! cache_mounted "$1" || exit 1
+    # After a job, and no time left: not on doubt, the reaper sees to it.
+    [[ -z ${deadline:-} || $SECONDS -lt $deadline ]] || exit 1
     if ! mv -T -- "$cache" "$cache.old"; then
         echo "taskcrane-shell: cannot remove the dependency cache $1" >&2
         exit 2
@@ -356,7 +369,7 @@ check_key() { [[ ${1:-} =~ ^[0-9a-f]{32}$ ]] || die "bad cache key"; }
 
 # Makes a project's cache if it is missing, and holds its lock (shared, in $cache_fd)
 # so that nobody empties it. Docker inherits the lock, as in take_lock.
-# Sets $cache_opts for docker run.
+# Sets $cache_opts for docker run, with the label that cache_mounted looks for.
 use_cache() { # KEY SECONDS
     local rc=0
     find_cache "$1" || exit 2
@@ -370,7 +383,7 @@ use_cache() { # KEY SECONDS
     [ "$rc" -eq 0 ] || die "cannot lock the dependency cache"
     mkdir -p -- "$cache"
     # uv would otherwise warn that it cannot hard-link out of a mount.
-    cache_opts=(-v "$cache:/cache"
+    cache_opts=(--label "taskcrane-cache=$1" -v "$cache:/cache"
         -e XDG_CACHE_HOME=/cache -e PIP_CACHE_DIR=/cache/pip
         -e UV_CACHE_DIR=/cache/uv -e UV_LINK_MODE=copy
         -e npm_config_cache=/cache/npm)
@@ -803,9 +816,9 @@ require_egress() {
     [ "$egress" != down ] || die "egress rules are not loaded"
 }
 
-# A label of ours on a job's container would hide it from `end`.
+# A label of ours on a job's container would hide it from `end`, or keep a cache in use.
 check_label() {
-    [[ $1 != taskcrane-session && $1 != taskcrane-session=* ]] || die "docker label $1 is not allowed"
+    [[ ! $1 =~ ^taskcrane-(session|cache)(=|$) ]] || die "docker label $1 is not allowed"
 }
 
 # `docker run` options up to the image; what follows the image is the
@@ -1294,14 +1307,18 @@ session_network() { # LIMIT CALLED
 }
 
 # One that a container still uses stays, for the call that has the container or the reaper.
+# The time for the removal is what the list has left.
 remove_network() {
-    brief_docker network ls -q --filter "label=taskcrane-session=$id" |
-        xargs -r timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" network rm >/dev/null 2>&1 || true
+    local ids
+    ids=$(brief_docker network ls -q --filter "label=taskcrane-session=$id") || return 1
+    [ -n "$ids" ] || return 0
+    printf '%s\n' "$ids" |
+        xargs timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" network rm >/dev/null 2>&1
 }
 
 # For a call that exits: `end` does not wait, so it can have come before this call made
 # the network, or while a container was on it.
-remove_ended_network() { [ -d "$ROOT/$id" ] || remove_network; }
+remove_ended_network() { [ -d "$ROOT/$id" ] || remove_network || true; }
 
 # Sets $name for a container that is removed when this shell exits. Removing by
 # name also covers the client going away mid-job. With its unnamed volumes (-v), as
@@ -1317,8 +1334,32 @@ container_name() {
 # The same for all containers of a session, which are docker run's when the caller has
 # the session's lock alone.
 remove_containers() {
-    brief_docker ps -aq --filter "label=taskcrane-session=$id" |
-        xargs -r timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" rm -f -v >/dev/null 2>&1 || true
+    local ids
+    ids=$(brief_docker ps -aq --filter "label=taskcrane-session=$id") || return 0
+    [ -n "$ids" ] || return 0
+    printf '%s\n' "$ids" |
+        xargs timeout -s KILL "$(within "$DOCKER_SECONDS")" "$DOCKER" rm -f -v >/dev/null 2>&1 || true
+}
+
+# For `end`, which does not wait for other calls: one of them, or the reaper, can be removing
+# the same thing at this moment. Up to 3 tries, 1 s apart, but none after DOCKER_SECONDS:
+# the client waits 2 minutes for `end`. Only the last try's messages are shown.
+retry() { # FUNCTION
+    local try err rc begun=$SECONDS
+    for try in 1 2 3; do
+        rc=0
+        err=$("$1" 2>&1) || rc=$?
+        [[ $rc -ne 0 && $try -lt 3 && $((SECONDS - begun)) -lt $DOCKER_SECONDS ]] || break
+        sleep 1
+    done
+    [ -z "$err" ] || echo "$err" >&2
+    return "$rc"
+}
+end_containers() {
+    "$DOCKER" ps -aq --filter "label=taskcrane-session=$id" | xargs -r "$DOCKER" rm -f -v >/dev/null
+}
+end_images() {
+    "$DOCKER" images -a -q --filter "label=taskcrane-session=$id" | xargs -r "$DOCKER" rmi -f >/dev/null
 }
 
 # Prints what is left of a call's limit after waiting, at least 1. The client
@@ -1566,9 +1607,9 @@ end)
         mv -T -- "$ROOT/$id" "$ROOT/$id.ending"
     fi
     rm -f -- "${ROOT:?}/${id:?}.lock"
-    "$DOCKER" ps -aq --filter "label=taskcrane-session=$id" | xargs -r "$DOCKER" rm -f -v >/dev/null
-    remove_network
-    "$DOCKER" images -a -q --filter "label=taskcrane-session=$id" | xargs -r "$DOCKER" rmi -f >/dev/null
+    retry end_containers
+    retry remove_network || true
+    retry end_images
     remove_session_images
     # The old name too: docker makes it when a container starts at this moment.
     for dir in "${ROOT:?}/${id:?}" "${ROOT:?}/${id:?}.ending"; do
@@ -1585,6 +1626,10 @@ cache-clear)
         # Of the folder itself: it may be a link.
         find_cache all || exit 2
         keys=$(cache_keys)
+        # A docker that hangs is waited for here, and then hardly for each cache.
+        begun=$SECONDS
+        brief_docker ps -q >/dev/null 2>&1 </dev/null || true
+        [ $((SECONDS - begun)) -lt "$DOCKER_SECONDS" ] || DOCKER_SECONDS=1
     else
         check_key "$key"
         keys=$key

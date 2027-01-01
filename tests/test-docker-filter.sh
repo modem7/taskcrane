@@ -46,8 +46,10 @@ ln -s b/c/d "$tmp/work/$id/a"
 # after it, with its session label in it; running containers are in "running".
 # With HOLD=x a run or build (or the command in HOLD_ON) says started.x and goes
 # on once release.x is there. The command in HANG never answers. A network is a file
-# in net, with its session label in it.
-mkdir "$tmp/img" "$tmp/ctr" "$tmp/net" "$tmp/cgroup" "$tmp/control" "$tmp/owner"
+# in net, with its session label in it. The first BUSY_TIMES calls of the command in BUSY
+# fail. A list of containers or networks takes LATE seconds once the file "late" is there,
+# which a run, or a network for NET_ENDS, makes. The containers with the cache KEY are in mounts/KEY.
+mkdir "$tmp/img" "$tmp/ctr" "$tmp/net" "$tmp/mounts" "$tmp/cgroup" "$tmp/control" "$tmp/owner"
 : >"$tmp/running"
 : >"$tmp/labelled"
 : >"$tmp/all"
@@ -56,6 +58,17 @@ cat >"$tmp/bin/docker" <<'STUB'
 #!/bin/bash
 echo "$*" >>"$HOME/calls"
 [[ -z ${HANG:-} || "$* " != "$HANG "* ]] || exec sleep 60
+if [[ -n ${BUSY:-} && "$* " == "$BUSY "* && $(grep -c "^$BUSY " "$HOME/calls") -le $BUSY_TIMES ]]; then
+    echo "Error response from daemon: removal of container x is already in progress" >&2
+    exit 1
+fi
+if [ -n "${LATE:-}" ]; then
+    [ "$1" != run ] || : >"$HOME/late"
+    if [[ -e $HOME/late && "$1 $2" =~ ^(ps -aq|network ls)$ ]]; then
+        sleep "$LATE"
+        [ "$1" != ps ] || { echo late-one; exit 0; }
+    fi
+fi
 if [[ -n ${HOLD:-} && " ${HOLD_ON:-run build} " == *" $1 "* ]]; then
     : >"$HOME/started.$HOLD"
     for _ in {1..200}; do [ -e "$HOME/release.$HOLD" ] || sleep 0.1; done
@@ -90,6 +103,12 @@ case "$1" in
         echo "${INFO-29.0.0|systemd|true|true|true}"
         exit "${INFO_FAILS:-0}" ;;
     ps)
+        if [[ $* == *label=taskcrane-cache=* ]]; then
+            [ -z "${MOUNTS_FAIL:-}" ] || exit 1
+            key=${*: -1}
+            cat "$HOME/mounts/${key#label=taskcrane-cache=}" 2>/dev/null
+            exit 0
+        fi
         # Whether docker is there: the next line of "pings" says how it goes, or it is.
         if [ "$*" = "ps -q" ] && [ -s "$HOME/pings" ]; then
             read -r ping <"$HOME/pings"
@@ -115,6 +134,7 @@ case "$1" in
                 done ;;
             create)
                 [ -z "${NET_ENDS:-}" ] || mv "$HOME/work/$NET_ENDS" "$HOME/work/$NET_ENDS.ending"
+                [[ -z ${NET_ENDS:-} || -z ${LATE:-} ]] || : >"$HOME/late"
                 # Another call makes it first.
                 [ -z "${NET_RACE:-}" ] || echo "${4#*=}" >"$HOME/net/$name"
                 [ -z "${NET_FAILS:-}" ] || { echo "all predefined address pools have been fully subnetted" >&2; exit 1; }
@@ -308,6 +328,8 @@ check deny run -l taskcrane-session=other img
 check deny run -ltaskcrane-session=other img
 check deny run --label=taskcrane-session img
 check deny run --label taskcrane-session=x img
+check deny run --label=taskcrane-cache img
+check deny run -l taskcrane-cache=0123456789abcdef0123456789abcdef img
 check deny run -e
 check deny build /etc
 check deny build ..
@@ -327,6 +349,7 @@ check deny build --call=build .
 check deny build --secret id=a,src=/etc/passwd .
 check deny build --network host .
 check deny build --label taskcrane-session=other .
+check deny build --label taskcrane-cache=x .
 check allow run --label other=x img
 check allow build --label other=x .
 check deny compose up
@@ -1939,6 +1962,18 @@ sed 's/^AFTER_SECONDS=.*/AFTER_SECONDS=2/' "$shell" >"$tmp/shell3"
 for line in "put $id img 2" "exec $id img 2"; do
     HOLD=late HANG='rm -f' shell=$tmp/shell3 over 6 'exceeded 2s' "$line"
 done
+# Nor does one that hangs after a slow list get the time that the list took.
+sed 's/^AFTER_SECONDS=.*/AFTER_SECONDS=4/' "$shell" >"$tmp/shell6"
+LATE=3 HOLD=late2 HANG='rm -f' shell=$tmp/shell6 over 7 'exceeded 2s' "docker $id 2" run img
+called 'rm -f -v late-one'
+rm "$tmp/late"
+mkdir "$tmp/work/$other"
+begun=$SECONDS
+LATE=3 NET_ENDS=$other HANG='network rm' shell=$tmp/shell3 says 'no such session' "exec $other img 2"
+[ $((SECONDS - begun)) -le 5 ] || fail "removing a network took $((SECONDS - begun))s, want at most 5"
+called "network rm tc-$other"
+rm "$tmp/late"
+run_verb "end $other"
 
 # Without a word from the client, put waits less than an older client does, and
 # its container does not run for good.
@@ -2065,6 +2100,41 @@ for busy in '' 1; do
     [ "$rc" -eq 0 ] || fail "end with NET_BUSY=$busy failed (rc $rc): $out"
     [ -z "$(find "$tmp/work" -name "$other*")" ] || fail "end left: $(find "$tmp/work" -name "$other*")"
 done
+rm "$tmp/net/tc-$other"
+# Another removal can be at the same thing: end tries each up to three times.
+ends_busy() { # COMMAND TIMES WANTED-TRIES
+    mkdir -p "$tmp/work/$other"
+    runs "exec $other img"
+    echo "$cid" >"$tmp/running"
+    echo sha256:mine >"$tmp/own"
+    echo "$other" >"$tmp/img/sha256:mine" # or the stub's rmi fails
+    : >"$tmp/calls"
+    BUSY=$1 BUSY_TIMES=$2 run_verb "end $other"
+    [ "$(grep -c "^$1 " "$tmp/calls")" -eq "$3" ] || fail "end: wanted $3 times '$1': $(cat "$tmp/calls")"
+    : >"$tmp/running"
+    : >"$tmp/own"
+}
+for busy in 'rm -f -v' 'network rm' 'rmi -f'; do
+    for times in 1 2; do
+        ends_busy "$busy" "$times" $((times + 1))
+        [[ $rc -eq 0 && -z $out ]] || fail "end with '$busy' busy $times times (rc $rc): $out"
+        [ "$(nets_of)" = "$id" ] || fail "end with '$busy' busy left the networks of: $(nets_of)"
+        [ -z "$(find "$tmp/work" -name "$other*")" ] || fail "end left: $(find "$tmp/work" -name "$other*")"
+    done
+done
+for busy in 'rm -f -v' 'rmi -f'; do
+    ends_busy "$busy" 99 3
+    [[ $rc -ne 0 && $out == *'already in progress'* ]] || fail "end passed without '$busy' (rc $rc): $out"
+    [ "$(grep -c 'in progress' <<<"$out")" -eq 1 ] || fail "end said it more than once: $out"
+    run_verb "end $other"
+    [ "$rc" -eq 0 ] || fail "the next end failed (rc $rc): $out"
+done
+# One that hangs is not tried again: the client waits 2 minutes for all of it.
+mkdir "$tmp/work/$other"
+runs "exec $other img"
+begun=$SECONDS
+HANG='network rm' run_verb "end $other"
+[[ $rc -eq 0 && $((SECONDS - begun)) -lt 9 ]] || fail "end with a hanging removal (rc $rc, $((SECONDS - begun)) s): $out"
 rm "$tmp/net/tc-$other"
 # end came before the network was there, so the call that made it removes it.
 for line in "exec $other img" "docker $other 30"; do
@@ -2311,6 +2381,8 @@ session "$key"
 runs "exec $sid img"
 grep -qF -- " -v $caches/$key:/cache -e XDG_CACHE_HOME=/cache -e PIP_CACHE_DIR=/cache/pip -e UV_CACHE_DIR=/cache/uv -e UV_LINK_MODE=copy -e npm_config_cache=/cache/npm --pull never id-of-img sh -s" \
     "$tmp/calls" || fail "exec did not mount the cache: $(grep '^run' "$tmp/calls")"
+grep -q "^run .* --label taskcrane-cache=$key .* id-of-img sh -s\$" "$tmp/calls" ||
+    fail "exec did not label the container: $(grep '^run' "$tmp/calls")"
 [ -d "$caches/$key" ] || fail "exec did not make the cache"
 : >"$tmp/calls"
 runs "put $sid img"
@@ -2410,7 +2482,7 @@ run_verb "cache-clear $key"
 [ "$rc" -eq 0 ] || fail "the second cache-clear failed (rc $rc): $out"
 empty "$key"
 
-# A missing cache is fine, "all" takes every one, and docker is not used.
+# A missing cache is fine, "all" takes every one, and docker is only asked.
 run_verb "cache-clear $key"
 [ "$rc" -eq 0 ] || fail "clearing a missing cache failed (rc $rc): $out"
 fill "$key" 1
@@ -2424,7 +2496,7 @@ fill "$key" 1
 run_verb "cache-clear all"
 [ "$rc" -eq 0 ] || fail "cache-clear all failed (rc $rc): $out"
 empty "$key" "$key2"
-[ ! -s "$tmp/calls" ] || fail "cache-clear used docker: $(cat "$tmp/calls")"
+if grep -v '^ps -q' "$tmp/calls"; then fail "cache-clear used docker"; fi
 
 # While a job uses a cache, nothing removes it: not a clear, not the reaper, not
 # the end of another job of that project, which runs beside it.
@@ -2459,6 +2531,36 @@ echo 0a1b2c >"$tmp/running"
 runs "exec $sid img 30"
 has "$key"
 : >"$tmp/running"
+# Also when nobody holds its lock, for the running containers with its label.
+echo 0a1b2c >"$tmp/mounts/$key"
+fill "$key2" 1
+run_verb "cache-clear $key"
+[ "$rc" -eq 2 ] || fail "cleared a cache that a container has (rc $rc): $out"
+said "the cache $key is in use"
+has "$key"
+run_verb "cache-clear all"
+[[ $rc -eq 2 && $out != *"$key2"* ]] || fail "clear all with a container (rc $rc): $out"
+has "$key"
+empty "$key2"
+MIN_FREE_MB=999999999 reap
+has "$key"
+runs "exec $sid img 30"
+has "$key"
+[[ $out != *emptied* && $out != *'no time left'* ]] || fail "a cache that a container has: $out"
+# The lock is free again.
+flock -n -x "$caches/$key.lock" true || fail "the lock of $key is still held"
+# When docker gives no answer, what counts is the lock alone. One that hangs is waited for
+# once, not for each cache.
+MOUNTS_FAIL=1 run_verb "cache-clear $key"
+[ "$rc" -eq 0 ] || fail "no clear with docker down (rc $rc): $out"
+empty "$key"
+fill "$key" 1
+fill "$key2" 1
+begun=$SECONDS
+HANG='ps -q' run_verb "cache-clear all"
+[[ $rc -eq 0 && $((SECONDS - begun)) -lt 10 ]] || fail "clear with a hanging docker (rc $rc, $((SECONDS - begun)) s): $out"
+empty "$key" "$key2"
+rm "$tmp/mounts/$key"
 # A job waits while a cache is emptied, but no longer than its own limit.
 exec {held}>>"$caches/$key.lock"
 flock -x "$held"
@@ -2488,12 +2590,15 @@ runs "exec $sid img"
 [ -e "$caches/$key/small/1" ] || fail "hard links were counted as files"
 run_verb "cache-clear $key"
 
-# Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME. Emptying never ends
+# Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME, or only the second time
+# with SLOW_SECOND too. Emptying never ends
 # with SLOW_RM, and starts a child that would outlive it; with RM_GO=NAME it waits for
 # go.NAME instead.
 cat >"$tmp/sys/find" <<'STUB'
 #!/bin/bash
-if [ -n "${SLOW_FIND:-}" ]; then
+if [ -n "${SLOW_SECOND:-}" ] && [ ! -e "$HOME/measured.$SLOW_FIND" ]; then
+    : >"$HOME/measured.$SLOW_FIND"
+elif [ -n "${SLOW_FIND:-}" ]; then
     : >"$HOME/measures.$SLOW_FIND"
     for _ in {1..200}; do [ -e "$HOME/go.$SLOW_FIND" ] || sleep 0.1; done
 fi
@@ -2547,6 +2652,20 @@ fill "$key.old" 1
 finish j4
 [[ $rc -eq 0 && $out == *'was emptied'* && $out != *cannot* ]] || fail "j4 (rc $rc): $out"
 empty "$key"
+
+# A job starts at once during the second measurement too, and keeps its files.
+fill "$key" 600
+SLOW_SECOND=1 SLOW_FIND=m4 shell=$tmp/shell5 start j5 "exec $sid img 30"
+: >"$tmp/release.j5"
+appears "$tmp/measures.m4"
+start j6 "exec $sid2 img 30"
+appears "$tmp/started.j6"
+: >"$tmp/go.m4"
+finish j5
+[[ $rc -eq 0 && $out != *emptied* && $out != *cannot* ]] || fail "j5 (rc $rc): $out"
+has "$key"
+finish j6
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "a job did not start during the second measurement (rc $rc): $out"
 
 # While KEY.old is removed a job starts at once, with a new cache, and another clear
 # neither fails nor says that the cache is in use. First what a clear renamed, then
@@ -2612,6 +2731,11 @@ fill "$key" 600
 begun=$SECONDS
 HANG='ps -aq' JOB_FAILS=7 run_verb "exec $sid img 30"
 [[ $rc -eq 7 && $((SECONDS - begun)) -lt 7 ]] || fail "a hanging docker (rc $rc, $((SECONDS - begun)) s): $out"
+has "$key"
+# So does one that does not say whether a container has the cache.
+begun=$SECONDS
+HANG="ps -q --filter label=taskcrane-cache=$key" JOB_FAILS=7 run_verb "exec $sid img 30"
+in_time "no word on containers"
 has "$key"
 # The reaper finishes both.
 MIN_FREE_MB=0 reap
