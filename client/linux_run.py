@@ -976,6 +976,48 @@ def without_long_prefix(path: str) -> str:
     return path.removeprefix("\\\\?\\")
 
 
+def passes_secret(path: str) -> bool:
+    """Is this file secret by its name as given, by the one it resolves to, or by
+    one that a link or junction on the way to it gives it?"""
+    # Windows drops `..` before it follows a link, other systems after.
+    plain = os.path.normpath if os.name == "nt" else str
+    start = plain(os.path.join(os.getcwd(), path))
+    real = os.path.realpath(path)
+    if is_secret(PurePath(os.path.abspath(path)).parts) or is_secret(PurePath(real).parts):
+        return True
+    if real == start:  # no link on the way: the usual case, and the walk is slow
+        return False
+    here, todo, hops = "", list(PurePath(start).parts), 0
+    while todo:
+        part = todo.pop(0)
+        if part == "..":
+            here = os.path.dirname(here)
+            continue
+        step = os.path.join(here, part)
+        try:
+            link = os.readlink(step) if os.path.islink(step) or os.path.isjunction(step) else ""
+        except OSError:  # gone again
+            link = ""
+        target = without_long_prefix(link)
+        # A volume mounted as a folder is a junction to a device name, not a link.
+        if not link or (target != link and not os.path.isabs(target)):
+            here = step
+            continue
+        hops += 1
+        if hops > 40:  # a loop, or more than the system follows
+            break
+        # here has no links left; realpath only undoes other spellings (`SSH~1`).
+        here = without_long_prefix(os.path.realpath(here))
+        name = os.path.join(here, target)
+        # A `..` in the rest undoes a folder that the caller named, not a link.
+        rest = PurePath(os.path.normpath(os.path.join("", *todo) or ".")).parts
+        if (is_secret((*PurePath(here).parts, part, *rest))
+                or is_secret((*PurePath(name).parts, *rest))):
+            return True
+        here, todo = "", [*PurePath(plain(name)).parts, *todo]
+    return False
+
+
 def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
     """Files to send: tracked plus untracked-not-ignored in a git tree,
     otherwise everything under src (symlinks are skipped either way). A file
@@ -1005,10 +1047,9 @@ def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
         real = p.resolve()
         if not PurePath(without_long_prefix(str(real))).is_relative_to(top):
             outside.append(p)
-        # The path as given and the one it resolves to: a linked folder, or src
-        # itself, may be, hold or lead into `.ssh` under another name.
-        elif not include_secrets and (is_secret(Path(os.path.abspath(p)).parts)
-                                      or is_secret(real.parts)):
+        # A linked folder, or src itself, may be, hold or lead into or through
+        # `.ssh` under another name.
+        elif not include_secrets and passes_secret(str(p)):
             held.append(p)
         else:
             files.append(p)
@@ -1076,25 +1117,44 @@ class HashingReader:
         return data
 
 
+def is_still_sendable(path: Path, handle, top: PurePath, include_secrets: bool) -> bool:
+    """Does the rule of project_files still hold for path, and is handle that file?
+    A link may have taken its place, or a folder's, since it was selected."""
+    real = os.path.realpath(path)
+    try:
+        same = os.path.samestat(os.fstat(handle.fileno()), os.stat(real))
+    except OSError:
+        return False
+    return (same and PurePath(without_long_prefix(real)).is_relative_to(top)
+            and (include_secrets or not passes_secret(str(path))))
+
+
 def pack(src: Path, include_secrets: bool = False,
          hashes: dict[str, bytes] | None = None) -> bytes:
     """A tar of the files to send; `hashes` receives the SHA-256 of each."""
     check_src(src)
     buf = io.BytesIO()
+    top = PurePath(without_long_prefix(os.path.realpath(src)))
+    changed = []
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for path in project_files(src, include_secrets):
-            info = tar.gettarinfo(str(path), arcname=path.relative_to(src).as_posix())
-            info.uid = info.gid = 0
-            if os.name == "nt":  # no exec bit on Windows: keep it for scripts
-                with path.open("rb") as head:
-                    info.mode = 0o755 if head.read(2) == b"#!" else 0o644
-            info.uname = info.gname = ""
-            with path.open("rb") as handle:
+            name = path.relative_to(src).as_posix()
+            with path.open("rb") as handle:  # first: what is checked is what is sent
+                if not is_still_sendable(path, handle, top, include_secrets):
+                    changed.append(name)
+                    continue
+                info = tar.gettarinfo(arcname=name, fileobj=handle)
+                info.uid = info.gid = 0
+                if os.name == "nt":  # no exec bit on Windows: keep it for scripts
+                    info.mode = 0o755 if handle.read(2) == b"#!" else 0o644
+                    handle.seek(0)
+                info.uname = info.gname = ""
                 reader = HashingReader(handle)
                 tar.addfile(info, reader)
             if hashes is not None:  # a hard link carries no bytes of its own
                 hashes[info.name] = (hashes[info.linkname] if info.islnk()
                                      else reader.hash.digest())
+    warn_skipped(changed, "not sent {} files that changed while being read")
     return buf.getvalue()
 
 

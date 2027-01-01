@@ -81,7 +81,8 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 | Worker error text from `status`, `begin`, `put`, `get`, `end`, `cache clear` and `doctor`, and the names of skipped files, are cut to printable ASCII | `clean` | `test_worker_stderr_is_cleaned`, `test_skipped_links_are_named_in_one_cleaned_message` |
 | On Windows, `ssh` and `git` are not taken from the current folder | `safe_program_search` | `test_a_planted_program_is_not_run` |
 | A repository's own config file cannot choose the worker, and can choose an image only from your allow list | `resolve_settings` | `test_project_file_cannot_set_host_or_project_images`, `test_project_image_refused_by_default` |
-| `.env*` files and `.ssh` folders are not sent unless you ask | `is_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named` |
+| `.env*` files and `.ssh` folders are not sent unless you ask, nor is a file reached by a chain of links that passes through a `.ssh` folder | `is_secret`, `passes_secret`, `project_files` | `test_env_and_ssh_files_are_not_sent_and_are_named`, `test_a_link_chain_through_ssh_is_held_back` |
+| A file that really lives outside the project folder is not sent. This and the rule above are checked again on the opened file, so one swapped for a link after it was chosen is left out | `project_files`, `is_still_sendable` | `test_files_outside_the_project_are_not_sent`, `test_a_file_swapped_for_a_link_after_selection_is_not_sent` |
 
 ## Not protected
 
@@ -89,6 +90,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 
 - Jobs have internet access. Job code, a bad dependency included, can send your whole project anywhere.
 - Only `.env*` and `.ssh` are recognised as secrets. A token in any other file is sent. Outside a git repository everything else in the project folder but `.git` is sent.
+- The second check narrows the race with a program on your PC that changes the project while it is sent, and does not close it: links swapped at the right moments can still get a file sent, and a file replaced by another one of the project is sent.
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
 - A stopped container that an abnormal end of a call left keeps what the job wrote in it until the session's next `docker run` or `build`, `end` or the clean-up.

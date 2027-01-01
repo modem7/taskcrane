@@ -1224,6 +1224,176 @@ def test_put_from_ssh_by_any_route_sends_no_key(worker, tmp_path, capfd, case):
     assert not list((worker / "work" / SID).rglob("id_test"))
 
 
+def packed_names(src: Path, secrets: bool = False) -> list[str]:
+    return sorted(tarfile.open(fileobj=io.BytesIO(lr.pack(src, secrets))).getnames())
+
+
+def tracked_link(src: Path, name: str, link) -> None:
+    """Track name/f, then make name a link: git goes on listing name/f."""
+    put_on_disk(src, f"{name}/f")
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+    (src / name / "f").unlink()
+    (src / name).rmdir()
+    link(src / name)
+
+
+@pytest.mark.parametrize("case", ["relative", "absolute", "longer", "text"])
+def test_a_link_chain_through_ssh_is_held_back(tmp_path, capfd, case):
+    """Neither the name as given nor the one it resolves to has `.ssh` in it."""
+    if os.name == "nt" and case != "absolute":
+        pytest.skip("a junction is always absolute")
+    src = tmp_path / "proj"
+    put_on_disk(src, "plain/f")
+    (src / ".ssh").mkdir()
+
+    def link(at):
+        if case == "absolute":
+            folder_link(src / ".ssh" / "link2", src / "plain")
+            folder_link(at, src / ".ssh" / "link2")
+        elif case == "text":
+            at.symlink_to(".ssh/../plain")
+        else:
+            (src / ".ssh" / "link2").symlink_to("../plain")
+            at.symlink_to(".ssh/link2" if case == "relative" else "hop")
+            (src / "hop").symlink_to("./plain/../.ssh/link2")
+
+    tracked_link(src, "link1", link)
+    names = packed_names(src)
+    assert "plain/f" in names and "link1/f" not in names
+    err = capfd.readouterr().err
+    assert "link1/f" in err and "--include-secrets" in err
+    names = packed_names(src, True)
+    assert "plain/f" in names and "link1/f" in names
+
+
+def test_a_link_chain_that_avoids_ssh_is_sent(tmp_path, monkeypatch):
+    """Also from inside a `.ssh` folder, and with `..` in the name of src."""
+    src = tmp_path / "proj"
+    put_on_disk(src, "plain/f")
+    (tmp_path / ".ssh").mkdir()
+    folder_link(src / "hop", src / "plain")
+    tracked_link(src, "link1", lambda at: folder_link(at, src / "hop"))
+    assert {"link1/f", "plain/f"} <= set(packed_names(src))
+    monkeypatch.chdir(tmp_path / ".ssh")
+    assert {"link1/f", "plain/f"} <= set(packed_names(Path("..") / "proj"))
+    assert {"link1/f", "plain/f"} <= set(packed_names(tmp_path / ".ssh" / ".." / "proj"))
+
+
+def test_a_link_loop_does_not_hang(tmp_path):
+    (tmp_path / "b").mkdir()
+    folder_link(tmp_path / "a", tmp_path / "b")
+    (tmp_path / "b").rmdir()
+    folder_link(tmp_path / "b", tmp_path / "a")
+    assert lr.passes_secret(str(tmp_path / "a" / "f")) is False
+    assert lr.passes_secret(str(tmp_path / "a" / ".env")) is True
+    put_on_disk(tmp_path / "proj", "f")
+    folder_link(tmp_path / "proj" / "self", tmp_path / "proj")
+    assert "f" in packed_names(tmp_path / "proj")
+
+
+def test_a_mounted_volume_is_part_of_the_name(tmp_path, monkeypatch):
+    """Windows shows it as a junction to a device name. The links after it are
+    still followed."""
+    volume = tmp_path / "volume"
+    put_on_disk(tmp_path / "real", "f")
+    (volume / ".ssh").mkdir(parents=True)
+    folder_link(volume / ".ssh" / "b", tmp_path / "real")
+    folder_link(volume / "a", volume / ".ssh" / "b")
+    isjunction, readlink = os.path.isjunction, os.readlink
+    monkeypatch.setattr(lr.os.path, "isjunction", lambda p: Path(p) == volume or isjunction(p))
+    monkeypatch.setattr(lr.os, "readlink", lambda p: (
+        "\\\\?\\Volume{1}\\" if Path(p) == volume else readlink(p)))
+    assert lr.passes_secret(str(volume / "a" / "f")) is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="short names exist only on Windows")
+def test_a_link_chain_through_the_short_name_of_ssh_is_held_back(tmp_path):
+    put_on_disk(tmp_path / "real", "f")
+    (tmp_path / ".ssh").mkdir()
+    if not (tmp_path / "SSH~1").exists():
+        pytest.skip("this volume makes no short names")
+    folder_link(tmp_path / ".ssh" / "b", tmp_path / "real")
+    folder_link(tmp_path / "a", tmp_path / "SSH~1" / "b")
+    assert lr.passes_secret(str(tmp_path / "a" / "f")) is True
+
+
+# --- files swapped while they are packed ------------------------------------
+
+def file_link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this Windows account may not make symlinks")
+
+
+@pytest.mark.parametrize("secrets", [False, True])
+@pytest.mark.parametrize("what", ["file", "folder"])
+def test_a_file_swapped_for_a_link_after_selection_is_not_sent(
+        tmp_path, monkeypatch, capfd, what, secrets):
+    src, outside = tmp_path / "proj", tmp_path / "outside"
+    put_on_disk(src, "a", "sub/f")
+    put_on_disk(outside, "f")
+    (outside / "f").write_text("SECRET")
+    select = lr.project_files
+
+    def swap(*args):
+        files = select(*args)
+        (src / "sub" / "f").unlink()
+        if what == "file":
+            file_link(src / "sub" / "f", outside / "f")
+        else:
+            (src / "sub").rmdir()
+            folder_link(src / "sub", outside)
+        return files
+
+    monkeypatch.setattr(lr, "project_files", swap)
+    hashes: dict[str, bytes] = {}
+    data = lr.pack(src, secrets, hashes)
+    assert tarfile.open(fileobj=io.BytesIO(data)).getnames() == ["a"] == list(hashes)
+    assert b"SECRET" not in data
+    err = capfd.readouterr().err
+    assert "not sent 1 files that changed while being read: sub/f" in err
+
+
+def test_a_folder_swapped_for_a_link_to_ssh_is_not_sent(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "proj"
+    put_on_disk(src, "sub/f", ".ssh/f")
+    select = lr.project_files
+
+    def swap(*args):
+        files = select(*args)
+        if not os.path.lexists(src / "old"):
+            (src / "sub").rename(src / "old")
+            folder_link(src / "sub", src / ".ssh")
+        return files
+
+    monkeypatch.setattr(lr, "project_files", swap)
+    assert packed_names(src) == []
+    assert "changed while being read: sub/f" in capfd.readouterr().err
+    monkeypatch.setattr(lr, "project_files", lambda *args: [src / "sub" / "f"])
+    assert packed_names(src, True) == ["sub/f"]
+
+
+@pytest.mark.parametrize("after", ["put back", "gone"])
+def test_a_file_swapped_only_while_it_is_opened_is_not_sent(tmp_path, monkeypatch, capfd, after):
+    """What was opened must be what the checked path names."""
+    src, outside = tmp_path / "proj", tmp_path / "outside"
+    put_on_disk(src, "a")
+    put_on_disk(outside, "a")
+    real = Path.open
+
+    def swapped(self, *args, **kwargs):
+        handle = real(outside / "a", *args, **kwargs)
+        if after == "gone":
+            self.unlink()
+        return handle
+
+    monkeypatch.setattr(Path, "open", swapped)
+    assert packed_names(src) == []
+    assert "changed while being read: a" in capfd.readouterr().err
+
+
 def test_dot_dot_in_a_name_cannot_make_folders_unseen(tmp_path):
     dest = tmp_path / "out"
     put_on_disk(dest, "HEAD")  # as after an earlier get
