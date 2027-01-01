@@ -60,7 +60,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import NamedTuple
 
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -962,6 +962,13 @@ def is_secret(parts: tuple[str, ...]) -> bool:
             or ".ssh" in (p.casefold() for p in parts[:-1]))
 
 
+def without_long_prefix(path: str) -> str:
+    """Without the `\\\\?\\` that Windows resolving keeps on a path over 260."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    return path.removeprefix("\\\\?\\")
+
+
 def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
     """Files to send: tracked plus untracked-not-ignored in a git tree,
     otherwise everything under src (symlinks are skipped either way). A file
@@ -985,11 +992,11 @@ def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
         print("linux-run: warning: not a git tree (or no git): sending every "
               "file except .git; check for secrets first", file=sys.stderr)
         paths = [p for p in src.rglob("*") if ".git" not in p.relative_to(src).parts]
-    top = src.resolve()
+    top = PurePath(without_long_prefix(str(src.resolve())))
     files, outside, held = [], [], []
     for p in sorted(p for p in paths if p.is_file() and not p.is_symlink()):
         real = p.resolve()
-        if not real.is_relative_to(top):
+        if not PurePath(without_long_prefix(str(real))).is_relative_to(top):
             outside.append(p)
         # The path as given and the one it resolves to: a linked folder, or src
         # itself, may be, hold or lead into `.ssh` under another name.
@@ -998,12 +1005,12 @@ def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
             held.append(p)
         else:
             files.append(p)
-    for what, left in (("outside the project, through a link or junction", outside),
-                       ("--include-secrets sends them", held)):
-        if left:
-            print(f"linux-run: warning: not sent ({what}): "
-                  + ", ".join(clean(p.relative_to(src).as_posix(), 300) for p in left),
-                  file=sys.stderr)
+    warn_skipped([p.relative_to(src).as_posix() for p in outside],
+                 "not sent {} files outside the project, reached through a link or junction")
+    if held:
+        print("linux-run: warning: not sent (--include-secrets sends them): "
+              + ", ".join(clean(p.relative_to(src).as_posix(), 300) for p in held),
+              file=sys.stderr)
     return files
 
 

@@ -3718,6 +3718,33 @@ def test_files_outside_the_project_are_not_sent(tmp_path, capfd, tree):
         assert "outside the project" in err and "link/file.txt" in err
 
 
+@pytest.mark.parametrize("given,plain", [
+    ("\\\\?\\C:\\a", "C:\\a"), ("\\\\?\\UNC\\host\\share\\a", "\\\\host\\share\\a"),
+    ("C:\\a", "C:\\a"), ("/a/b", "/a/b"),
+])
+def test_the_long_path_prefix_is_not_part_of_the_name(given, plain):
+    assert lr.without_long_prefix(given) == plain
+
+
+def test_many_left_out_files_are_named_briefly(tmp_path, capfd):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    src = tmp_path / "proj"
+    (src / "link").mkdir(parents=True)
+    for i in range(8):
+        (outside / f"f{i}").write_text("x")
+        (src / "link" / f"f{i}").write_text("x")
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+    for i in range(8):
+        (src / "link" / f"f{i}").unlink()
+    (src / "link").rmdir()
+    folder_link(src / "link", outside)
+    assert tarfile.open(fileobj=io.BytesIO(lr.pack(src))).getnames() == []
+    err = capfd.readouterr().err
+    assert "not sent 8 files" in err and "and 3 more" in err and "f7" not in err
+
+
 def test_a_link_inside_the_project_is_still_followed(tmp_path, capfd):
     src = tmp_path / "proj"
     (src / "real").mkdir(parents=True)
