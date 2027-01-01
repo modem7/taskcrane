@@ -3689,3 +3689,54 @@ def test_timeout_hints_carry_the_suffix(fleet, monkeypatch, capfd, argv):
     monkeypatch.setattr(lr.subprocess, "run", slow)
     code, _, err = run(capfd, "--timeout", "3", *argv)
     assert code == 124 and f"`end {NAMED}`" in err
+
+
+# --- files that really live outside the project -----------------------------
+
+@pytest.mark.parametrize("tree", ["plain", "untracked", "tracked"])
+def test_files_outside_the_project_are_not_sent(tmp_path, capfd, tree):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file.txt").write_text("x")
+    src = tmp_path / "proj"
+    (src / "link").mkdir(parents=True)
+    (src / "a.txt").write_text("a")
+    if tree != "plain":
+        subprocess.run(["git", "init", "-q", str(src)], check=True)
+    if tree == "tracked":  # the index still lists link/file.txt
+        (src / "link" / "file.txt").write_text("x")
+        subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+        (src / "link" / "file.txt").unlink()
+    (src / "link").rmdir()
+    folder_link(src / "link", outside)
+    for secrets in (False, True):
+        names = tarfile.open(fileobj=io.BytesIO(lr.pack(src, secrets))).getnames()
+        assert names == ["a.txt"]
+    err = capfd.readouterr().err
+    # Off Windows only a tracked name reaches through a link.
+    if tree == "tracked" or os.name == "nt":
+        assert "outside the project" in err and "link/file.txt" in err
+
+
+def test_a_link_inside_the_project_is_still_followed(tmp_path, capfd):
+    src = tmp_path / "proj"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "file.txt").write_text("x")
+    (src / "link").mkdir()
+    (src / "link" / "file.txt").write_text("x")
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "add", "-A"], check=True)
+    (src / "link" / "file.txt").unlink()
+    (src / "link").rmdir()
+    folder_link(src / "link", src / "real")
+    names = tarfile.open(fileobj=io.BytesIO(lr.pack(src))).getnames()
+    assert "link/file.txt" in names and "real/file.txt" in names
+    assert "outside the project" not in capfd.readouterr().err
+
+
+def test_a_project_named_through_a_link_is_sent_whole(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "a.txt").write_text("a")
+    folder_link(tmp_path / "alias", real)
+    assert tarfile.open(fileobj=io.BytesIO(lr.pack(tmp_path / "alias"))).getnames() == ["a.txt"]

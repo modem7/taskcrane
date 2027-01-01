@@ -964,7 +964,8 @@ def is_secret(parts: tuple[str, ...]) -> bool:
 
 def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
     """Files to send: tracked plus untracked-not-ignored in a git tree,
-    otherwise everything under src (symlinks are skipped either way). A git
+    otherwise everything under src (symlinks are skipped either way). A file
+    that a link or junction places outside src is left out and named. A git
     tree that git cannot list is an error: sending everything would include
     what .gitignore keeps back. `.env*` files and `.ssh` folders are left out
     and named on stderr unless include_secrets."""
@@ -984,19 +985,26 @@ def project_files(src: Path, include_secrets: bool = False) -> list[Path]:
         print("linux-run: warning: not a git tree (or no git): sending every "
               "file except .git; check for secrets first", file=sys.stderr)
         paths = [p for p in src.rglob("*") if ".git" not in p.relative_to(src).parts]
-    files = sorted(p for p in paths if p.is_file() and not p.is_symlink())
-    if include_secrets:
-        return files
-    # The path as given and the one it resolves to: a linked folder, or src
-    # itself, may be, hold or lead into `.ssh` under another name.
-    held = [p for p in files if is_secret(Path(os.path.abspath(p)).parts)
-            or is_secret(p.resolve().parts)]
-    if held:
-        print("linux-run: warning: not sent (--include-secrets sends them): "
-              + ", ".join(clean(p.relative_to(src).as_posix(), 300) for p in held),
-              file=sys.stderr)
-    skip = set(held)
-    return [p for p in files if p not in skip]
+    top = src.resolve()
+    files, outside, held = [], [], []
+    for p in sorted(p for p in paths if p.is_file() and not p.is_symlink()):
+        real = p.resolve()
+        if not real.is_relative_to(top):
+            outside.append(p)
+        # The path as given and the one it resolves to: a linked folder, or src
+        # itself, may be, hold or lead into `.ssh` under another name.
+        elif not include_secrets and (is_secret(Path(os.path.abspath(p)).parts)
+                                      or is_secret(real.parts)):
+            held.append(p)
+        else:
+            files.append(p)
+    for what, left in (("outside the project, through a link or junction", outside),
+                       ("--include-secrets sends them", held)):
+        if left:
+            print(f"linux-run: warning: not sent ({what}): "
+                  + ", ".join(clean(p.relative_to(src).as_posix(), 300) for p in left),
+                  file=sys.stderr)
+    return files
 
 
 def check_src(src: Path) -> Path:
