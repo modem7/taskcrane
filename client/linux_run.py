@@ -1676,16 +1676,19 @@ def tool_argv(name: str, arguments: dict,
     if sends and not arguments.get("include_secrets"):
         # The child gets the real path, so it cannot see that a link was called `.ssh`.
         src = os.path.abspath(os.path.join(named, arguments.get("src", "")))
-        if is_secret(Path(src, "file").parts):
+        # Also as another system may match the name: `.ssh.`, or the short `SSH~1`.
+        if any(part_key(p) in (".ssh", "ssh~1") for p in Path(src).parts):
             raise Failure(f"{src!r} is in a .ssh folder: nothing in it is sent without "
                           "include_secrets")
     if "dest" in arguments:
         # A hook that a job puts there would run on this machine.
         paths = (os.path.abspath(os.path.join(named, arguments["dest"])),
                  os.path.join(cwd, value))
-        if any(is_git_name(part) for path in paths for part in re.split(r"[/\\]", path)):
-            raise Failure(f"dest {arguments['dest']!r} is in a .git folder, where a tool "
-                          "may not write")
+        target = paths[1]  # also a bare repository: it, or a folder above, holds a HEAD
+        if (any(is_git_name(part) for path in paths for part in re.split(r"[/\\]", path))
+                or beside_head(os.path.join(target, "file"), Path(target).anchor)):
+            raise Failure(f"dest {arguments['dest']!r} is in a .git folder or another git folder, "
+                          "where a tool may not write")
     argv += [f"--only={pattern}" for pattern in arguments.get("only", [])]
     if arguments.get("changed"):
         argv.append("--changed")

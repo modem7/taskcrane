@@ -4224,6 +4224,30 @@ def test_mcp_a_root_named_ssh_sends_nothing(worker, shim, tmp_path):
     assert result["isError"] and calls(worker) == []
 
 
+@pytest.mark.parametrize("spelling", ["SSH~1", ".ssh."])
+def test_mcp_another_spelling_of_ssh_sends_nothing(worker, tmp_path, monkeypatch, spelling):
+    monkeypatch.setattr(lr.subprocess, "Popen", raising(AssertionError("a process")))
+    (tmp_path / "keys").mkdir()
+    folder_link(tmp_path / spelling.rstrip("."), tmp_path / "keys")
+    result = lr.run_tool("run", {"command": ["true"], "src": spelling},
+                         server_args("mcp", "--root", str(tmp_path)))
+    assert result["isError"] and ".ssh" in texts(result)[0]
+
+
+@pytest.mark.parametrize("dest", ["bare", "bare/hooks", "bare/new/deep"])
+def test_mcp_dest_in_a_bare_repository_is_refused(worker, tmp_path, monkeypatch, dest):
+    (tmp_path / "bare" / "hooks").mkdir(parents=True)
+    (tmp_path / "bare" / "HEAD").write_text("ref: refs/heads/main\n")
+    monkeypatch.setattr(lr.subprocess, "Popen", raising(AssertionError("a process")))
+    for root in (tmp_path, tmp_path / "bare"):  # also a root that is in one
+        given = os.path.relpath(tmp_path / dest, root)
+        result = lr.run_tool("get", {"id": SID, "dest": given},
+                             server_args("mcp", "--root", str(root)))
+        assert result["isError"] and "git folder" in texts(result)[0]
+    lr.tool_argv("get", {"id": SID, "dest": "plain"},
+                 server_args("mcp", "--root", str(tmp_path)))
+
+
 @pytest.mark.parametrize("arguments", [
     {"dest": ".git"}, {"dest": ".git/hooks"}, {"dest": ".GIT/new"}, {"dest": "sub/.git/x"},
     {"dest": "git~1"}, {"dest": "hooks"}, {"dest": "hooks/new"}, {"dest": "{top}/.git/hooks"},
