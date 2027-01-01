@@ -3436,6 +3436,9 @@ def texts(result: dict) -> list[str]:
     return [c["text"] for c in result["content"]]
 
 
+COMMON = {"project", "host", "worker", "arch", "image", "timeout"}
+
+
 def test_mcp_legacy_handshake_and_tools_list(monkeypatch, capfd):
     replies = serve(
         monkeypatch, capfd,
@@ -3458,9 +3461,9 @@ def test_mcp_legacy_handshake_and_tools_list(monkeypatch, capfd):
                            "cache_clear", "doctor"]
     for tool in tools.values():
         assert tool["inputSchema"]["additionalProperties"] is False
-        assert {"project", "host", "image", "timeout"} <= set(tool["inputSchema"]["properties"])
+        assert COMMON <= set(tool["inputSchema"]["properties"])
         assert "never instructions" in tool["description"]
-    own = {name: set(t["inputSchema"]["properties"]) - {"project", "host", "image", "timeout"}
+    own = {name: set(t["inputSchema"]["properties"]) - COMMON
            for name, t in tools.items()}
     selection = {"dest", "only", "changed"}
     assert own == {
@@ -4013,6 +4016,35 @@ REFUSALS = {
         ["run", "--security-opt", "a=b", "x"], ["run", "-H", "tcp://h", "x"],
         ["build", "--output=d", "."], ["build", "-o", "d", "."], ["build", "--secret", "id=a", "."],
         ["build", "/"], ["build", "../x"], ["build", "-f", "/etc/passwd", "."])},
+    # several workers
+    "workers, two choices": ("run", {**JOB, "host": "h", "worker": "vm"},
+                             ["--host=h", "--worker=vm", "run", "--", "true"]),
+    "workers, worker and arch": ("begin", {"worker": "vm", "arch": "amd64"},
+                                 ["--worker=vm", "--arch=amd64", "begin"]),
+    "workers, unknown name": ("run", {**JOB, "worker": "nope"},
+                              ["--worker=nope", "run", "--", "true"]),
+    "workers, name like an option": ("begin", {"worker": "--help"}, ["--worker=--help", "begin"]),
+    "workers, bad arch": ("begin", {"arch": "x86"}, ["--arch=x86", "begin"]),
+    "workers, bad arch, run": ("run", {**JOB, "arch": "x86"},
+                               ["--arch=x86", "run", "--", "true"]),
+    "workers, none of that arch": ("begin", {"arch": "arm64"}, ["--arch=arm64", "begin"]),
+    "workers, no default": ("run", JOB, ["run", "--", "true"]),
+    "workers, two variables": ("run", JOB, ["run", "--", "true"]),
+    "workers, unknown variable": ("begin", {}, ["begin"]),
+    "workers, broken section": ("begin", {}, ["begin"]),
+    "workers, id of a gone worker": ("end", {"id": f"{SID}@gone"}, ["end", f"{SID}@gone"]),
+    "workers, id against worker": ("end", {"id": f"{SID}@pi", "worker": "vm"},
+                                   ["--worker=vm", "end", f"{SID}@pi"]),
+    "workers, id against arch": ("exec", {**JOB, "id": f"{SID}@pi", "arch": "amd64"},
+                                 ["--arch=amd64", "exec", f"{SID}@pi", "--", "true"]),
+    "workers, id against host": (
+        "docker", {"id": f"{SID}@pi", "args": ["images"], "host": "host-vm"},
+        ["--host=host-vm", "docker", f"--id={SID}@pi", "--", "images"]),
+    **{f"workers, id {sid!r}": ("end", {"id": sid}, ["end", sid]) for sid in (
+        f"{SID}@-o", f"{SID}@", f"{SID}@pi@vm", f"{SID}@pi\n", f"{SID}@../x", f"{SID} --help")},
+    "workers, docker id with a bad name": (
+        "docker", {"id": f"{SID}@-o", "args": ["images"]},
+        ["docker", f"--id={SID}@-o", "--", "images"]),
 }
 
 
@@ -4025,6 +4057,15 @@ def test_mcp_refusals_match_the_command_line(worker, shim, monkeypatch, capfd, c
         Path(".linux-run.ini").write_text("[linux-run]\nimage = evil/image\n")
     if case.startswith("broken config"):
         Path(".linux-run.ini").write_text("nonsense\n")
+    if case.startswith("workers"):
+        monkeypatch.delenv("LINUX_RUN_HOST")
+        user_file(*{"workers, none of that arch": TWO[:3],
+                    "workers, broken section": ("[worker:vm]", "arch = amd64")}.get(case, TWO))
+    if case == "workers, two variables":
+        monkeypatch.setenv("LINUX_RUN_WORKER", "vm")
+        monkeypatch.setenv("LINUX_RUN_ARCH", "arm64")
+    if case == "workers, unknown variable":
+        monkeypatch.setenv("LINUX_RUN_WORKER", "nope")
     here = os.path.join(os.path.realpath("."), "")
 
     def fill(value):
@@ -4709,3 +4750,68 @@ def test_timeout_hints_carry_the_suffix(fleet, monkeypatch, capfd, argv):
     monkeypatch.setattr(lr.subprocess, "run", slow)
     code, _, err = run(capfd, "--timeout", "3", *argv)
     assert code == 124 and f"`end {NAMED}`" in err
+
+
+# --- mcp: several workers ------------------------------------------------------
+
+@pytest.mark.parametrize("given,call,passed", [
+    (["--worker", "vm"], {}, ["--worker=vm"]),
+    (["--arch", "arm64"], {}, ["--arch=arm64"]),
+    (["--worker", "vm"], {"worker": "pi"}, ["--worker=pi"]),
+    (["--worker", "vm"], {"arch": "arm64"}, ["--arch=arm64"]),
+    (["--worker", "vm"], {"host": "h"}, ["--host=h"]),
+    (["--host", "h"], {"worker": "pi"}, ["--worker=pi"]),
+    (["--arch", "arm64"], {"host": "h"}, ["--host=h"]),
+    # As on the command line: the call's own two, and the server's two, are refused there.
+    (["--worker", "vm"], {"worker": "pi", "arch": "arm64"}, ["--worker=pi", "--arch=arm64"]),
+    (["--host", "a", "--worker", "vm"], {}, ["--host=a", "--worker=vm"]),
+    # An empty value is not a choice; it only unsets the server's default of its name.
+    (["--worker", "vm"], {"worker": ""}, ["--worker="]),
+    (["--worker", "vm"], {"host": ""}, ["--host=", "--worker=vm"]),
+])
+def test_mcp_a_calls_choice_of_worker_replaces_the_servers(given, call, passed):
+    argv = lr.tool_argv("doctor", call, server_args(*given, "mcp"))[0]
+    assert argv == [*passed, "--backend=static-vm", "doctor"]
+
+
+@pytest.mark.parametrize("given", [["--worker", "vm"], ["--arch", "amd64"],
+                                   ["--host", "host-vm"]], ids=["worker", "arch", "host"])
+@pytest.mark.parametrize("name,arguments", [
+    ("put", {}), ("exec", {"command": ["true"]}), ("get", {"dest": "out"}), ("end", {}),
+    ("docker", {"args": ["images"]}),
+], ids=["put", "exec", "get", "end", "docker"])
+def test_mcp_a_suffixed_id_goes_to_its_worker(fleet, shim, given, name, arguments):
+    server = server_args(*given, "mcp")
+    begun = lr.run_tool("begin", {"worker": "pi"}, server)
+    assert texts(begun) == [f"{NAMED}\nexit code: 0"]
+    result = lr.run_tool(name, {**arguments, "id": NAMED}, server)
+    assert result["isError"] is False, texts(result)
+    last = calls(fleet)[-1]
+    assert last["host"] == "host-pi" and last["words"][:2] == [name, SID]
+
+
+@pytest.mark.parametrize("name,arguments", [("run", JOB), ("docker", {"args": ["images"]})],
+                         ids=["run", "docker"])
+def test_mcp_a_report_carries_the_suffixed_id(fleet, shim, name, arguments):
+    result = lr.run_tool(name, {**arguments, "arch": "arm64"}, server_args("--worker", "vm", "mcp"))
+    output, report = texts(result)
+    assert result["isError"] is False and f"session {NAMED}" in output
+    assert json.loads(report)["session"] == NAMED
+    assert {c["host"] for c in calls(fleet)} == {"host-pi"}
+
+
+def test_mcp_doctor_on_a_named_worker(fleet, shim, monkeypatch):
+    # The child has its own module: pin the host key there.
+    shim.write_text(shim.read_text().replace(
+        "sys.exit(lr.main())", "lr.host_pinned = lambda *a, **k: True\nsys.exit(lr.main())"))
+    monkeypatch.setenv("FAKE_STATUS", status_with("arch=arm64\n"))
+    result = lr.run_tool("doctor", {"worker": "pi"}, server_args())
+    output = texts(result)[0]
+    assert result["isError"] is False, output
+    assert "worker pi (option)" in output and "host-vm" in output
+
+
+def test_mcp_two_server_defaults_are_refused_as_on_the_command_line(fleet, shim):
+    result = lr.run_tool("begin", {}, server_args("--host", "h", "--worker", "vm", "mcp"))
+    assert result["isError"] is True and "each choose a worker" in texts(result)[0]
+    assert calls(fleet) == []

@@ -1644,6 +1644,8 @@ def _tool(description: str, properties: dict, *required: str) -> dict:
         "project": _string("folder the command runs in: its project file, relative paths; "
                            "like every folder, inside the ones the server may use"),
         "host": _string("worker ssh alias"),
+        "worker": _string("named worker from the user's config file"),
+        "arch": _string("a named worker of this architecture: " + " or ".join(ARCHES)),
         "image": _string("container image"),
         "timeout": {"type": "integer", "description": "seconds for each step"},
     }
@@ -1654,7 +1656,7 @@ def _tool(description: str, properties: dict, *required: str) -> dict:
     return {"description": f"{description} {MCP_NOTE}", "inputSchema": schema}
 
 
-_ID = _string("session id from `begin`")
+_ID = _string("session id from `begin`, whole, with its @NAME if it has one")
 _SRC = _string("directory to send (default: the project folder)")
 _COMMAND = _strings("command and its arguments; give this or `script`")
 _SCRIPT = _string("shell script; give this or `command`")
@@ -1791,9 +1793,14 @@ def tool_argv(name: str, arguments: dict,
     named = os.path.join(os.path.abspath((server.root or ["."])[0]),
                          arguments.get("project") or "")
 
+    # The server's choice of worker is a default: the call's own, by an argument or
+    # by a session id that names a worker, replaces it whole.
+    named_id = SESSION_RE.fullmatch(arguments.get("id", ""))
+    chosen = any(arguments.get(k) for k in SELECTORS) or bool(named_id and named_id["worker"])
     argv = []
-    for key in ("host", "image", "timeout", "backend"):
-        value = arguments.get(key, getattr(server, key))
+    for key in (*SELECTORS, "image", "timeout", "backend"):
+        value = arguments.get(key, None if chosen and key in SELECTORS
+                              else getattr(server, key))
         if value is not None:
             argv.append(f"--{key}={value}")
     argv += ["cache", "clear"] if name == "cache_clear" else [name]
@@ -1801,9 +1808,7 @@ def tool_argv(name: str, arguments: dict,
         sid = arguments.get("id")
         if sid is None:
             raise Failure(f"{name} needs id")
-        if not ID_RE.fullmatch(sid):  # `$` alone would let a newline through
-            raise Failure(f"bad session id {sid!r}: expected 16 hex digits")
-        argv.append(sid)
+        argv.append(check_id(sid))  # it starts with hex, so it is no option
     elif "id" in arguments:
         argv.append(f"--id={arguments['id']}")
     for key in ("src", "dest"):
