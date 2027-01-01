@@ -198,6 +198,7 @@ trap 'interrupted=1; exit 129' HUP
 trap 'interrupted=1; exit 130' INT
 trap 'interrupted=1; exit 143' TERM
 
+[ -n "$admin_key" ] || say "warning: without --admin-key this VM can never be upgraded or uninstalled"
 say "downloading $image"
 curl -fsSL -o "$tmp/$image" "$base/$image"
 curl -fsSL -o "$tmp/$sums" "$base/$sums"

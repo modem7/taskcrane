@@ -206,6 +206,12 @@ not_called "--serial0" "ubuntu"
 not_called "--allow-lan" "ubuntu"
 not_called ",tag=" "ubuntu"
 not_called "qm destroy" "ubuntu"
+no_admin="create-worker.sh: warning: without --admin-key this VM can never be upgraded or uninstalled"
+[[ $out == *"$no_admin"*"creating VM 900"* ]] || fail "no --admin-key: no warning before the VM is made: $out"
+echo 'ssh-ed25519 AAAAadmin a' >"$tmp/admin.pub"
+run "${good[@]}" --admin-key "$tmp/admin.pub"
+wants "with --admin-key" 0 "192.0.2.10"
+[[ $out != *"without --admin-key"* ]] || fail "with --admin-key: warned: $out"
 
 run "${good[@]}" --os debian-13 --allow-lan
 wants "debian" 0 "192.0.2.10"
