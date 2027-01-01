@@ -3029,12 +3029,32 @@ def test_a_header_that_lies_is_a_read_error(tmp_path, data):
 
 def test_a_negative_size_never_gets_past_it(tmp_path):
     data = tar_header("ok", 0) + tar_header("HEAD", -1024) + tar_header("later", 0)
-    try:
-        count = lr.unpack(io.BytesIO(data + bytes(1024)), tmp_path / "out")
-    except tarfile.ReadError:
-        return  # a Python without the CVE-2025-8194 fix hands the member over
-    # With the fix, tarfile itself ends the archive there.
-    assert count == 1 and [p.name for p in (tmp_path / "out").iterdir()] == ["ok"]
+    # With the CVE-2025-8194 fix tarfile stops at the header, which is not an
+    # end block; without it the member is handed over and refused.
+    with pytest.raises(tarfile.ReadError):
+        lr.unpack(io.BytesIO(data + bytes(1024)), tmp_path / "out")
+    assert files_in(tmp_path / "out") == ["ok"]
+
+
+ONE_MEMBER = make_tar(("a", "x")).getvalue()[:1024]  # its header and its data
+
+
+@pytest.mark.parametrize("data", [
+    ONE_MEMBER,
+    b"",
+    ONE_MEMBER + b"x" * 512 + bytes(1024),
+], ids=["cut after the last member", "cut to no bytes", "bad second header"])
+def test_get_refuses_an_archive_without_its_end(worker, monkeypatch, tmp_path, capfd, data):
+    (tmp_path / "sent.tar").write_bytes(data)
+    monkeypatch.setenv("FAKE_GET_TAR", str(tmp_path / "sent.tar"))
+    assert run(capfd, "begin")[0] == 0
+    code, _, err = run(capfd, "get", SID, "--dest", str(tmp_path / "out"))
+    assert code == 1 and "linux-run: ReadError: " in err
+
+
+def test_an_empty_archive_with_its_end_unpacks(tmp_path):
+    assert lr.unpack(make_tar(), tmp_path / "out") == 0
+    assert files_in(tmp_path / "out") == []
 
 
 # --- dependency cache --------------------------------------------------------
@@ -3067,14 +3087,16 @@ def cached(worker, monkeypatch):
     return worker
 
 
-@pytest.mark.parametrize("url", [
-    URL,
-    "https://me@example.com/me/proj.git",
-    "https://me:s3cret@example.com/me/proj.git",
-    "https://me:p@ss@example.com/me/proj.git",
+@pytest.mark.parametrize("url,kept", [
+    (URL, URL),
+    ("https://me@example.com/me/proj.git", URL),
+    ("https://me:s3cret@example.com/me/proj.git", URL),
+    ("https://me:p@ss@example.com/me/proj.git", URL),
+    ("helper::" + URL, "helper::" + URL),
+    ("helper::https://me:s3cret@example.com/me/proj.git", "helper::" + URL),
 ])
-def test_cache_key_is_the_origin_url_without_credentials(tmp_path, url):
-    assert lr.cache_key(repo(tmp_path / "one", url)) == key_of(URL)
+def test_cache_key_is_the_origin_url_without_credentials(tmp_path, url, kept):
+    assert lr.cache_key(repo(tmp_path / "one", url)) == key_of(kept)
 
 
 @pytest.mark.parametrize("url", [
@@ -4179,7 +4201,8 @@ def test_mcp_stdin_close_ends_the_session(worker, shim, tmp_path, monkeypatch, n
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", verb, "end"]
 
 
-@pytest.mark.parametrize("name", ["SIGBREAK"] if os.name == "nt" else ["SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("name", ["SIGBREAK"] if os.name == "nt"
+                         else ["SIGINT", "SIGTERM", "SIGHUP"])
 def test_mcp_a_signal_to_the_server_interrupts_each_call_once(worker, shim, tmp_path, monkeypatch,
                                                               name):
     """Also while the client keeps stdin open. A terminal signals the server's whole
@@ -4215,6 +4238,88 @@ def test_mcp_a_signal_to_the_server_interrupts_each_call_once(worker, shim, tmp_
         assert time.monotonic() - began < 15
         assert client.proc.stderr.read() == b"" == client.proc.stdout.read()
     assert [c["words"][0] for c in calls(worker)] == ["begin", "put", "exec", "end"]
+
+
+ONE_SHOTS = [(["run", "--", "true"], "exec", 130),
+             (["docker", "--", "images"], "docker", -signal.SIGINT)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@pytest.mark.parametrize("closed", [False, True], ids=["stderr open", "stderr closed"])
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
+def test_run_ends_the_session_on_sighup(worker, shim, monkeypatch, argv, verb, code, closed):
+    """A terminal that closes signals the whole process group and takes stderr."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    client = subprocess.Popen([sys.executable, str(shim), *argv], process_group=0,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        wait_for(worker / "job-started")
+        if closed:
+            client.stderr.close()
+        os.killpg(client.pid, signal.SIGHUP)
+        client.wait(30)
+        assert closed or b"session" in client.stderr.read()
+    finally:
+        client.kill()
+        client.wait()
+    assert verbs(worker) == ["begin", "put", verb, "end"]
+    assert not (worker / "work" / SID).exists()
+    assert client.returncode == code
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
+def test_run_ignores_sighup_under_nohup(worker, shim, monkeypatch, argv, verb, code):
+    monkeypatch.setenv("FAKE_JOB_SLOW", "3")
+    client = subprocess.Popen(
+        [sys.executable, str(shim), *argv], process_group=0, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    try:
+        wait_for(worker / "job-started")
+        os.killpg(client.pid, signal.SIGHUP)
+        err = client.communicate(timeout=30)[1]
+    finally:
+        client.kill()
+        client.wait()
+    assert client.returncode == 0 and b"interrupted" not in err
+    assert verbs(worker) == ["begin", "put", verb, "end"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
+def test_a_second_sighup_does_not_stop_end(worker, monkeypatch, capfd, argv, verb, code):
+    """A closing terminal can send it twice: from the shell and from the kernel."""
+    def hang_up():
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(0.2)
+
+    end = lr.StaticVm.end
+
+    def job(*args, **kwargs):
+        hang_up()
+        return 0
+
+    def ending(self, sid):
+        hang_up()
+        end(self, sid)
+
+    def before(signum, frame):  # without the client's handler the test fails, not dies
+        pass
+
+    old = signal.signal(signal.SIGHUP, before)
+    try:
+        monkeypatch.setattr(lr.StaticVm, verb, job)
+        monkeypatch.setattr(lr.StaticVm, "end", ending)
+        try:
+            got = lr.main(list(argv))
+        except KeyboardInterrupt:  # the one-shot `docker` lets it out, as for Ctrl-C
+            got = -signal.SIGINT
+        assert signal.getsignal(signal.SIGHUP) is before
+    finally:
+        signal.signal(signal.SIGHUP, old)
+    assert got == code
+    assert verbs(worker) == ["begin", "put", "end"]
 
 
 def test_mcp_signal_handlers_are_put_back(monkeypatch, capfd):

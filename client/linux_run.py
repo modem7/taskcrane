@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import contextlib
 import fnmatch
 import hashlib
 import io
@@ -1046,7 +1047,7 @@ def cache_key(src: Path) -> str:
                               f"{show_path(src)}: {worker_error(check.stderr)}")
     except OSError:  # no git
         url = b""
-    url = re.sub(rb"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", rb"\1", url)
+    url = re.sub(rb"^((?:[A-Za-z0-9+.-]+::)?[A-Za-z][A-Za-z0-9+.-]*://)[^/]*@", rb"\1", url)
     return hashlib.sha256(url or os.fsencode(top)).hexdigest()[:32]
 
 
@@ -1377,6 +1378,10 @@ def unpack(stream, dest: Path, selection: Selection = Selection(),
                 count += 1
                 if not member.isdir():
                     report.fetched.append(written_name(parts))
+            # tarfile also stops, without an error, at a cut or a broken header.
+            stream.seek(tar.offset)
+            if stream.read(512) != bytes(512):
+                raise tarfile.ReadError("the archive ends early or is broken")
     except (MemoryError, OverflowError, IndexError, RecursionError) as exc:
         # tarfile lets these out of a header that lies about itself.
         raise tarfile.ReadError(f"broken archive ({type(exc).__name__})") from None
@@ -1564,15 +1569,37 @@ def end_failure(exc: BaseException) -> str:
     return f"{why}: {exc}" if isinstance(exc, OSError) else why
 
 
+@contextlib.contextmanager
+def hangup_interrupts():
+    """SIGHUP, as when the terminal closes, interrupts as Ctrl-C does. One that
+    was ignored (`nohup`) stays ignored."""
+    if not hasattr(signal, "SIGHUP") or signal.getsignal(signal.SIGHUP) is signal.SIG_IGN:
+        yield
+        return
+
+    def interrupt(signum, frame):
+        # Once: the shell and the kernel may each send one, and the second must
+        # not stop `end`. Ignored, so that the ssh for `end` ignores it too.
+        signal.signal(signum, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    old = signal.signal(signal.SIGHUP, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGHUP, old)
+
+
 def run_job(backend, args: argparse.Namespace) -> int:
-    """run_steps, with Ctrl-C and (not on Windows) SIGTERM ending the session."""
+    """run_steps, with Ctrl-C and (not on Windows) SIGTERM or SIGHUP ending the session."""
     old = None
     if os.name != "nt":
         old = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        return run_steps(backend, args)
+        with hangup_interrupts():
+            return run_steps(backend, args)
     except KeyboardInterrupt:
-        print("linux-run: interrupted", file=sys.stderr)
+        mcp_log("interrupted")  # not print: the terminal may be gone
         args.report.error = "interrupted"
         return 130
     finally:
@@ -2089,7 +2116,7 @@ class McpServer:
         comes; then interrupt the calls that run and wait for them. Nothing else may
         reach stdout."""
         old = {}
-        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"):
             if number := getattr(signal, name, None):
                 old[number] = signal.getsignal(number)
                 # A child would inherit an ignored signal and could not be interrupted.
@@ -2489,7 +2516,9 @@ def dispatch(args: argparse.Namespace) -> int:
             print(f"linux-run: warning: {warning}", file=sys.stderr)
         backend = make_backend(args.backend, args.host, args.host_file, args.worker_name)
         if args.verb == "docker":
-            return run_docker(backend, args)
+            # With --id the session is the caller's: nothing to end.
+            with hangup_interrupts() if args.id is None else contextlib.nullcontext():
+                return run_docker(backend, args)
         if args.verb == "run":
             return run_job(backend, args)
         if args.verb == "begin":

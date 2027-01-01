@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- `get`, and `--dest` on `run` and `docker`, fail on an archive from the worker that ends early or is broken, instead of unpacking part of it as a success.
+- When the terminal closes (SIGHUP), `run` and a one-shot `docker` end their session, and the MCP server interrupts its calls. Under `nohup` they carry on as before.
+- The dependency cache key leaves out a user and password in an `origin` URL of the form `helper::https://...` too. Projects with such a URL get one new, empty cache.
+
 ## [0.11.0] - 2027-01-01
 
 The architecture check needs a worker upgraded with `install.sh --upgrade`.
