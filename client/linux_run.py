@@ -1657,7 +1657,8 @@ def _tool(description: str, properties: dict, *required: str) -> dict:
     return {"description": f"{description} {MCP_NOTE}", "inputSchema": schema}
 
 
-_ID = _string("session id from `begin`, whole, with its @NAME if it has one")
+_ID = _string("session id from `begin`, whole, with its @NAME if it has one; "
+              "give `host` too if `begin` had one")
 _SRC = _string("directory to send (default: the project folder)")
 _COMMAND = _strings("command and its arguments; give this or `script`")
 _SCRIPT = _string("shell script; give this or `command`")
@@ -1775,6 +1776,15 @@ def inside_roots(value: str, base: str, roots: list[str]) -> str:
                   f"{', '.join(show_path(root) for root in roots)} (see --root)")
 
 
+def in_git_folder(folder: str) -> bool:
+    """Does folder, or one above it, hold a `HEAD`, as a bare repository does?"""
+    try:
+        return beside_head(os.path.join(folder, "file"), Path(folder).anchor)
+    except PermissionError:  # a folder above may be passed through but not listed
+        heads = (os.path.join(p, "HEAD") for p in (Path(folder), *Path(folder).parents))
+        return any(os.path.lexists(h) and not os.path.isdir(h) for h in heads)
+
+
 def tool_argv(name: str, arguments: dict,
               server: argparse.Namespace) -> tuple[list[str], bytes | None, str]:
     """The child's arguments after the script path, its stdin and its folder, for
@@ -1828,9 +1838,9 @@ def tool_argv(name: str, arguments: dict,
         # A hook that a job puts there would run on this machine.
         paths = (os.path.abspath(os.path.join(named, arguments["dest"])),
                  os.path.join(cwd, value))
-        target = paths[1]  # also a bare repository: it, or a folder above, holds a HEAD
+        target = paths[1]
         if (any(is_git_name(part) for path in paths for part in re.split(r"[/\\]", path))
-                or beside_head(os.path.join(target, "file"), Path(target).anchor)):
+                or in_git_folder(target)):
             raise Failure(f"dest {arguments['dest']!r} is in a .git folder or another git folder, "
                           "where a tool may not write")
     argv += [f"--only={pattern}" for pattern in arguments.get("only", [])]
@@ -1992,7 +2002,8 @@ def run_tool(name: str, arguments: dict, server: argparse.Namespace, progress=No
                 [*MCP_CHILD, *argv], cwd=cwd, bufsize=0, stdin=script,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE if reports else subprocess.STDOUT,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8:replace",
+                env={**{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                     "PYTHONIOENCODING": "utf-8:replace",
                      "PYTHONUNBUFFERED": "1"})  # keeps its lines and ssh's in order
         output = Capture(child.stderr if reports else child.stdout, MCP_OUTPUT_BYTES)
         report = Capture(child.stdout) if reports else None

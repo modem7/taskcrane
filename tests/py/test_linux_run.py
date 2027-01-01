@@ -4276,6 +4276,35 @@ def test_mcp_another_spelling_of_ssh_sends_nothing(worker, tmp_path, monkeypatch
     assert result["isError"] and ".ssh" in texts(result)[0]
 
 
+def test_mcp_a_project_folder_supplies_no_modules(worker, shim, tmp_path, monkeypatch):
+    project = tmp_path / "proj"
+    project.mkdir()
+    ran = tmp_path / "ran"
+    (project / "queue.py").write_text(f"open({str(ran)!r}, 'w').close()\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep + str(tmp_path / "none"))  # an empty entry
+    lr.run_tool("end", {"id": SID, "project": "proj"},
+                server_args("mcp", "--root", str(tmp_path)))
+    assert not ran.exists()
+
+
+def test_mcp_dest_below_a_folder_that_cannot_be_listed(tmp_path, monkeypatch):
+    (tmp_path / "shut" / "proj").mkdir(parents=True)
+    shut = os.path.realpath(tmp_path / "shut")
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.normcase(path) == os.path.normcase(shut):
+            raise PermissionError(13, "denied", path)
+        return real(path)
+
+    monkeypatch.setattr(lr.os, "scandir", scandir)
+    options = server_args("mcp", "--root", str(tmp_path / "shut" / "proj"))
+    lr.tool_argv("get", {"id": SID, "dest": "out"}, options)
+    (tmp_path / "shut" / "HEAD").write_text("ref: refs/heads/main\n")
+    with pytest.raises(lr.Failure, match="git folder"):
+        lr.tool_argv("get", {"id": SID, "dest": "out"}, options)
+
+
 @pytest.mark.parametrize("dest", ["bare", "bare/hooks", "bare/new/deep"])
 def test_mcp_dest_in_a_bare_repository_is_refused(worker, tmp_path, monkeypatch, dest):
     (tmp_path / "bare" / "hooks").mkdir(parents=True)
