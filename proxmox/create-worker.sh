@@ -35,7 +35,8 @@ usage: create-worker.sh --vmid N --key FILE --ip CIDR --gateway IP --storage NAM
   --snippets   a storage with "Snippets" enabled, default local
   --os         ubuntu-26.04 (default) or debian-13
   --admin-key  a public key for the administrator, taskadmin. Without it the
-               VM has no administrator login.
+               VM has no administrator login, and can never be upgraded
+               or uninstalled.
   --bridge     default vmbr0
   --vlan       the VLAN tag on the bridge, 1 to 4094; none by default
   --cores      default 2

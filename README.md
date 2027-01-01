@@ -306,7 +306,7 @@ linux-run cache clear --all    # every project's, on the selected worker
 
 **Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` or `helper::scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
 
-**Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB or 5% of the inodes free, the clean-up empties every cache that no job uses. A cache that a running container still has counts as used, so `cache clear` refuses it too.
+**Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB or 5% of the inodes free, the clean-up empties every cache that no job uses (v0.11.0 and earlier go by free space only). A cache that a running container still has counts as used, so `cache clear` refuses it too.
 
 **An image with a `USER` other than root** cannot write to `/cache`: `uv pip install` and `npm install` fail there, and pip works without keeping anything.
 
@@ -405,7 +405,7 @@ Run it as root on a node, from a clone of the release there (`git clone --branch
 
 Add `--os debian-13` for Debian. `--name` sets the VM's name, `taskcrane-worker` by default, which helps when there is [one for each person](#sessions).
 
-The script also installs the QEMU guest agent in the VM. Without `--admin-key` the VM has no administrator login; with it, you log in as `taskadmin`. `--help` lists the other options.
+The script also installs the QEMU guest agent in the VM. Without `--admin-key` the VM has no administrator login, and can never be upgraded or uninstalled; with it, you log in as `taskadmin`. `--help` lists the other options.
 
 The script makes the VM's SSH host key on the node and passes it to the VM in a cloud-init snippet, so it never trusts an unknown key. It needs a storage with "Snippets" enabled (Datacenter > Storage); `local` is used unless you give `--snippets`. One snippet holds the VM's private host key until the VM has booted. A second, with the VM's network settings, stays: the VM needs it to start, so prefer a storage on the node to a network share. Remove it after you destroy the VM. The VM takes its address, gateway and DNS servers from that file, not from the Proxmox "Cloud-Init" tab, and finds its network card by the MAC address in it. Editing it makes the next boot a first boot, with a new host key.
 

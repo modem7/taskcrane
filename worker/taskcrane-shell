@@ -28,7 +28,8 @@
 #                      Of a failed job that ran out of memory, stderr says so,
 #                      here and for docker's run.
 #                      A dependency cache that is over its limit afterwards is
-#                      emptied, unless another job uses it.
+#                      emptied, unless another job or a running container
+#                      uses it.
 #                      The container is on the session's own network, tc-ID, which
 #                      no other session's jobs can reach. It is made for the first
 #                      job that needs it. docker's run is on it too, also when it
@@ -62,8 +63,8 @@
 #                      pulled by its docker calls) and workdir; a dependency
 #                      cache stays
 #   cache-clear KEY|all
-#                      remove one or every dependency cache; one that a job uses
-#                      stays and is named on stderr, exit status 2
+#                      remove one or every dependency cache; one that a job or a
+#                      running container uses stays and is named on stderr, exit status 2
 #   status             read-only health report, key=value lines (version=8;
 #                      firstboot=done|running|failed|incomplete;
 #                      limits=ok|off, off when docker cannot limit memory, CPU
@@ -310,7 +311,7 @@ cache_mounted() { # KEY
     [ -n "$running" ]
 }
 
-# Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
+# Removes a cache, with GB only one that is larger. Status 1: in use; 2: it
 # could not be done, and stderr says why. The lock files stay: a new one beside a
 # lock that is still held would let a job in. KEY is renamed first, so that a
 # removal cut short does not leave a job half a cache; the next one takes KEY.old.
