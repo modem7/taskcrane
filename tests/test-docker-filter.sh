@@ -1581,6 +1581,14 @@ SYSTEMCTL_FAILS=1 says 'cannot set the limits for builds' "docker $id 30" build 
 if grep '^build ' "$tmp/calls"; then fail "a build ran without its cap"; fi
 uncap "MemoryMax MemorySwapMax CPUQuota"
 cap
+# Nor is there one without the folder /run/user/UID, for which worker has to linger.
+sed "s#^BUILD_CAP_FILE=.*#BUILD_CAP_FILE=$tmp/no-such-folder/build-cap#" "$shell" >"$tmp/shell-norun"
+limits build_memory=1g
+: >"$tmp/calls"
+shell=$tmp/shell-norun says 'cannot set the limits for builds' "docker $id 30" build .
+if grep '^build ' "$tmp/calls"; then fail "a build ran without a folder for its cap"; fi
+rm "$limits_file"
+shell=$tmp/shell-norun runs "docker $id 30" build .
 # systemd also says yes when it cannot limit anything: the kernel has the last word.
 uncapped() { # KEY=VALUE FILE [WRONG...]: also with what an older limit left there
     limits "$1"
@@ -2560,6 +2568,11 @@ begun=$SECONDS
 HANG='ps -q' run_verb "cache-clear all"
 [[ $rc -eq 0 && $((SECONDS - begun)) -lt 10 ]] || fail "clear with a hanging docker (rc $rc, $((SECONDS - begun)) s): $out"
 empty "$key" "$key2"
+fill "$key" 1
+begun=$SECONDS
+HANG='ps -q' run_verb "cache-clear $key"
+[[ $rc -eq 0 && $((SECONDS - begun)) -lt 10 ]] || fail "clear one with a hanging docker (rc $rc, $((SECONDS - begun)) s): $out"
+empty "$key"
 rm "$tmp/mounts/$key"
 # A job waits while a cache is emptied, but no longer than its own limit.
 exec {held}>>"$caches/$key.lock"
@@ -2591,7 +2604,7 @@ runs "exec $sid img"
 run_verb "cache-clear $key"
 
 # Measuring takes long: it waits for go.NAME with SLOW_FIND=NAME, or only the second time
-# with SLOW_SECOND too. Emptying never ends
+# with SLOW_SECOND too, which fails with SECOND_FAILS. Emptying never ends
 # with SLOW_RM, and starts a child that would outlive it; with RM_GO=NAME it waits for
 # go.NAME instead.
 cat >"$tmp/sys/find" <<'STUB'
@@ -2601,6 +2614,7 @@ if [ -n "${SLOW_SECOND:-}" ] && [ ! -e "$HOME/measured.$SLOW_FIND" ]; then
 elif [ -n "${SLOW_FIND:-}" ]; then
     : >"$HOME/measures.$SLOW_FIND"
     for _ in {1..200}; do [ -e "$HOME/go.$SLOW_FIND" ] || sleep 0.1; done
+    [ -z "${SECOND_FAILS:-}" ] || exit 1
 fi
 exec /usr/bin/find "$@"
 STUB
@@ -2666,6 +2680,19 @@ finish j5
 has "$key"
 finish j6
 [[ $rc -eq 0 && $out == *RAN* ]] || fail "a job did not start during the second measurement (rc $rc): $out"
+# That job can remove files, and then the measurement fails: nothing to report.
+fill "$key" 600
+SECOND_FAILS=1 SLOW_SECOND=1 SLOW_FIND=m5 shell=$tmp/shell5 start j7 "exec $sid img 30"
+: >"$tmp/release.j7"
+appears "$tmp/measures.m5"
+start j8 "exec $sid2 img 30"
+appears "$tmp/started.j8"
+: >"$tmp/go.m5"
+finish j7
+[[ $rc -eq 0 && $out != *emptied* && $out != *cannot* ]] || fail "j7 (rc $rc): $out"
+has "$key"
+finish j8
+[[ $rc -eq 0 && $out == *RAN* ]] || fail "j8 (rc $rc): $out"
 
 # While KEY.old is removed a job starts at once, with a new cache, and another clear
 # neither fails nor says that the cache is in use. First what a clear renamed, then
@@ -2737,6 +2764,14 @@ begun=$SECONDS
 HANG="ps -q --filter label=taskcrane-cache=$key" JOB_FAILS=7 run_verb "exec $sid img 30"
 in_time "no word on containers"
 has "$key"
+# And one that does not remove the job's container: CACHE_SECONDS for that, and
+# DOCKER_SECONDS for the last try when the call ends.
+begun=$SECONDS
+HANG='rm -f' JOB_FAILS=7 run_verb "exec $sid img 30"
+[[ $rc -eq 7 && $((SECONDS - begun)) -lt 12 ]] ||
+    fail "a docker rm that hangs (rc $rc, $((SECONDS - begun)) s): $out"
+has "$key"
+flock -n -x "$caches/$key.lock" true || fail "a docker rm that hangs: $key.lock is still held"
 # The reaper finishes both.
 MIN_FREE_MB=0 reap
 empty "$key"
@@ -2773,6 +2808,10 @@ for name in "$key.lock" "$key.old.lock"; do
     says 'is not a file' "cache-clear $key"
     [ ! -e "$tmp/outside/made" ] || fail "a linked lock file was followed"
     unlink "$caches/$name"
+    mkdir "$caches/$name"
+    says 'is not a file' "exec $sid img"
+    says 'is not a file' "cache-clear $key"
+    rmdir "$caches/$name" || fail "the folder $name was changed"
     : >"$caches/$name"
 done
 mv "$caches" "$tmp/caches.kept"

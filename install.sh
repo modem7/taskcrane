@@ -689,7 +689,8 @@ in_system_docker() { # PID
 }
 
 # Sets found to the processes of worker and of its subordinate uids, which containers
-# run as. Not for a subshell, which would forget foreign_range. With spare_docker set, not those in the machine's own Docker.
+# run as. Not for a subshell, which would forget foreign_range. With spare_docker set, not
+# those in the machine's own Docker.
 spare_docker=
 worker_pids() {
     local subuid=/etc/subuid processes

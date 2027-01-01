@@ -325,7 +325,7 @@ empty "$big"
 rm "$tmp/mounts/$big"
 
 # The second measurement of a cache tries its lock as a new job does. With JOB_STAYS that
-# job is still there afterwards.
+# job is still there afterwards, with FIND_FAILS it removed files: the measurement fails.
 step="a job starts during the second measurement"
 cat >"$tmp/sys/find" <<'STUB'
 #!/bin/bash
@@ -337,6 +337,7 @@ if [[ $* == *-printf* ]]; then
         if [ -n "${JOB_STAYS:-}" ]; then /bin/sleep 3 >/dev/null 2>&1 & fi
         exec 9>&-
     fi
+    [[ -z ${FIND_FAILS:-} || $(grep -c measured "$HOME/measures") -lt 2 ]] || exit 1
 fi
 exec /usr/bin/find "$@"
 STUB
@@ -347,6 +348,19 @@ for stays in '' 1; do
     JOB_STAYS=$stays reap 50000
     [ "$(tail -n 1 "$tmp/measures")" = shared ] || fail "the job had to wait"
     if [ -n "$stays" ]; then has "$big"; else empty "$big"; fi
+done
+step="the second measurement fails"
+for stays in '' 1; do
+    fill "$big" 600
+    : >"$tmp/measures"
+    FIND_FAILS=1 JOB_STAYS=$stays reap 50000
+    has "$big"
+    # Worth a word only when no job is the reason.
+    if [ -n "$stays" ]; then
+        [[ $out != *cannot* ]] || fail "blamed the cache for a job: $out"
+    else
+        [[ $out == *"cannot measure the dependency cache $big"* ]] || fail "said nothing: $out"
+    fi
 done
 rm "$tmp/sys/find"
 

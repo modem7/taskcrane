@@ -143,6 +143,8 @@ empty_cache() ( # KEY [GB]
         flock -n -s "$cache_fd" || exit 1
         [ -d "$cache" ] || exit 0
         if ! kb=$(cache_kb "$cache"); then
+            # A job that started meanwhile can have removed files: no fault of the cache.
+            flock -n -x "$cache_fd" || exit 1
             echo "taskcrane-reap: cannot measure the dependency cache $1" >&2
             exit 2
         fi
