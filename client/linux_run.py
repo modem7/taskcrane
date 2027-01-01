@@ -1494,6 +1494,14 @@ def selection_from(args: argparse.Namespace) -> Selection:
     return Selection(only, check_src(Path(args.src)))
 
 
+def say(text: str) -> None:
+    """A message on stderr, where the terminal may be gone: that changes nothing."""
+    try:
+        print(f"linux-run: {text}", file=sys.stderr, flush=True)
+    except OSError:
+        mcp_emit(sys.stderr, b"")  # or the line kept in the buffer fails again at exit
+
+
 def print_session(sid: str) -> None:
     """Say the id at once: a killed client skips `end`, and the caller can then run it."""
     print(f"linux-run: session {sid}", file=sys.stderr, flush=True)
@@ -1528,14 +1536,15 @@ def run_docker(backend, args: argparse.Namespace) -> int:
                     args.timeout, args.include_secrets, selection.baseline)
         code = docker_steps(backend, args, sid, argv, selection)
     finally:
+        ignore_hangup()
         try:
             backend.end(sid)
         except Failure as exc:
             report.end_error = str(exc)
-            print(f"linux-run: {exc}; run `end {sid}` by hand", file=sys.stderr)
+            say(f"{exc}; run `end {sid}` by hand")
         except BaseException as exc:  # a second Ctrl-C too
             report.end_error = end_failure(exc)
-            print(f"linux-run: {report.end_error}; run `end {sid}` by hand", file=sys.stderr)
+            say(f"{report.end_error}; run `end {sid}` by hand")
             raise
     if code:  # it is the command's, though `get` ran since
         report.stage = "docker"
@@ -1578,9 +1587,7 @@ def hangup_interrupts():
         return
 
     def interrupt(signum, frame):
-        # Once: the shell and the kernel may each send one, and the second must
-        # not stop `end`. Ignored, so that the ssh for `end` ignores it too.
-        signal.signal(signum, signal.SIG_IGN)
+        signal.signal(signum, signal.SIG_IGN)  # once: shell and kernel may each send one
         raise KeyboardInterrupt
 
     old = signal.signal(signal.SIGHUP, interrupt)
@@ -1588,6 +1595,13 @@ def hangup_interrupts():
         yield
     finally:
         signal.signal(signal.SIGHUP, old)
+
+
+def ignore_hangup() -> None:
+    """Called before `end`, which no hangup may stop; the ssh it starts inherits
+    this. hangup_interrupts puts the old handler back."""
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 
 def run_job(backend, args: argparse.Namespace) -> int:
@@ -1599,7 +1613,7 @@ def run_job(backend, args: argparse.Namespace) -> int:
         with hangup_interrupts():
             return run_steps(backend, args)
     except KeyboardInterrupt:
-        mcp_log("interrupted")  # not print: the terminal may be gone
+        say("interrupted")
         args.report.error = "interrupted"
         return 130
     finally:
@@ -1645,11 +1659,12 @@ def run_steps(backend, args: argparse.Namespace) -> int:
             report.stage = "exec"
         return code
     finally:
+        ignore_hangup()
         try:
             backend.end(sid)
         except BaseException as exc:  # a second Ctrl-C too: the exit code stands
             why = report.end_error = end_failure(exc)
-            print(f"linux-run: {why}; run `end {sid}` by hand", file=sys.stderr)
+            say(f"{why}; run `end {sid}` by hand")
 
 
 # `mcp`: the verbs as tools of a Model Context Protocol server, over stdio. A tool
@@ -2473,14 +2488,19 @@ def run_reported(args: argparse.Namespace) -> int:
     try:
         code = dispatch(args)
     except KeyboardInterrupt:
-        print("linux-run: interrupted", file=sys.stderr)
+        say("interrupted")
         args.report.error = "interrupted"
         code = 130
     except BaseException as exc:
         args.report.error = report_error(exc)
         raise
     finally:
-        print(args.report.line(code, time.monotonic() - began), flush=True)
+        try:
+            print(args.report.line(code, time.monotonic() - began), flush=True)
+        except OSError:
+            if code != 130:
+                raise
+            mcp_emit(sys.stdout, b"")  # the terminal is gone: the exit code stands
     return code
 
 

@@ -4287,9 +4287,11 @@ def test_run_ignores_sighup_under_nohup(worker, shim, monkeypatch, argv, verb, c
 
 
 @pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@pytest.mark.parametrize("then", ["a hangup", "success", "Ctrl-C"])
 @pytest.mark.parametrize("argv,verb,code", ONE_SHOTS)
-def test_a_second_sighup_does_not_stop_end(worker, monkeypatch, capfd, argv, verb, code):
-    """A closing terminal can send it twice: from the shell and from the kernel."""
+def test_a_sighup_during_end_does_not_stop_it(worker, monkeypatch, capfd, argv, verb, code, then):
+    """The first one too, when the job finished or Ctrl-C came before it. After a
+    hangup it is the second: the shell and the kernel may each send one."""
     def hang_up():
         os.kill(os.getpid(), signal.SIGHUP)
         time.sleep(0.2)
@@ -4297,11 +4299,16 @@ def test_a_second_sighup_does_not_stop_end(worker, monkeypatch, capfd, argv, ver
     end = lr.StaticVm.end
 
     def job(*args, **kwargs):
-        hang_up()
+        if then == "a hangup":
+            hang_up()
+        if then == "Ctrl-C":
+            raise KeyboardInterrupt
         return 0
 
     def ending(self, sid):
         hang_up()
+        # Ignored, not only caught: the ssh for `end` inherits that.
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
         end(self, sid)
 
     def before(signum, frame):  # without the client's handler the test fails, not dies
@@ -4318,8 +4325,36 @@ def test_a_second_sighup_does_not_stop_end(worker, monkeypatch, capfd, argv, ver
         assert signal.getsignal(signal.SIGHUP) is before
     finally:
         signal.signal(signal.SIGHUP, old)
-    assert got == code
+    assert got == (0 if then == "success" else code)
     assert verbs(worker) == ["begin", "put", "end"]
+
+
+JSON_ONE_SHOTS = [(["run", "--json", "--", "true"], "exec", 130),
+                  (["docker", "--json", "--", "images"], "docker", 130)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no SIGHUP on Windows")
+@pytest.mark.parametrize("fail", ["", "end"], ids=["end works", "end fails"])
+@pytest.mark.parametrize("argv,verb,code", ONE_SHOTS + JSON_ONE_SHOTS)
+def test_a_terminal_that_is_gone_keeps_the_exit_code(worker, shim, monkeypatch, argv, verb,
+                                                     code, fail):
+    """Neither stdout nor stderr can be written: no message may change the outcome."""
+    monkeypatch.setenv("FAKE_JOB_SLOW", "50")
+    monkeypatch.setenv("FAKE_FAIL", fail)
+    monkeypatch.setenv("FAKE_STDERR", "boom")
+    client = subprocess.Popen([sys.executable, str(shim), *argv], process_group=0,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_for(worker / "job-started")
+        client.stdout.close()
+        client.stderr.close()
+        os.killpg(client.pid, signal.SIGHUP)
+        client.wait(30)
+    finally:
+        client.kill()
+        client.wait()
+    assert verbs(worker) == ["begin", "put", verb, "end"]
+    assert client.returncode == code
 
 
 def test_mcp_signal_handlers_are_put_back(monkeypatch, capfd):
