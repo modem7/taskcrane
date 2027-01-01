@@ -12,7 +12,7 @@ Run Linux-only work on a disposable worker. The agent, its memory and its settin
 - The command needs Linux (a package, a toolchain, a service, a Docker image) and the local OS cannot run it.
 - Not for work that runs locally, and never for anything that needs secrets: the worker has none and gets none. Never put a token or password in a script or file you send.
 
-If no worker is configured (`--host`, `LINUX_RUN_HOST` or `host` in the user's [config file](#config-file)), say so and stop; do not guess a host. If the user names another Linux host to test on, use that instead.
+If no worker is configured (`--host`, `LINUX_RUN_HOST`, or `host` or a named worker in the user's [config file](#config-file)), say so and stop; do not guess a host. If the user names another Linux host to test on, use that instead.
 
 ## When the user asks what you can do
 
@@ -33,7 +33,7 @@ If the user asks what linux-run can do, or what the options are, answer with thi
 | Read the outcome as data | "Give me the result as JSON" | `--json` |
 | Use different tools | "Run it on Debian 12" | `--image debian:12` |
 | Allow a job more time | "Give it 30 minutes" | `--timeout 1800` (2 hours at most; the worker's owner may allow less) |
-| Use another worker | "Run it on my other worker" | `--host` |
+| Use another worker | "Run it on my other worker", "Run it on arm64" | `--worker`, `--arch`, `--host` |
 | Send `.env*` and `.ssh` files too | Only if you say so yourself | `--include-secrets` |
 
 Limits to mention: a job gets no secrets and, by default, cannot reach the local network; `exec` and `docker run` get at most 4 GB of memory and 4 CPUs unless the worker's owner set other limits.
@@ -53,7 +53,7 @@ python3 "$S" doctor                                          # is the worker set
 
 `run` takes a command after `--` or `-f FILE`, never both. It fetches whatever the command's exit code, so logs come back from a failed job, and ends the session after a failure or Ctrl-C too; if `end` fails it warns with the session id. It exits with the command's code; if `get` fails after a command that succeeded, with `get`'s.
 
-`run`, and `docker` without `--id`, print `linux-run: session <id>` on stderr as soon as the session starts. A client that is killed outright (for example by the caller's tool timeout) cannot run `end`: run `python3 "$S" end <id>` yourself (`python3 "$S" --host <alias> end <id>` if you gave a host). Keep the caller's timeout well above `--timeout`, which applies to each of `put`, `exec`, `docker` and `get` on its own, so a whole call can take several times as long; for a long job, run the call in the background.
+`run`, and `docker` without `--id`, print `linux-run: session <id>` on stderr as soon as the session starts. A client that is killed outright (for example by the caller's tool timeout) cannot run `end`: run `python3 "$S" end <id>` yourself (`python3 "$S" --host <alias> end <id>` if you gave a host; an id that ends in `@NAME` needs no option). Keep the caller's timeout well above `--timeout`, which applies to each of `put`, `exec`, `docker` and `get` on its own, so a whole call can take several times as long; for a long job, run the call in the background.
 
 For more than one job in a session, take the steps one by one:
 
@@ -110,6 +110,8 @@ On Windows use `py -3` in place of `python3`. Git Bash rewrites path-like argume
 | Option | Default | Effect |
 |---|---|---|
 | `--host` | `$LINUX_RUN_HOST`, else the user file | Worker ssh alias |
+| `--worker NAME` | `$LINUX_RUN_WORKER`, else the user file | A [named worker](#several-workers) |
+| `--arch amd64\|arm64` | `$LINUX_RUN_ARCH` | A named worker of that architecture |
 | `--image` | `$LINUX_RUN_IMAGE`, else a config file, else `ubuntu:24.04` | Image for `put`, `exec` and `run`; must contain `tar` (put) and `sh` (exec). The bare default has almost no tools: point `LINUX_RUN_IMAGE` at a job image with your toolchain (the worker's installer also pulls one, listed in `/etc/taskcrane/images` on the worker) |
 | `--timeout` | `$LINUX_RUN_TIMEOUT`, else a config file, else 600 | Seconds for each of `put`, `exec`, `docker` and `get`, in `run` too, and for `cache clear`. For `exec` and `docker` it is also sent to the worker as the job limit (at most 7200, or less if the worker's owner says so); the worker kills the container and exits 124 |
 | `--include-secrets` | off | Option of `put`, `run` and `docker`, given after the verb: also send `.env*` files and `.ssh` folders. Not with `docker --id` |
@@ -119,7 +121,7 @@ On Windows use `py -3` in place of `python3`. Git Bash rewrites path-like argume
 | `--backend` | `$LINUX_RUN_BACKEND`, else `static-vm` | Only `static-vm` exists |
 | `exec -f FILE`, `run -f FILE` | | Run a script from a file (`-` for stdin) instead of a command after `--` |
 
-Put `--host`, `--backend`, `--image` and `--timeout` before the verb; a verb's own options go after it (`linux_run.py --image debian:12 exec ID -- cmd`); `exec` takes only `-f` after it.
+Put `--host`, `--worker`, `--arch`, `--backend`, `--image` and `--timeout` before the verb; a verb's own options go after it (`linux_run.py --image debian:12 exec ID -- cmd`); `exec` takes only `-f` after it.
 
 `put`, `run` and `docker` do not send files named `.env*` or anything under a `.ssh` folder (as named or as a link or junction resolves), and name what they left out on stderr. The worker is meant to hold no secrets: send these only when the user says to, with `--include-secrets`. Other secret files are not recognised.
 
@@ -149,7 +151,7 @@ Optional INI files, so that the variables need not be set. Each value comes from
 
 | File | Where | Keys |
 |---|---|---|
-| User | `~/.config/linux-run/config.ini` (`$XDG_CONFIG_HOME` is honoured); on Windows `%APPDATA%\linux-run\config.ini` | `host`, `image`, `timeout`, `cache`, `project_images` |
+| User | `~/.config/linux-run/config.ini` (`$XDG_CONFIG_HOME` is honoured); on Windows `%APPDATA%\linux-run\config.ini` | `host`, `worker`, `image`, `timeout`, `cache`, `project_images`, and [`[worker:NAME]` sections](#several-workers) |
 | Project | `.linux-run.ini`, searched from the current folder up to the Git root (outside Git, the current folder only) | `image`, `timeout`, `cache` (only to turn it off) |
 
 ```ini
@@ -169,10 +171,36 @@ timeout = 1800
 
 - A project file's `image` is used only if `project_images` in the user file names it; the list is empty by default. Otherwise `put`, `exec`, `run` and `docker` without `--id` stop and say what to add. Nothing falls back to another image.
 - `project_images` takes exact names, or a prefix ending in `*`, separated by commas or spaces (indented lines may continue it). The `*` is a plain prefix match, so end a pattern in `/*`: `ghcr.io/me*` also allows `ghcr.io/me-evil/a`, and `python:*` also allows the registry `python:5000`. A bare `*` allows every image and must be the only entry.
-- `host` and `project_images` in a project file are ignored with a warning. A project `timeout` over 7200 is lowered to 7200.
+- `host`, `worker`, worker sections and `project_images` in a project file are ignored with a warning. A project `timeout` over 7200 is lowered to 7200.
 - `cache` takes `1`, `yes`, `true` or `on`, or `0`, `no`, `false` or `off`, in any case, as does `LINUX_RUN_CACHE`. A project file can only turn the cache off: a true value there is ignored with a warning.
 - Put comments on their own lines, starting with `#` or `;`. A comment after a value becomes part of it, and `#` or `;` in `project_images` is an error.
-- A broken file (not valid INI or UTF-8, no `[linux-run]` header, a bad `timeout` or `cache`, a line over 1024 characters, over 64 KiB) stops every command that reads it, `end` included, and names the file. Fix or remove a broken project file, or run `end` from outside the project. A bad `LINUX_RUN_CACHE` stops the same commands, wherever they are run.
+- A broken file (not valid INI or UTF-8, no `[linux-run]` header (not needed when the file has only worker sections), a [worker rule](#several-workers) broken, a bad `timeout` or `cache`, a line over 1024 characters, over 64 KiB) stops every command that reads it, `end` included, and names the file. Fix or remove a broken project file, or run `end` from outside the project. A bad `LINUX_RUN_CACHE` stops the same commands, wherever they are run.
+
+### Several workers
+
+The user file can name workers, each in its own section; a project file never chooses one.
+
+```ini
+[linux-run]
+# the default worker; optional
+worker = vm
+
+[worker:vm]
+host = linux-worker
+arch = amd64
+
+[worker:pi]
+host = pi-worker
+arch = arm64
+```
+
+- A name is up to 32 letters, digits, `.`, `_` or `-`, starting with a letter or digit. `host` is required; `arch` is `amd64` or `arm64` and optional. `worker` must name a section, and `[linux-run]` cannot have both `host` and `worker`.
+- The first of the options, the environment and the user file that names a worker decides; two of `--host`, `--worker` and `--arch` (or their variables, or the `host` and `worker` keys) in the same place are refused. `host` alone, also beside worker sections, is the default worker.
+- With no default, a single named worker is used; with several, the call is refused and names them.
+- `--arch` takes the default worker if it declares that architecture, else the first in the file that does. A worker with no `arch` never matches, and an unreachable match is an error, not a reason to try another.
+- On a named worker, `begin`, `run`, `docker` and `--json` give the session id as `<16 hex>@NAME`. Use it whole: the call goes to that worker whatever the environment says, and an option that disagrees is refused. If the name has left the config, `--host ALIAS end <16 hex>` ends the session.
+- `doctor` checks the selected worker, lists all the named ones without contacting them, and fails when a worker's declared `arch` is not what it reports (a worker needs `install.sh --upgrade` to report one). `cache clear`, with or without `--all`, acts on the selected worker only.
+- A client of v0.10.0 or earlier ignores worker sections with a warning and so finds no worker in a file that has only those. It refuses a file with no `[linux-run]` header, so keep the header in a file that you share with one.
 
 ## Dependency cache
 
@@ -181,7 +209,7 @@ Off unless asked for. With it, the `exec` calls of a session (and `run`) get a f
 ```bash
 python3 "$S" run --cache --src . -- make test
 python3 "$S" cache clear                       # this project's; --src DIR for another folder
-python3 "$S" cache clear --all                 # every project's
+python3 "$S" cache clear --all                 # every project's, on the selected worker
 ```
 
 - Turn it on with `--cache`, `LINUX_RUN_CACHE` or `cache = yes` in the user file. A project file can only turn it off.

@@ -470,6 +470,21 @@ reports() { # MODE
 loaded
 every_verb runs
 reports blocked
+case $(uname -m) in x86_64) arch=arch=amd64 ;; aarch64) arch=arch=arm64 ;; *) arch= ;; esac
+[[ $(grep '^arch=' <<<"$out" || true) == "$arch" ]] || fail "status: wanted '$arch': $out"
+# Another machine, or a failing uname, reports none and status still works.
+machine_is() { # UNAME-SCRIPT WANTED-LINE
+    printf '#!/bin/sh\n%s\n' "$1" >"$tmp/sys/uname"
+    chmod +x "$tmp/sys/uname"
+    run_verb status
+    [[ $rc -eq 0 && $(grep '^arch=' <<<"$out" || true) == "$2" && $out == *work_dirs=* ]] ||
+        fail "status with uname '$1' (rc $rc), wanted '$2': $out"
+}
+machine_is 'echo x86_64' arch=amd64
+machine_is 'echo aarch64' arch=arm64
+machine_is 'echo riscv64' ''
+machine_is 'exit 1' ''
+rm "$tmp/sys/uname"
 # The release is reported only from a file that holds one.
 [[ $out != *release=* ]] || fail "status: a release without a release file: $out"
 # Whether docker can keep a job to its limits. A docker that is down, or answers with

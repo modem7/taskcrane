@@ -254,7 +254,8 @@ cmp "$tmp/allow.before" /etc/taskcrane/egress-allow || die "upgrade changed the 
 release=$(sed -n 's/^RELEASE=//p' "$root/install.sh")
 status=$("$tmp/ssh" tc status)
 echo "$status"
-for line in "release=$release" firstboot=done docker=ok egress=open; do
+case $machine in aarch64) expected=arm64 ;; *) expected=amd64 ;; esac
+for line in "release=$release" "arch=$expected" firstboot=done docker=ok egress=open; do
     grep -xF "$line" <<<"$status" >/dev/null || die "status after the upgrade lacks $line"
 done
 worker_docker image inspect busybox:1.37 >/dev/null || die "upgrade did not pull the owner's image"
