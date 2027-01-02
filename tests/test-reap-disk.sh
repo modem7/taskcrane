@@ -19,7 +19,7 @@ sed -e "s#^IMAGE_LIST=.*#IMAGE_LIST=$tmp/job-images#" \
 echo open >"$tmp/egress"
 printf '%s\n' job:latest base:1 >"$tmp/job-images"
 # In sys: stand-ins for system programs.
-mkdir "$tmp/bin" "$tmp/sys" "$tmp/img" "$tmp/ctr"
+mkdir "$tmp/bin" "$tmp/sys" "$tmp/img" "$tmp/ctr" "$tmp/mounts"
 # The stub logs its arguments. An image with a session label is a file in img,
 # with the label's value in it, and a line in "labelled". No job image is there.
 cat >"$tmp/bin/docker" <<'STUB'
@@ -31,6 +31,12 @@ case "$1 ${2:-}" in
         cat "$HOME/labelled" ;;
     # A container is a file in ctr, with the time it was made in it.
     "ps -aq") ls "$HOME/ctr" ;;
+    # Running containers that have the cache KEY are in mounts/KEY.
+    "ps -q")
+        [ -z "${MOUNTS_HANG:-}" ] || exec sleep 60
+        [ -z "${MOUNTS_FAIL:-}" ] || exit 1
+        key=${*: -1}
+        cat "$HOME/mounts/${key#label=taskcrane-cache=}" 2>/dev/null ;;
     "inspect -f") exec cat "$HOME/ctr/${*: -1}" ;;
     "image inspect") exec cat "$HOME/img/${*: -1}" 2>/dev/null ;;
     "network ls")
@@ -50,7 +56,14 @@ esac
 STUB
 cat >"$tmp/sys/df" <<'STUB'
 #!/bin/sh
-printf 'header\nfs 0 0 %s 0%% /\n' "$(cat "$HOME/free_mb")"
+case "$1" in
+    # In "inodes": how many there are, and how many are free.
+    -Pi)
+        [ -z "${INODES_FAIL:-}" ] || exit 1
+        read -r all free <"$HOME/inodes"
+        printf 'header\nfs %s 0 %s 0%% /\n' "$all" "$free" ;;
+    *) printf 'header\nfs 0 0 %s 0%% /\n' "$(cat "$HOME/free_mb")" ;;
+esac
 STUB
 # $* and $HOME are for the stub to expand.
 # shellcheck disable=SC2016
@@ -93,6 +106,7 @@ pull='pull --quiet job:latest'
 : >"$tmp/labelled"
 : >"$tmp/networks"
 mkdir -p "$tmp/work/$live"
+echo '1000 500' >"$tmp/inodes"
 
 step="plenty of disk"
 reap 50000
@@ -111,9 +125,46 @@ before "$all_cache" "$pull"
 step="the limit itself is not low"
 reap 10240
 not_called "$low_prune"
+step="no number for the free space"
+reap -
+not_called "$low_prune"
 step="just under the limit"
 reap 10239
 called "$low_prune"
+
+# Under 5% of them, when the filesystem has a number of them at all.
+inodes() { # ALL FREE
+    step="inodes: $2 free of $1"
+    echo "$1 $2" >"$tmp/inodes"
+    reap 50000
+}
+inodes 1000 40
+before "$low_prune" "$all_cache"
+[[ $out == *'40 of 1000 inodes free'* && $out != *MB* ]] || fail "did not say why: $out"
+inodes 1000 0
+called "$low_prune"
+inodes 1000 49
+called "$low_prune"
+for free in 50 60; do
+    inodes 1000 "$free"
+    not_called "$low_prune"
+    not_called "$all_cache"
+done
+for all in 0 - ''; do
+    for free in 0 -; do
+        inodes "$all" "$free"
+        not_called "$low_prune"
+    done
+done
+inodes 1000 -
+not_called "$low_prune"
+inodes 1000 40
+INODES_FAIL=1 reap 50000
+not_called "$low_prune"
+step="both are low"
+reap 500
+[[ $out == *'500 MB'*'40 of 1000 inodes free'* ]] || fail "did not say why: $out"
+echo '1000 500' >"$tmp/inodes"
 
 step="other limits"
 CACHE_MAX=2GB MIN_FREE_MB=100 reap 500
@@ -249,6 +300,69 @@ exec {held}>&-
 reap 500
 empty "$big"
 [ -d "$tmp/cache/other" ] || fail "removed a folder that is no cache"
+
+step="a running container has a dependency cache, and nobody its lock"
+fill "$small" 200
+fill "$big" 600
+echo c1 >"$tmp/mounts/$big"
+reap 50000
+has "$big"
+reap 500
+has "$big"
+empty "$small"
+step="docker does not say who has a dependency cache"
+MOUNTS_FAIL=1 reap 50000
+empty "$big"
+fill "$big" 600
+sed 's/^DOCKER_SECONDS=.*/DOCKER_SECONDS=2/' "$tmp/reap" >"$tmp/reap.full"
+mv "$tmp/reap" "$tmp/reap.kept"
+mv "$tmp/reap.full" "$tmp/reap"
+begun=$SECONDS
+MOUNTS_HANG=1 reap 50000
+mv "$tmp/reap.kept" "$tmp/reap"
+empty "$big"
+[ $((SECONDS - begun)) -lt 10 ] || fail "waited $((SECONDS - begun))s for docker"
+rm "$tmp/mounts/$big"
+
+# The second measurement of a cache tries its lock as a new job does. With JOB_STAYS that
+# job is still there afterwards, with FIND_FAILS it removed files: the measurement fails.
+step="a job starts during the second measurement"
+cat >"$tmp/sys/find" <<'STUB'
+#!/bin/bash
+if [[ $* == *-printf* ]]; then
+    echo measured >>"$HOME/measures"
+    if [ "$(grep -c . "$HOME/measures")" -eq 2 ]; then
+        exec 9<>"$1.lock"
+        ! flock -n -s 9 || echo shared >>"$HOME/measures"
+        if [ -n "${JOB_STAYS:-}" ]; then /bin/sleep 3 >/dev/null 2>&1 & fi
+        exec 9>&-
+    fi
+    [[ -z ${FIND_FAILS:-} || $(grep -c measured "$HOME/measures") -lt 2 ]] || exit 1
+fi
+exec /usr/bin/find "$@"
+STUB
+chmod +x "$tmp/sys/find"
+for stays in '' 1; do
+    fill "$big" 600
+    : >"$tmp/measures"
+    JOB_STAYS=$stays reap 50000
+    [ "$(tail -n 1 "$tmp/measures")" = shared ] || fail "the job had to wait"
+    if [ -n "$stays" ]; then has "$big"; else empty "$big"; fi
+done
+step="the second measurement fails"
+for stays in '' 1; do
+    fill "$big" 600
+    : >"$tmp/measures"
+    FIND_FAILS=1 JOB_STAYS=$stays reap 50000
+    has "$big"
+    # Worth a word only when no job is the reason.
+    if [ -n "$stays" ]; then
+        [[ $out != *cannot* ]] || fail "blamed the cache for a job: $out"
+    else
+        [[ $out == *"cannot measure the dependency cache $big"* ]] || fail "said nothing: $out"
+    fi
+done
+rm "$tmp/sys/find"
 
 step="which docker"
 # The system's only when there is no rootless one.

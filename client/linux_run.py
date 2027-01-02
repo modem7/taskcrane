@@ -37,7 +37,7 @@ A worker is an ssh alias (`--host`, LINUX_RUN_HOST or `host` in the user's confi
 file). The user's config file can also name several, in `[worker:NAME]` sections:
 `--worker NAME` or `--arch amd64|arm64` (LINUX_RUN_WORKER, LINUX_RUN_ARCH) picks one,
 and its session ids end in `@NAME`. The worker's key is bound to a forced command that accepts only these verbs: `begin [KEY]`,
-`put ID IMAGE`,
+`put ID IMAGE [SECONDS]`,
 `exec ID IMAGE [SECONDS]`, `docker ID SECONDS`, `get ID`, `end ID`, `cache-clear KEY|all`
 and the read-only `status`. Only the `static-vm` backend exists.
 
@@ -564,8 +564,16 @@ class StaticVm:
     def put(self, sid: str, image: str, src: Path, timeout: int,
             include_secrets: bool = False, hashes: dict[str, bytes] | None = None) -> int:
         data = pack(src, include_secrets, hashes)
-        proc = subprocess.run(self._argv("put", bare_id(sid), image), input=data,
-                              capture_output=True, timeout=timeout)
+        try:
+            # As in exec: the worker enforces SECONDS, and an old one ignores it.
+            proc = subprocess.run(
+                self._argv("put", bare_id(sid), image, str(min(timeout, MAX_JOB_SECONDS))),
+                input=data, capture_output=True, timeout=timeout + EXEC_GRACE)
+        except subprocess.TimeoutExpired:
+            raise Failure(
+                f"put timed out after {timeout}s and the worker did not answer; "
+                f"the container may still run until `end {sid}` or the reaper "
+                f"removes it", 124)
         if proc.returncode != 0:
             raise Failure(f"put failed: {worker_error(proc.stderr)}", proc.returncode)
         return len(data)

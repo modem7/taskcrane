@@ -6,10 +6,10 @@
 # (running ones too) older than MAX_HOURS (default 12), workdirs of sessions not
 # used for that long, and the networks, images, lock files and image lists of sessions
 # that are gone. Then keeps the disk in check: old unused images, the build cache above
-# CACHE_MAX (default 10GB), and, with less than MIN_FREE_MB (default 10240) free,
-# every unused image and all build cache. Open sessions' builds are kept. A
-# project's dependency cache goes when it is over its limit, or when the disk is that
-# low, unless a job uses it.
+# CACHE_MAX (default 10GB), and, with less than MIN_FREE_MB (default 10240) free
+# or less than 5% of the inodes, every unused image and all build cache. Open sessions'
+# builds are kept. A project's dependency cache goes when it is over its limit, or when
+# the disk is that low, unless a job or a running container uses it.
 set -euo pipefail
 
 # As in taskcrane-shell.
@@ -29,6 +29,7 @@ EGRESS_FILE=/etc/taskcrane/egress
 CACHE_ROOT="$HOME/cache"
 CACHE_MAX_FILE=/etc/taskcrane/cache-max
 KB_PER_GB=1048576
+DOCKER_SECONDS=30
 PROBE_ADDR=/dev/udp/127.255.255.254/9
 PROBE_SHELL=/bin/bash
 
@@ -52,7 +53,7 @@ remove_tree() { # DIR
     rm -rf -- "$1" 2>/dev/null || "$HOME/bin/rootlesskit" rm -rf -- "$1" </dev/null
 }
 
-# From here to cache_keys as in taskcrane-shell, but with no time limit.
+# From here to cache_keys as in taskcrane-shell, but with no time limit for a whole call.
 # The largest size of a project's cache in GB: a whole number that install.sh wrote.
 cache_max() {
     local max=
@@ -107,7 +108,16 @@ drop_old() { # KEY
     fi
 }
 
-# Removes a cache, with GB only one that is larger. Status 1: a job uses it; 2: it
+# True when a running container has the cache: one can outlive the call that held the lock
+# for it. Without an answer from docker within DOCKER_SECONDS, the lock alone counts.
+cache_mounted() { # KEY
+    local running
+    running=$(timeout -s KILL "$DOCKER_SECONDS" "$DOCKER" ps -q --filter "label=taskcrane-cache=$1" \
+        2>/dev/null </dev/null {cache_fd}>&- {old_fd}>&-) || return 1
+    [ -n "$running" ]
+}
+
+# Removes a cache, with GB only one that is larger. Status 1: in use; 2: it
 # could not be done, and stderr says why. The lock files stay: a new one beside a
 # lock that is still held would let a job in. KEY is renamed first, so that a
 # removal cut short does not leave a job half a cache; the next one takes KEY.old.
@@ -122,22 +132,27 @@ empty_cache() ( # KEY [GB]
     if [ -n "${2:-}" ]; then
         flock -n -x "$cache_fd" || exit 1
         # Measuring can take long, so first without the locks: a new job need not wait
-        # and a clear is not refused. What counts is the size under the lock.
+        # and a clear is not refused. What counts is the second size, which is taken with
+        # the lock shared: a new job need not wait for that either, and then the cache
+        # stays. Another clear waits for $old_fd.
         flock -u "$cache_fd"
         flock -u "$old_fd"
         ! kb=$(cache_kb "$cache") || [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
         # Again: another call can have left one meanwhile.
         drop_old "$1" || exit 2
-    fi
-    flock -n -x "$cache_fd" || exit 1
-    [ -d "$cache" ] || exit 0
-    if [ -n "${2:-}" ]; then
+        flock -n -s "$cache_fd" || exit 1
+        [ -d "$cache" ] || exit 0
         if ! kb=$(cache_kb "$cache"); then
+            # A job that started meanwhile can have removed files: no fault of the cache.
+            flock -n -x "$cache_fd" || exit 1
             echo "taskcrane-reap: cannot measure the dependency cache $1" >&2
             exit 2
         fi
         [ "$kb" -gt "$(($2 * KB_PER_GB))" ] || exit 0
     fi
+    flock -n -x "$cache_fd" || exit 1
+    [ -d "$cache" ] || exit 0
+    ! cache_mounted "$1" || exit 1
     if ! mv -T -- "$cache" "$cache.old"; then
         echo "taskcrane-reap: cannot remove the dependency cache $1" >&2
         exit 2
@@ -249,9 +264,16 @@ empty_caches() { # [GB]
 }
 empty_caches "$(cache_max)"
 
+low=
 free_mb=$(df -Pm "$HOME" | awk 'NR==2 {print $4}')
-if [ "$free_mb" -lt "$MIN_FREE_MB" ]; then
-    echo "taskcrane-reap: ${free_mb} MB free, removing every unused image, the build cache and the unused dependency caches" >&2
+if [ "$free_mb" -lt "$MIN_FREE_MB" ]; then low="$free_mb MB"; fi
+# Some filesystems (btrfs) have no number of inodes: then there are 0, or "-".
+inodes=$(df -Pi "$HOME" 2>/dev/null | awk 'NR==2 {print $2, $4}') || inodes=
+if [[ $inodes =~ ^([1-9][0-9]*)\ ([0-9]+)$ ]] && ((BASH_REMATCH[2] * 20 < BASH_REMATCH[1])); then
+    low+="${low:+ and }${BASH_REMATCH[2]} of ${BASH_REMATCH[1]} inodes"
+fi
+if [ -n "$low" ]; then
+    echo "taskcrane-reap: $low free, removing every unused image, the build cache and the unused dependency caches" >&2
     "$DOCKER" image prune -af --filter "label!=taskcrane-session" >/dev/null || true
     "$DOCKER" builder prune -af >/dev/null || true
     empty_caches

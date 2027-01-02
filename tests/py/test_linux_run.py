@@ -239,6 +239,17 @@ def test_worker_stderr_is_cleaned(worker, monkeypatch, tmp_path, capfd, verb):
     assert not set("\x1b\x07\t") & set(err)
 
 
+def test_put_timeout_names_the_cleanup(worker, monkeypatch, tmp_path, capfd):
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout"))
+
+    monkeypatch.setattr(lr, "pack", lambda *a: b"")
+    monkeypatch.setattr(lr.subprocess, "run", slow)
+    code, _, err = run(capfd, "--timeout", "3", "put", SID, "--src", str(tmp_path))
+    assert code == 124 and "put timed out after 3s and the worker did not answer" in err
+    assert f"`end {SID}`" in err
+
+
 def test_exec_timeout_names_the_cleanup(worker, monkeypatch, capfd):
     real = subprocess.run
 
@@ -354,14 +365,22 @@ def test_exec_seconds_default_and_clamp(worker, capfd):
     assert calls(worker)[-1]["words"][-1] == "7200"
 
 
-def test_put_and_get_do_not_get_seconds(worker, tmp_path, capfd):
+@pytest.mark.parametrize("timeout,sent", [("90", "90"), ("99999", "7200"), (None, "600")])
+def test_put_sends_the_timeout_as_seconds(worker, tmp_path, capfd, timeout, sent):
     run(capfd, "begin")
-    run(capfd, "put", SID, "--src", str(tmp_path))
+    options = ["--timeout", timeout] if timeout else []
+    assert run(capfd, *options, "put", SID, "--src", str(tmp_path))[0] == 0
+    assert calls(worker)[-1]["words"] == ["put", SID, "ubuntu:24.04", sent]
+
+
+def test_get_does_not_get_seconds(worker, tmp_path, capfd):
+    run(capfd, "begin")
     run(capfd, "get", SID, "--dest", str(tmp_path / "o"))
-    assert [len(c["words"]) for c in calls(worker)[1:]] == [3, 2]
+    assert calls(worker)[-1]["words"] == ["get", SID]
 
 
-def test_exec_waits_longer_than_the_worker(worker, monkeypatch, capfd):
+@pytest.mark.parametrize("argv", [["exec", SID, "--", "true"], ["put", SID]], ids=["exec", "put"])
+def test_the_client_waits_longer_than_the_worker(worker, monkeypatch, tmp_path, capfd, argv):
     seen = {}
     real = subprocess.run
 
@@ -369,9 +388,10 @@ def test_exec_waits_longer_than_the_worker(worker, monkeypatch, capfd):
         seen["timeout"] = k.get("timeout")
         return real(*a, **k)
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(lr.subprocess, "run", spy)
     run(capfd, "begin")
-    run(capfd, "--timeout", "50", "exec", SID, "--", "true")
+    run(capfd, "--timeout", "50", *argv)
     assert seen["timeout"] == 50 + lr.EXEC_GRACE
 
 

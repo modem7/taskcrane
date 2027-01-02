@@ -54,7 +54,7 @@ The worker's administrator, its root user and its hypervisor are trusted. So is 
 
 | Protection | Enforced by | Tested by |
 |---|---|---|
-| `exec` runs with no capabilities and no new privileges. Each `exec`, `docker run` and `put` container gets limits on memory, CPUs and processes: by default 4 GB (plus swap, if the worker has any), 4 CPUs and 512, or what the owner's file says. `docker run` has no new privileges too, but keeps Docker's default capabilities | `read_limits`, `set_limits`, the `put` and `exec` verbs | `tests/test-docker-filter.sh`; `tests/e2e.sh`, for `exec` and `docker run`. `no-new-privileges` and capabilities of `exec` are not tested on real Docker |
+| `exec` runs with no capabilities and no new privileges. Each `exec`, `docker run` and `put` container gets limits on memory, CPUs and processes: by default 4 GB (plus swap, if the worker has any), 4 CPUs and 512, or what the owner's file says. `docker run` has no new privileges too, but keeps Docker's default capabilities | `read_limits`, `set_limits`, the `put` and `exec` verbs | `tests/test-docker-filter.sh`; `tests/e2e.sh`. `no-new-privileges` and capabilities of `exec` are not tested on real Docker |
 | Containers run on rootless Docker, so root in a container is the user `worker` outside it, not root | `install_docker` in `install.sh` | `tests/e2e.sh`, "A container's files and its root" |
 | While the filter is on, traffic that leaves the worker's Docker cannot reach private and link-local ranges (cloud metadata included), the worker's own addresses and subnets, or anything over IPv6. Exceptions: the name servers on port 53, and `egress-allow` | `worker/taskcrane-egress` | `tests/test-egress-rules.sh`, `tests/e2e.sh`, "The network filter" |
 | With the filter wanted but not loaded, the worker refuses `put`, `exec` and `docker` | `egress_state`, `require_egress` | `tests/test-docker-filter.sh` |
@@ -95,7 +95,7 @@ These rest on the kernel, Docker, BuildKit and `slirp4netns`. A flaw in any of t
 - Removed files are deleted, not wiped.
 - With the [dependency cache](#the-dependency-cache) on, whatever a job writes to `/cache`, your source included, stays after `end`.
 - A stopped container that an abnormal end of a call left keeps what the job wrote in it until the session's next `docker run` or `build`, `end` or the clean-up.
-- Anonymous volumes, such as for an image's `VOLUME`, go with their container (`worker/taskcrane-shell`, `worker/taskcrane-reap`; `tests/test-docker-filter.sh` and `tests/test-reap-disk.sh` check the removal command, not real Docker). Those that v0.7.0 or earlier left stay, because nothing here prunes old volumes.
+- Anonymous volumes, such as for an image's `VOLUME`, go with their container (`worker/taskcrane-shell`, `worker/taskcrane-reap`; `tests/test-docker-filter.sh`, `tests/test-reap-disk.sh` and, on real Docker, `tests/e2e.sh`). Those that v0.7.0 or earlier left stay, because nothing here prunes old volumes.
 
 **The network**
 
@@ -126,8 +126,8 @@ Do not upgrade a compromised worker; make a new one.
 
 - No limit on disk or on calls at once. The clean-up runs hourly.
 - Each session with a job takes a network. The installer's address range is enough for about 255, Docker's own, which a kept `daemon.json` may leave, for about 30. After that, jobs of new sessions are refused.
-- The memory, CPU and process limits are for each container, so jobs together can take the whole machine. A CPU limit only slows a job, and a process limit makes forks fail; neither stops it.
-- `docker build` has no memory or CPU limit unless the owner sets `build_memory` or `build_cpus`, and its steps have no process limit. That cap (`cap_builds`; `tests/test-docker-filter.sh`, `tests/e2e.sh`) is shared by all builds and the Docker daemons: one session's build can make another's fail, and running out under it can restart the Docker daemon. Other sessions' running jobs are then expected to stop (expected, not measured). The call of the build that ran out waits for Docker to be back; other sessions' calls can fail until then. `worker` sets it on its own systemd manager, so it holds nothing against a job that escapes its container.
+- The memory, CPU and process limits are for each container, so jobs together can take the whole machine. With less than 10 GB or 5% of the inodes free, the hourly clean-up removes what no job uses, which does not stop a job that fills the disk. A CPU limit only slows a job, and a process limit makes forks fail; neither stops it.
+- `docker build` has no memory or CPU limit unless the owner sets `build_memory` or `build_cpus`, and its steps have no process limit. That cap (`cap_builds`; `tests/test-docker-filter.sh`, `tests/e2e.sh`) is read back from the kernel before a build starts. It is shared by all builds and the Docker daemons: one session's build can make another's fail, and running out under it can restart the Docker daemon. Other sessions' running jobs are then expected to stop (expected, not measured). The call of the build that ran out waits for Docker to be back; other sessions' calls can fail until then. `worker` sets it on its own systemd manager, so it holds nothing against a job that escapes its container.
 - The dependency cache's size limit is applied after a job and hourly, so a job can go far over it while it runs.
 - `put` and `get` have no size limit. A job or worker can fill the disk that `--dest` or your temporary folder is on.
 
@@ -150,7 +150,12 @@ Do not upgrade a compromised worker; make a new one.
 | apt packages | The distribution's own signing |
 | `setuptools`, which `uv` or `pipx` fetches to build the client | Whatever the package index serves |
 
-**Left behind by uninstall:** apt packages, `at` jobs of `worker`, and, if the account was deleted by hand first, processes running under its subordinate ids outside its cgroup. In that case a rootful container using the old user id is killed. A Proxmox VM made without `--admin-key` has no login to upgrade or uninstall with.
+**Left behind by uninstall:** apt packages. If the account was deleted by hand first, uninstall looks for processes under the subordinate ids that the installer noted, and spares containers of the machine's own Docker. Then these can stay:
+
+- processes under those ids outside `worker`'s cgroup, if no install or upgrade noted the ids (v0.11.0 or earlier did not), or if the ids are somebody else's by now. Uninstall warns about the second case only;
+- queued `at` jobs of `worker`, if its user id is another user's by now. Uninstall warns that it left that user's processes alone, but does not name the jobs, which then run as that user. `atq` lists them.
+
+A Proxmox VM made without `--admin-key` has no login to upgrade or uninstall with.
 
 ## Gaps and what to do about them
 
@@ -178,14 +183,16 @@ Opt-in: a folder on the worker for each project, mounted at `/cache` in that pro
 | It is off unless an option, a variable or your own config file turns it on. A repository's config file can only turn it off | `resolve_settings` | `tests/py/test_linux_run.py` |
 | A job gets only the cache of its session's key, which is 32 hex digits kept outside the work folder. No client option names a path or a volume, and `docker run` gets no cache | `check_key`, `use_cache` in `worker/taskcrane-shell` | `tests/test-docker-filter.sh`; another key's empty cache, `tests/e2e.sh` |
 | Measuring and removing a cache follow no link, and cope with folders and files that a job made unreadable or gave another user | `find_cache`, `cache_kb`, `remove_tree` | `tests/test-docker-filter.sh`, `tests/test-reap-disk.sh`, `tests/e2e.sh` |
+| A cache is not removed while a job holds its lock or a running container has its label, `taskcrane-cache`. No client option can set that label | `empty_cache`, `cache_mounted`, `check_label` | `tests/test-docker-filter.sh`, `tests/test-reap-disk.sh` |
 
 **Not protected**
 
+- An image's own `LABEL taskcrane-cache=KEY` gets past `check_label`: while a container of it runs, `cache clear` refuses that cache and the clean-up skips it. This can only keep a cache, not remove one.
 - A cache is closed to the job code of other projects only. Whoever holds the key can use or clear any project's cache, and a job that escapes its container has them all.
 - What is in a cache is untrusted input to the next job of that project, and jobs of every branch and pull request checked out with the same `origin` are that project. A job of an untrusted branch can leave a changed package for a later job to install.
 - The key is the folder's own word. An unpacked archive that carries a `.git/config` with your `origin` gets your cache if you have the cache on, and two projects with the same relative `origin` share one. So do two projects without an `origin` at the same path, such as `/workspace` in two dev containers.
 - The size limit is not a disk limit: a job can exceed it while it runs. A cache that cannot be measured is kept, with a message, until `cache clear` or a low disk.
-- If Docker cannot remove a job's container, the cache's lock still ends with the call, so a later clear can empty the cache under that container.
+- If Docker cannot remove a job's container, the cache's lock still ends with the call. A later clear then goes by the container's label. It can still empty the cache under that container when Docker does not answer, or when the container was made before the worker's upgrade and has no label.
 
 ### Rules it follows
 

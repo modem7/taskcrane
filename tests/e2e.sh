@@ -1087,6 +1087,20 @@ owner_limits memory=96m cpus=1 pids=100
 # shellcheck disable=SC2016
 got=$(client exec "$m" -- sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max pids.max cpu.max)')
 [ "$got" = "100663296 100 100000 100000" ] || die "exec after a changed limits file: limits are $got"
+# put has the same. Its container only runs the image's tar, so this image has one that
+# notes the limits first.
+mkdir "$tmp/limits"
+cat >"$tmp/limits/tar" <<'TAR'
+#!/bin/sh
+(cd /sys/fs/cgroup && echo $(cat memory.max pids.max cpu.max)) >/work/put-limits
+exec /usr/bin/tar "$@"
+TAR
+printf 'FROM ubuntu:24.04\nCOPY tar /usr/local/bin/tar\nRUN chmod 755 /usr/local/bin/tar\n' >"$tmp/limits/Dockerfile"
+client put "$m" --src "$tmp/limits"
+client docker --id "$m" -- build -t tc-e2e-limits .
+client --image tc-e2e-limits put "$m" --src "$tmp/limits"
+got=$(client exec "$m" -- cat put-limits)
+[ "$got" = "100663296 100 100000 100000" ] || die "put: limits are $got"
 
 owner_limits memory=lots
 refused() { # CLIENT-ARGS...
@@ -1150,7 +1164,7 @@ cat "$tmp/err" >&2
 [ "$next" -eq 0 ] || die "docker ps right after a build that ran out of memory failed ($next)"
 client end "$b"
 [ "$rc" -ne 0 ] || die "a build over build_memory passed"
-grep -F 'the build ran out of memory (limit 512m, shared by all builds)' "$tmp/err" >/dev/null ||
+grep -F 'a build ran out of memory (the limit of 512m is shared by all builds, so it may not be this one)' "$tmp/err" >/dev/null ||
     die "a build over build_memory: no out-of-memory message"
 cap_build 'echo after'
 [ "$rc" -eq 0 ] || die "a small build after one that ran out of memory failed ($rc)"
@@ -1159,7 +1173,47 @@ owner_limits '# no limits'
 cap_build "$big"
 [ "$rc" -eq 0 ] || die "the build cap is left after its key was removed ($rc)"
 app_has memory.max max "build_memory removed"
+app_has memory.swap.max max "build_memory removed"
 app_has cpu.max "max 100000" "build_cpus removed"
+
+# The owner's own limits for app.slice are back when a key is gone, each on its own. Their
+# file sorts before those of systemctl set-property (50-...), which so win while they exist.
+own_dropin=/etc/systemd/user/app.slice.d/10-tc-e2e.conf
+reload_worker() { as_worker env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user daemon-reload; }
+set_by_builds() { # WANT WHEN: the files that builds have systemd write
+    local got
+    got=$(sudo ls "/run/user/$uid/systemd/user.control/app.slice.d" 2>/dev/null | xargs) || true
+    [ "$got" = "$1" ] || die "$2: the files for app.slice are '$got', want '$1'"
+}
+capped_as() { # WHEN MEMORY SWAP CPU FILES: after a build
+    cap_build 'echo small'
+    [ "$rc" -eq 0 ] || die "$1: a small build failed ($rc)"
+    app_has memory.max "$2" "$1"
+    app_has memory.swap.max "$3" "$1"
+    app_has cpu.max "$4" "$1"
+    set_by_builds "$5" "$1"
+}
+sudo mkdir -p "${own_dropin%/*}"
+printf '[Slice]\nMemoryMax=3G\nMemorySwapMax=1G\nCPUQuota=150%%\n' | sudo tee "$own_dropin" >/dev/null
+reload_worker
+owner_limits build_memory=512m build_cpus=1
+capped_as "both keys over the owner's" 536870912 0 "100000 100000" \
+    "50-CPUQuota.conf 50-MemoryMax.conf 50-MemorySwapMax.conf"
+# That was set directly; a reload goes by the files. The kernel can follow a moment later.
+reload_worker
+sleep 2
+app_has memory.max 536870912 "both keys, after a reload"
+app_has memory.swap.max 0 "both keys, after a reload"
+app_has cpu.max "100000 100000" "both keys, after a reload"
+owner_limits build_cpus=1
+capped_as "only build_memory removed" 3221225472 1073741824 "100000 100000" 50-CPUQuota.conf
+owner_limits build_memory=512m
+capped_as "only build_cpus removed" 536870912 0 "150000 100000" "50-MemoryMax.conf 50-MemorySwapMax.conf"
+owner_limits '# no limits'
+capped_as "both keys removed" 3221225472 1073741824 "150000 100000" ""
+sudo rm -- "$own_dropin"
+sudo rmdir -- "${own_dropin%/*}" 2>/dev/null || true
+reload_worker
 sudo rm -- "$limits_file"
 
 # --- The dependency cache -----------------------------------------------------

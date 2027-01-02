@@ -198,6 +198,13 @@ for args in "--key x" "--upgrade"; do
     wants "$args keeps the limit" 0 ""
     [ "$(cat "$tmp/cache-max")" = 99999 ] || fail "$args: did not keep the limit: $(cat "$tmp/cache-max")"
 done
+# What a run that broke off left does not pass its mode on.
+echo 3 >"$tmp/cache-max.new"
+chmod 600 "$tmp/cache-max.new"
+limit --upgrade --cache-max-gb 8
+wants "a leftover cache-max.new" 0 ""
+[ "$(cat "$tmp/cache-max")" = 8 ] || fail "a leftover cache-max.new: $(cat "$tmp/cache-max")"
+[ "$(stat -c %a "$tmp/cache-max")" = 644 ] || fail "a leftover cache-max.new: mode $(stat -c %a "$tmp/cache-max")"
 # Not taken from the environment of who runs it.
 rm -f "$tmp/cache-max"
 export cache_max_gb=7
@@ -277,7 +284,7 @@ our_files=(/etc/ssh/authorized_keys.d/worker /etc/ssh/sshd_config.d/99-taskcrane
     /etc/modules-load.d/taskcrane.conf /etc/apparmor.d/home.worker.bin.rootlesskit
     /etc/taskcrane/images /etc/taskcrane/egress /etc/taskcrane/egress-log /etc/taskcrane/limits
     /run/taskcrane-install.running
-    /var/lib/taskcrane/install-done /var/spool/cron/crontabs/worker
+    /var/lib/taskcrane/install-done /var/lib/taskcrane/id-range /var/spool/cron/crontabs/worker
     /var/lib/systemd/linger/worker)
 installed() {
     local file
@@ -293,22 +300,38 @@ installed() {
     cp "$R/etc/subuid" "$R/etc/subgid"
     : >"$tmp/calls"
     : >"$tmp/ps-calls"
+    : >"$tmp/atq"
+    rm -rf -- "${tmp:?}/proc"
     : >"$tmp/sshd"
     chmod +x "$tmp/sshd"
     printf '%s\n' "1 0 0 0 0" "50 1000 1000 1000 1000" "60 165535 165535 165535 165535" >"$tmp/ps"
 }
 # The stubs note each call. P is the passwd line, G the group line, TAKEN the
 # passwd line for a uid. PS_n is a process that the n-th ps shows for the first time.
+# HIDDEN is a uid with an account that the list of all accounts leaves out, as LDAP's.
+# $tmp/atq holds the queue of at, $tmp/proc the cgroups of processes. Only root can give
+# a file away, so for find a file's uid is what its name ends with.
 stubs='log() { echo "$*" >>"$tmp/calls"; }
 id() { echo 0; }
+PROC=$tmp/proc
 getent() { case "$1" in
-    passwd) case "$2" in [0-9]*) [ -n "${TAKEN:-}" ] && echo "$TAKEN" ;; *) [ -n "$P" ] && echo "$P" ;; esac ;;
+    passwd) case "${2:-}" in "") printf "%s\n" root:x:0:0::/root:/bin/sh ${OTHER:+"$OTHER"} ;; "${HIDDEN:-}") echo "$HIDDEN" ;; [0-9]*) [ -n "${TAKEN:-}" ] && echo "$TAKEN" ;; *) [ -n "$P" ] && echo "$P" ;; esac ;;
     group) [ -n "$G" ] && echo "$G" ;;
 esac; }
 timeout() { shift; "$@"; }
 for c in systemctl loginctl as_worker apparmor_parser; do eval "$c() { log $c \"\$@\"; }"; done
 nft() { log nft; cat >>"$tmp/calls"; }
+atq() { cat "$tmp/atq"; }
+atrm() { log atrm "$@"; sed -i -E "/^($(IFS="|"; echo "$*"))\t/d" "$tmp/atq"; }
 rm() { log rm "$@"; [[ -z ${RM_FAILS:-} || $* != *"-- $WORKER_HOME" ]] || return 1; command rm "$@"; }
+find() {
+    local args=()
+    log find "$@"
+    while [ $# -gt 0 ]; do
+        if [ "$1" = -uid ]; then args+=(-name "*.$2"); shift 2; else args+=("$1"); shift; fi
+    done
+    command find "${args[@]}"
+}
 sleep() { :; }
 ps() {
     local new
@@ -578,6 +601,66 @@ box "ps() { return 1; }; $uninstall"
 wants "uninstall, ps fails" 1 "safe to run again"
 present /usr/local/sbin/taskcrane-egress || fail "uninstall, ps fails: removed the filter"
 
+# The jobs that worker queued with at, before its processes: atd could start one. Only
+# those: without its account, a job's line ends with the queue.
+installed
+echo "70 1001 1001 1001 1001" >>"$tmp/ps"
+others=$(printf '%s\tFri Jan  1 12:00:00 2027 %s\n' 1 'a alice' 12 'a worker2' 13 'b notworker' 14 a)
+printf '%s\n' "$others" >"$tmp/atq"
+printf '%s\tFri Jan  1 12:00:00 2027 %s\n' 2 'a worker' 31 'b worker' 4 '= worker' >>"$tmp/atq"
+box "$uninstall"
+wants "uninstall removes worker's at jobs" 0 "uidmap"
+[ "$(cat "$tmp/atq")" = "$others" ] || fail "uninstall removes worker's at jobs: left $(cat "$tmp/atq")"
+in_order "uninstall removes worker's at jobs" "atrm 2 31 4" "kill -KILL 70"
+[ "$(grep -c '^atrm' "$tmp/calls")" -eq 1 ] || fail "uninstall removes worker's at jobs: $(grep '^atrm' "$tmp/calls")"
+installed
+printf '%s\n' "$others" >"$tmp/atq"
+box "$uninstall"
+wants "uninstall, only others' at jobs" 0 "uidmap"
+if grep '^atrm' "$tmp/calls"; then fail "uninstall, only others' at jobs: removed one"; fi
+installed
+box "unset -f atq atrm; command() { [[ \$* != '-v atq' ]] && builtin command \"\$@\"; }; $uninstall"
+wants "uninstall works without atq" 0 "uidmap"
+[[ $out != *"at jobs"* ]] || fail "uninstall works without atq: $out"
+gone "uninstall works without atq"
+# A queue that cannot be read or changed is no reason to leave the worker there.
+for broken in 'atq() { return 1; }' 'atrm() { return 1; }'; do
+    installed
+    printf '2\tFri Jan  1 12:00:00 2027 a worker\n' >"$tmp/atq"
+    box "$broken; $uninstall"
+    wants "uninstall, $broken" 0 "warning: could not remove all of worker's at jobs"
+    gone "uninstall, $broken"
+done
+
+# Without the account, atq does not name the user, but the job's file has the uid.
+spool=$R/var/spool/cron/atjobs
+spooled() {
+    installed
+    mkdir -p "$spool/folder.1001"
+    touch "$spool/a1.1001" "$spool/a2.1002" "$spool/a3.11001" "$spool/.SEQ" "$spool/folder.1001/a4.1001"
+}
+for P in '' "$ours"; do
+    spooled
+    echo "70 1001 1001 1001 1001" >>"$tmp/ps"
+    # With and without the program: the files can outlive its package.
+    box "unset -f atq atrm; command() { [[ \$* != '-v atq' ]] && builtin command \"\$@\"; }; $uninstall"
+    wants "uninstall, a job file of the old uid (account: ${P:-gone})" 0 "uninstalled"
+    [ ! -e "$spool/a1.1001" ] || fail "a job file of the old uid (account: ${P:-gone}) was left"
+    for file in a2.1002 a3.11001 .SEQ folder.1001/a4.1001; do
+        [ -e "$spool/$file" ] || fail "a job file of the old uid (account: ${P:-gone}): removed $file"
+    done
+    in_order "a job file of the old uid" "find $spool" "kill -KILL 70"
+done
+spooled
+P=''
+box "find() { return 1; }; $uninstall"
+wants "uninstall, the job files cannot be removed" 0 "warning: could not remove worker's at jobs from $spool"
+spooled
+box "TAKEN=bob:x:1001:1001::/home/bob:/bin/sh; $uninstall"
+wants "uninstall, job files of a uid that is taken" 0 "uninstalled"
+[ -e "$spool/a1.1001" ] || fail "uninstall, job files of a uid that is taken: removed one"
+P=$ours
+
 # A run that broke off is finished by the next one.
 installed
 box "USERDEL_FAILS=1; $uninstall"
@@ -648,6 +731,119 @@ done
 box "$uninstall"
 wants "uninstall, no uid in the name" 0 "uidmap"
 if grep -E '^(kill|systemctl stop)' "$tmp/calls"; then fail "uninstall, no uid in the name: stopped something"; fi
+
+# --- The remembered id range ----------------------------------------------------
+
+# create_user notes worker's range, in an install and in an upgrade.
+range_noted() { # NAME WANT SUBUID-LINES...
+    local name=$1 want=$2
+    shift 2
+    installed
+    printf '%s\n' "$@" >"$R/etc/subuid"
+    box 'id() { echo 1001; }; passwd() { :; }
+        usermod() { echo "worker:${2%-*}:65536" >>"$R/etc/subuid"; }
+        R='"$R"'; create_user'
+    wants "$name" 0 ""
+    [ "$(cat "$R/var/lib/taskcrane/id-range")" = "$want" ] || fail "$name: $(cat "$R/var/lib/taskcrane/id-range")"
+}
+range_noted "range, by name" "165536 65536" alice:100000:65536 worker:165536:65536
+range_noted "range, by uid" "300000 70000" 10011:400000:10 1001:300000:70000
+range_noted "range, a new one" "165536 65536" alice:100000:65536
+
+# range_kills NAME WANT RANGE SUBUID-LINES...: the account is gone, worker's line too.
+range_kills() {
+    local name=$1 want=$2 range=$3
+    shift 3
+    installed
+    printf '%s\n' "$@" >"$R/etc/subuid"
+    printf '%s\n' "$range" >"$R/var/lib/taskcrane/id-range"
+    printf '%s\n' "70 1001 1001 1001 1001" "72 165536 165536 165536 165536" \
+        "73 231071 231071 231071 231071" "75 231072 231072 231072 231072" \
+        "78 5 5 5 5" "79 500005 500005 500005 500005" >>"$tmp/ps"
+    box "$uninstall"
+    wants "$name" 0 "uninstalled"
+    grep -qxF "kill -KILL $want" "$tmp/calls" || fail "$name: $(grep '^kill' "$tmp/calls")"
+    [ "$(grep -c '^kill' "$tmp/calls")" -eq 1 ] || fail "$name: $(grep '^kill' "$tmp/calls")"
+    # Once, and only for a good range that is somebody else's now.
+    warnings=0
+    [[ $want != 70 || $range != "165536 65536" ]] || warnings=1
+    [ "$(grep -c 'warning: .*ids 165536 to 231071.*left.*alone' <<<"$out")" -eq "$warnings" ] ||
+        fail "$name: want $warnings warning(s) of the range: $out"
+}
+P='' G=''
+others=(alice:100000:65536 bob:231072:65536)
+range_kills "the remembered range" "70 72 73" "165536 65536" "${others[@]}"
+range_kills "the remembered range, no other user" "70 72 73" "165536 65536" ""
+for line in bob:165536:65536 bob:231071:10 bob:100000:65537 bob:170000:1 bob:1:4000000000 1002:165536:65536; do
+    range_kills "the remembered range is $line now" 70 "165536 65536" alice:100000:65536 "$line"
+done
+OTHER="carol:x:170000:170000::/home/carol:/bin/sh"
+export OTHER
+range_kills "the remembered range holds another account" 70 "165536 65536" "${others[@]}"
+unset OTHER
+# One that only a question for its uid finds.
+export HIDDEN=165536
+range_kills "the remembered range holds a hidden account" 70 "165536 65536" "${others[@]}"
+HIDDEN=170000
+range_kills "a hidden account that runs nothing" "70 72 73" "165536 65536" "${others[@]}"
+# Any of a process's uids counts. When that process has ended, the range is still not ours.
+installed
+printf '%s\n' "${others[@]}" >"$R/etc/subuid"
+echo "165536 65536" >"$R/var/lib/taskcrane/id-range"
+printf '%s\n' "70 1001 1001 1001 1001" "73 231071 231071 231071 231071" "90 0 170000 0 0" >>"$tmp/ps"
+box "kill() { log kill \"\$@\"; sed -i -E '/^(70|90) /d' \"\$tmp/ps\"; }; $uninstall"
+wants "a hidden account's process ends" 0 "uninstalled"
+[ "$(grep '^kill' "$tmp/calls")" = "kill -KILL 70" ] || fail "a hidden account's process ends: $(grep '^kill' "$tmp/calls")"
+unset HIDDEN
+for range in x "" 165536 "165536 0" "0 65536" "-1 300000" "165536 -1" "165536 65536 1" "165536 65536x" \
+    "165536.5 65536" "0165536 65536" "165536:65536" "1 99999999999" $'165536 65536\n1 10'; do
+    range_kills "a malformed range \"$range\"" 70 "$range" "${others[@]}"
+done
+# The line in /etc/subuid is the truth while there is one.
+range_kills "a stale range" "70 72 73" "500000 10" "${others[0]}" worker:165536:65536
+range_kills "a stale range, a line with the uid" "70 72 73" "500000 10" "${others[0]}" 1001:165536:65536
+range_kills "a stale range, a broken line" 70 "500000 10" "${others[0]}" worker:x:65536
+# The account is there, its line is not.
+P=$ours
+range_kills "the remembered range, with the account" "70 72 73" "165536 65536" "${others[@]}"
+
+# --- A system Docker's containers -----------------------------------------------
+
+# Without the account, a container of the machine's own Docker may use the old uid.
+id64=$(printf 'a%.0s' {1..64})
+cgroup() { # PID LINES...
+    mkdir -p "$tmp/proc/$1"
+    printf '%s\n' "${@:2}" >"$tmp/proc/$1/cgroup"
+}
+in_docker() {
+    local pid
+    installed
+    for pid in 70 81 82 83 84 85 86 87 88; do echo "$pid 1001 1001 1001 1001" >>"$tmp/ps"; done
+    cgroup 70 "0::/user.slice/user-1001.slice/session-1.scope"
+    cgroup 81 "0::/system.slice/docker-$id64.scope"
+    cgroup 82 "0::/docker/$id64"
+    cgroup 83 "12:pids:/docker/$id64" "1:name=systemd:/docker/$id64"
+    # Worker's own Docker, and names that only look like the system's.
+    cgroup 84 "0::/user.slice/user-1001.slice/user@1001.service/user.slice/docker-$id64.scope"
+    cgroup 85 "0::/user.slice/user-1001.slice/user@1001.service/app.slice/docker.service/docker/$id64"
+    cgroup 86 "0::/system.slice/docker.service"
+    cgroup 87 "0::/user.slice/user-1001.slice/user@1001.service/system.slice/docker-$id64.scope"
+    # 88 has no cgroup file: it has ended.
+}
+P='' G=''
+in_docker
+box "$uninstall"
+wants "a system Docker's container" 0 "uninstalled"
+grep -qxF 'kill -KILL 70 84 85 86 87 88' "$tmp/calls" || fail "a system Docker's container: $(grep '^kill' "$tmp/calls")"
+if present /usr/local/sbin/taskcrane-egress; then fail "a system Docker's container: left the filter"; fi
+for pid in 81 82 83; do grep -q "^$pid " "$tmp/ps" || fail "a system Docker's container: killed $pid"; done
+# With the account, the uid is worker's: nothing is spared.
+P=$ours
+in_docker
+box "$uninstall"
+wants "a system Docker's container, with the account" 0 "uninstalled"
+grep -qxF 'kill -KILL 70 81 82 83 84 85 86 87 88' "$tmp/calls" ||
+    fail "a system Docker's container, with the account: $(grep '^kill' "$tmp/calls")"
 
 # An install that failed at its packages.
 installed

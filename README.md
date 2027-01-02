@@ -28,7 +28,7 @@ On your PC, your agent runs the client (`client/linux_run.py`), which talks to t
 
 ### Platforms: your PC and a worker
 
-- **A worker:** an amd64 or arm64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB free, the hourly clean-up removes every unused image, all build cache and the dependency caches that no job uses). arm64 is not in v0.9.0 or earlier; it is tested in CI on GitHub's runners, not on a board or a cloud VM. On Proxmox, [a script makes the VM](#proxmox) (amd64 only).
+- **A worker:** an amd64 or arm64 machine or VM with a fresh Ubuntu 24.04 or 26.04, or Debian 13, that you can run commands on as root, with at least 20 GB of disk (with less than 10 GB or 5% of the inodes free, the hourly clean-up removes every unused image, all build cache and the dependency caches that no job uses). arm64 is not in v0.9.0 or earlier; it is tested in CI on GitHub's runners, not on a board or a cloud VM. On Proxmox, [a script makes the VM](#proxmox) (amd64 only).
 - **A PC:** Python 3.12 or later, [uv](https://docs.astral.sh/uv/getting-started/installation/) or [pipx](https://pipx.pypa.io/) to install the client, Git, and an SSH client (current Windows has one built in). On Windows, `winget install Git.Git astral-sh.uv Python.Python.3.13` installs all three; open a new terminal afterwards. Linux and Windows are tested, Windows with the SSH client that comes with Git. macOS is tested in CI only: on a GitHub macOS runner, the client from the current source installs with uv and pipx and its tests pass. It has not been tried on a real Mac, and no job has been run from macOS to a worker. On a Mac, follow the Linux quick start.
 
 ## Quick start (Windows)
@@ -235,7 +235,7 @@ It needs a finished install, and no `--key`. Your keys, the filter setting, the 
 sudo ./install.sh --uninstall
 ```
 
-It stops running jobs and removes the `worker` account with its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists, your limits file and the setting for the filter's log. The apt packages stay; it lists them. If it fails, run it again.
+It stops running jobs and removes the `worker` account with its `at` jobs, its home, images, build cache and dependency caches, the SSH key and settings for it, the network filter, the programs and `/etc/taskcrane`, with your image and allow lists, your limits file and the setting for the filter's log. The apt packages stay; it lists them. If it fails, run it again.
 
 **Remove the client.** On your PC, run `uv tool uninstall taskcrane` (or `pipx uninstall taskcrane`), and delete the skill folder, `~/.claude/skills/linux-run`. For the plugin, run `claude plugin marketplace remove taskcrane`.
 
@@ -306,7 +306,7 @@ linux-run cache clear --all    # every project's, on the selected worker
 
 **Which cache a project gets.** It goes by the URL of the Git remote `origin`, without any user and password in a `scheme://` or `helper::scheme://` URL, so two clones of one URL share a cache, and an SSH and an HTTPS clone do not. Without Git or an `origin`, it goes by the folder's path. The folder is `--src` (default `.`), but the settings, a project file's `cache = no` included, still come from the current folder.
 
-**Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB free, the clean-up empties every cache that no job uses.
+**Size.** Each project's cache has a limit, 5 GB unless the worker's owner sets another with `--cache-max-gb N` (a whole number of GB), on an install with `--key` or an `--upgrade`; later runs without the option keep it. A cache over the limit is emptied whole, not trimmed, after a job or by the hourly clean-up, and not while a job uses it. The limit is **not a disk limit**: a job can write more while it runs. With less than 10 GB or 5% of the inodes free, the clean-up empties every cache that no job uses (v0.11.0 and earlier go by free space only). A cache that a running container still has counts as used, so `cache clear` refuses it too.
 
 **An image with a `USER` other than root** cannot write to `/cache`: `uv pip install` and `npm install` fail there, and pip works without keeping anything.
 
@@ -405,7 +405,7 @@ Run it as root on a node, from a clone of the release there (`git clone --branch
 
 Add `--os debian-13` for Debian. `--name` sets the VM's name, `taskcrane-worker` by default, which helps when there is [one for each person](#sessions).
 
-The script also installs the QEMU guest agent in the VM. Without `--admin-key` the VM has no administrator login; with it, you log in as `taskadmin`. `--help` lists the other options.
+The script also installs the QEMU guest agent in the VM. Without `--admin-key` the VM has no administrator login, and can never be upgraded or uninstalled; with it, you log in as `taskadmin`. `--help` lists the other options.
 
 The script makes the VM's SSH host key on the node and passes it to the VM in a cloud-init snippet, so it never trusts an unknown key. It needs a storage with "Snippets" enabled (Datacenter > Storage); `local` is used unless you give `--snippets`. One snippet holds the VM's private host key until the VM has booted. A second, with the VM's network settings, stays: the VM needs it to start, so prefer a storage on the node to a network share. Remove it after you destroy the VM. The VM takes its address, gateway and DNS servers from that file, not from the Proxmox "Cloud-Init" tab, and finds its network card by the MAC address in it. Editing it makes the next boot a first boot, with a new host key.
 
@@ -495,12 +495,12 @@ sudo nano /etc/taskcrane/limits
 
 | Key | What it limits | Default | Value |
 |---|---|---|---|
-| `memory` | Memory of one job | `4g` | A size such as `512m` or `8g`, at least `6m` |
-| `cpus` | CPUs of one job | `4` | At least `0.01`. More than the worker has counts as all of them |
-| `pids` | Processes and threads of one job | `512` | A whole number |
+| `memory` | Memory of one job | `4g` | A size such as `512m` or `8g`, from `6m` to `4095p` |
+| `cpus` | CPUs of one job | `4` | At least `0.01`; decimals after the ninth are cut off. More than the worker has counts as all of them |
+| `pids` | Processes and threads of one job | `512` | A whole number, at most `4194304` |
 | `max_seconds` | Longest time of one job | `7200` | A whole number of seconds. It only lowers: more than `7200` has no effect |
-| `build_memory` | Memory of all builds together | none | A size, at least `512m` |
-| `build_cpus` | CPUs of all builds together | none | At least `0.01` |
+| `build_memory` | Memory of all builds together | none | A size, from `512m` to `8191p` |
+| `build_cpus` | CPUs of all builds together | none | At least `0.01`; decimals after the ninth are cut off |
 
 Write one `key=value` on each line, without spaces around `=` and without a comment after it, and each key once. Blank lines and lines that start with `#` are skipped. The installer writes the file with every line commented out, `--upgrade` keeps your changes and `--uninstall` removes it. A change counts from the next job. A line that is not valid, or a file that cannot be read, stops `put`, `exec`, `docker build` and `docker run`, with a message that names it, until it is corrected.
 
@@ -510,15 +510,15 @@ Write one `key=value` on each line, without spaces around `=` and without a comm
 
 - **Memory:** the kernel kills processes of the job. A failed `exec` or `docker run` then says `taskcrane-shell: the job ran out of memory (limit 4g)`, and keeps its exit code. The message is best effort: it is missed now and then, a job that succeeds all the same says nothing, and neither does `put`.
 - **CPUs** only slow a job, and at the **process** limit starting another process fails. Neither stops the job.
-- **Time:** the job is killed, with exit status 124. For `put`, `max_seconds` does not limit the wait for another call of the session or the pull of a newer image.
+- **Time:** the job is killed, with exit status 124. For `put`, the time includes the wait for another call of the session and the pull of a newer image, but not with a client of v0.11.0 or earlier.
 
 **Builds** have no limit of their own, only one cap that all builds share, and only once you set `build_memory` or `build_cpus`. It does not cover `exec` or `docker run` containers, and it has no process limit.
 
 - It also covers the Docker daemons, with what they do for other jobs. Leave memory for them: when it runs out, any build can fail, and running jobs can be affected.
-- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if a cap you set has no effect.
-- The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again.
-- After you remove a build key, the next build sets "no limit" on `app.slice`. That hides a limit of your own on `app.slice` until the user manager restarts, for example at a reboot.
-- A failed build says `the build ran out of memory (limit 8g, shared by all builds)` when a process under the cap was killed for want of memory while it ran, which another build can have caused. This message is best effort too.
+- It is set on `app.slice` of the `worker` user's systemd manager when a build starts, so a change counts from the next build. A build is refused if the kernel does not have the cap you set.
+- The cap holds between builds too, and also slows `dockerd`, so a low `build_cpus` slows every job. A reboot clears it, until the next build sets it again. So does a `daemon-reload` of that systemd manager, if a limit of your own on `app.slice` is in a file whose name sorts after `50-`: yours then applies until the next build.
+- After you remove a build key, the next build takes that cap away, and a limit of your own on `app.slice` counts again. Set yours in a file such as `/etc/systemd/user/app.slice.d/10-own.conf`: `systemctl --user set-property --runtime` writes the same file as Taskcrane does, so a build replaces and removes what you set that way. On a worker that had the cap in v0.11.0 or earlier, an old "no limit" can stay until the user manager restarts, for example at a reboot.
+- A failed build says `a build ran out of memory (the limit of 8g is shared by all builds, so it may not be this one)` when a process under the cap was killed for want of memory while it ran. This message is best effort too.
 - When a build runs out of memory, the kernel can also kill the Docker daemon. systemd then starts it again, which takes a few seconds, however often that happens: the installer turns off the start limit of Docker's unit. Running jobs of other sessions are expected to stop (expected, not measured), and their Docker calls fail meanwhile. The call of the build that says it ran out of memory returns only when Docker answers steadily again, usually about 2 seconds later. It waits at most 30 seconds and not past its own time limit, says so on stderr if Docker is not back by then, and keeps the build's exit code.
 
 `linux-run doctor` warns if the worker's Docker cannot limit memory, CPU or processes: jobs may then run without these limits or be refused.
@@ -529,14 +529,14 @@ A session's own network, image names and cache mounts are not in v0.8.0 or earli
 
 Work happens in a session: `begin` makes one with its own work folder, `end` removes the folder, the session's containers, its network and the images it built or pulled. An hourly clean-up removes containers older than 12 hours, sessions not used for that long, and the networks and built images of sessions that are gone.
 
-**Disk space.** The same clean-up removes unused images built more than 7 days ago (not those open sessions built) and caps the Docker build cache at 10 GB. With less than 10 GB free it removes every unused image, all build cache and the [dependency caches](#dependency-cache) that no job uses, then pulls the job images again; images that open sessions built are kept. To change the limits, set `CACHE_MAX` (such as `20GB`) or `MIN_FREE_MB` (in MB) with `sudo systemctl --global edit taskcrane-reap.service`, then run `sudo systemctl --user -M worker@ daemon-reload` (`CACHE_MAX` is for the build cache only: the dependency cache's limit is `--cache-max-gb`):
+**Disk space.** The same clean-up removes unused images built more than 7 days ago (not those open sessions built) and caps the Docker build cache at 10 GB. With less than 10 GB or 5% of the inodes free it removes every unused image, all build cache and the [dependency caches](#dependency-cache) that no job uses, then pulls the job images again; images that open sessions built are kept. To change the limits, set `CACHE_MAX` (such as `20GB`) or `MIN_FREE_MB` (in MB) with `sudo systemctl --global edit taskcrane-reap.service`, then run `sudo systemctl --user -M worker@ daemon-reload` (`CACHE_MAX` is for the build cache only: the dependency cache's limit is `--cache-max-gb`):
 
 ```ini
 [Service]
 Environment=CACHE_MAX=20GB MIN_FREE_MB=20480
 ```
 
-**One Docker build or run at a time.** While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit status 124 when it runs out; `put` waits at most 2 minutes). Two calls are exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work. Several `exec` and `put` calls can run side by side. `docker ps`, `docker images` and `docker logs` never wait, so you can read the logs of a run that is still going; they may show a run or build half done. Other sessions are not held up.
+**One Docker build or run at a time.** While `docker build` or `docker run` works, other calls of the same session wait, and the wait counts against their time limit (exit status 124 when it runs out; `put` waits at most 2 minutes of it). Two calls are exceptions: `get` takes no lock, so it can copy half-written output, and `end` does not wait, so it stops the work. Several `exec` and `put` calls can run side by side. `docker ps`, `docker images` and `docker logs` never wait, so you can read the logs of a run that is still going; they may show a run or build half done. Other sessions are not held up.
 
 **Limits.** `exec` and `docker run` cannot gain new privileges, and get the memory, CPU and process [limits](#resource-limits) of the worker. `docker run` keeps Docker's default capabilities; `exec` has none.
 

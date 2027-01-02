@@ -47,6 +47,9 @@ LIMITS_FILE=/etc/taskcrane/limits
 KEY_FILE=/etc/ssh/authorized_keys.d/worker
 DROP_IN=/etc/ssh/sshd_config.d/99-taskcrane.conf
 WORKER_HOME=/home/worker
+# "START COUNT": the subordinate uids that worker had at the last install or upgrade.
+ID_RANGE=$STATE/id-range
+PROC=/proc
 LOCK_FILE=/run/taskcrane-install.lock
 # How long to wait for another apt or dpkg.
 LOCK_SECONDS=300
@@ -263,6 +266,9 @@ create_user() {
     passwd -l worker >/dev/null
     add_id_range /etc/subuid --add-subuids
     add_id_range /etc/subgid --add-subgids
+    # For an uninstall after the account, and this line with it, was removed by hand.
+    awk -F: -v uid="$(id -u worker)" '$1 == "worker" || $1 == uid { print $2, $3; exit }' \
+        /etc/subuid >"$ID_RANGE"
 }
 
 # For an upgrade: puts this release's job image where the list has the one of the
@@ -284,6 +290,8 @@ install_files() {
     install -m 644 "$src/taskcrane-reap.service" "$src/taskcrane-reap.timer" /etc/systemd/user/
     install -m 644 "$src/nf_tables.conf" /etc/modules-load.d/taskcrane.conf
     if [ -n "$cache_max_gb" ]; then
+        # One that a broken-off run left would keep its mode.
+        rm -f "$CACHE_MAX_FILE.new"
         echo "$cache_max_gb" >"$CACHE_MAX_FILE.new"
         mv -f "$CACHE_MAX_FILE.new" "$CACHE_MAX_FILE"
     fi
@@ -292,20 +300,21 @@ install_files() {
 # Limits for jobs. To set one, remove the "#" before it and change the value: no
 # spaces around "=", and no comment after it. It counts from the next job. A line that
 # is not valid stops every job until it is corrected.
-# Memory of one job, at least 6m. Default: 4g
+# Memory of one job, from 6m to 4095p. Default: 4g
 #memory=4g
 # CPUs of one job, at least 0.01 and never more than the machine has. Default: 4
 #cpus=4
-# Processes and threads of one job. Default: 512
+# Processes and threads of one job, at most 4194304. Default: 512
 #pids=512
 # Longest time of one job in seconds; more than 7200 has no effect. Default: 7200
 #max_seconds=7200
-# Memory of all builds together, not of each one, at least 512m. The Docker daemons
+# Memory of all builds together, not of each one, from 512m to 8191p. The Docker daemons
 # count too, so leave some for them. When it runs out, any build can fail. Default: none
 #build_memory=8g
 # CPUs of all builds and the Docker daemons together, at least 0.01. Default: none
-# The cap holds between builds too and slows dockerd, so a low value slows every
-# job. A reboot clears it, until the next build sets it again.
+# The cap stays on between builds and slows dockerd, so a low value slows every
+# job. A reboot clears it, and so can a daemon-reload if you have an app.slice
+# limit of your own, until the next build sets it again.
 #build_cpus=4
 EOT
     # Images the worker keeps pulled, also read by the shell and the reaper. A
@@ -637,12 +646,60 @@ remove_sshd_dropin() {
     reload_sshd
 }
 
-# Prints the processes of worker and of its subordinate uids, which containers
-# run as.
+# Sets remembered to "FIRST LAST", the remembered subordinate uids, or to nothing: when
+# the file is not as create_user wrote it, when /etc/subuid (or the file given) has a
+# line for worker, and when somebody else has any of the ids now. That last one holds
+# for the whole run: the process that showed it may end before the others are looked at.
+remembered=
+foreign_range=0
+remember_ids() { # SUBUID-FILE PROCESSES
+    local range first last id ids
+    remembered=
+    [ "$foreign_range" -eq 0 ] || return 0
+    range=$(cat "$ID_RANGE" 2>/dev/null) || return 0
+    [[ $range =~ ^([1-9][0-9]{0,9})\ ([1-9][0-9]{0,9})$ ]] || return 0
+    first=${BASH_REMATCH[1]}
+    last=$((first + BASH_REMATCH[2] - 1))
+    awk -F: -v uid="$uid" '$1 == "worker" || $1 == uid { bad = 1 } END { exit bad }' "$1" || return 0
+    awk -F: -v first="$first" -v last="$last" '
+        $2 + 0 <= last + 0 && $2 + $3 > first + 0 { bad = 1 }
+        END { exit bad }' "$1" || foreign_range=1
+    # An account of its own in the range is somebody else's too.
+    getent passwd | awk -F: -v first="$first" -v last="$last" '
+        $3 + 0 >= first + 0 && $3 + 0 <= last + 0 { bad = 1 }
+        END { exit bad }' || foreign_range=1
+    # That list leaves out accounts of LDAP and the like, so ask for each uid in use.
+    ids=$(awk -v uid="$uid" -v first="$first" -v last="$last" '
+        { for (i = 2; i <= 5; i++)
+            if ($i != uid && $i + 0 >= first + 0 && $i + 0 <= last + 0 && !seen[$i]++) print $i
+        }' <<<"$2")
+    for id in $ids; do
+        if getent passwd "$id" >/dev/null; then foreign_range=1; fi
+    done
+    if [ "$foreign_range" -eq 1 ]; then
+        warn "the ids $first to $last, once worker's, are somebody else's now; left their processes alone"
+        return 0
+    fi
+    remembered="$first $last"
+}
+
+# Whether a process is in a container of the machine's own Docker. Worker's Docker is
+# below user.slice, so the path counts from its start.
+in_system_docker() { # PID
+    grep -qsE '^[0-9]+:[^:]*:/(system\.slice/docker-[^/]+\.scope|docker/[^/]+)(/|$)' "$PROC/$1/cgroup"
+}
+
+# Sets found to the processes of worker and of its subordinate uids, which containers
+# run as. Not for a subshell, which would forget foreign_range. With spare_docker set, not
+# those in the machine's own Docker.
+spare_docker=
 worker_pids() {
-    local subuid=/etc/subuid
+    local subuid=/etc/subuid processes
     [ -f "$subuid" ] || subuid=/dev/null
-    ps -e -o pid= -o ruid= -o euid= -o suid= -o fsuid= | awk -v uid="$uid" '
+    processes=$(ps -e -o pid= -o ruid= -o euid= -o suid= -o fsuid=)
+    remember_ids "$subuid" "$processes"
+    found=$(awk -v uid="$uid" -v remembered="$remembered" '
+        BEGIN { if (split(remembered, r, " ") == 2) { n = 1; from[1] = r[1] + 0; to[1] = r[2] + 0 } }
         ids && ($1 == "worker" || $1 == uid) && $2 ~ /^[1-9][0-9]*$/ && $3 ~ /^[1-9][0-9]*$/ {
             n++; from[n] = $2; to[n] = $2 + $3 - 1 }
         ids { next }
@@ -650,19 +707,36 @@ worker_pids() {
             hit = $i == uid
             for (j = 1; j <= n; j++) if ($i >= from[j] && $i <= to[j]) hit = 1
             if (hit) { print $1; next }
-        } }' ids=1 FS=: "$subuid" ids=0 FS=' ' -
+        } }' ids=1 FS=: "$subuid" ids=0 FS=' ' - <<<"$processes" |
+        while read -r pid; do
+            if [ -z "$spare_docker" ] || ! in_system_docker "$pid"; then echo "$pid"; fi
+        done)
 }
 
 # Stops worker's user manager, with Docker and the timer in it, and removes what
 # could start something of worker's again. Nothing here runs as worker: a program
 # that a job left in its home could hang this.
 stop_worker() {
+    local queued jobs=() spool=/var/spool/cron/atjobs
     # logind does not know the name when the account is gone.
     if getent passwd worker >/dev/null; then loginctl disable-linger worker; fi
     # systemd gives it 120 seconds, but the manager may ask for more.
     timeout 150 systemctl stop "user@$uid.service" ||
         warn "worker's user manager did not stop; its processes are killed instead"
     rm -f /var/spool/cron/crontabs/worker
+    if command -v atq >/dev/null; then
+        # Root sees every user's jobs: a line starts with the number and ends with the user.
+        if ! queued=$(LC_ALL=C atq | awk '$1 ~ /^[0-9]+$/ && $NF == "worker" { print $1 }'); then
+            warn "could not remove all of worker's at jobs: atq failed"
+        elif [ -n "$queued" ]; then
+            mapfile -t jobs <<<"$queued"
+            atrm "${jobs[@]}" || warn "could not remove all of worker's at jobs; atq lists them"
+        fi
+    fi
+    # atq names no user when the account is gone, but the job's file has the uid. A later
+    # user with that uid would run it.
+    [ ! -d "$spool" ] || find "$spool" -maxdepth 1 -type f -uid "$uid" -delete ||
+        warn "could not remove worker's at jobs from $spool"
 }
 
 # Dies when something of worker's still runs, so that the filter stays.
@@ -670,11 +744,11 @@ stop_jobs() {
     local found pids=() _
     stop_worker
     for _ in $(seq 1 10); do
-        found=$(worker_pids)
+        worker_pids
         if [ -z "$found" ]; then
             # Before it was killed, a process may have set linger or a crontab again.
             stop_worker
-            found=$(worker_pids)
+            worker_pids
             [ -n "$found" ] || return 0
         fi
         mapfile -t pids <<<"$found"
@@ -688,7 +762,8 @@ stop_jobs() {
 # For when only the account is gone: its processes may still run. The uid is in
 # the name of a folder that install_egress made, which remove_egress removes.
 stop_old_jobs() {
-    local file uid
+    # The uid is nobody's now, so a container of the machine's own Docker may use it.
+    local file uid spare_docker=1
     for file in /etc/systemd/system/user@*.service.d/taskcrane.conf; do
         uid=${file%.service.d/taskcrane.conf}
         uid=${uid##*/user@}
